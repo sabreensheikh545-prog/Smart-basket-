@@ -72,7 +72,7 @@ require_once __DIR__ . '/common/sidebar.php';
                 </div>
             </div>
             <div class="h-48 sm:h-64 md:h-auto relative">
-                <img src="images/hero.jpg" alt="Quick Kart Featured Essentials" class="w-full h-full object-cover">
+                <img src="images/hero.jpg" alt="Smart Basket Featured Essentials" class="w-full h-full object-cover">
             </div>
         </div>
     </section>

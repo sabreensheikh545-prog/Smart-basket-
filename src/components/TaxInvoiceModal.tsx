@@ -279,11 +279,16 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
                       onlinePaid ? 'text-[#2E7D32]' : 'text-amber-700'
                     }`}
                   >
-                    {paymentStatusLabel}
+                    {order.paymentVerified && onlinePaid ? 'PAID (RAZORPAY VERIFIED)' : paymentStatusLabel}
                   </p>
                   <p className="text-[10px] text-slate-500">
                     Method: {order.paymentMethod || 'Cash on Delivery'}
                   </p>
+                  {order.razorpayPaymentId && (
+                    <p className="text-[10px] font-mono text-slate-500">
+                      Txn ID: {order.razorpayPaymentId}
+                    </p>
+                  )}
                 </div>
                 {(order.courierName || order.trackingId || order.deliveryBoyName) && (
                   <p className="text-[10px] text-slate-600">

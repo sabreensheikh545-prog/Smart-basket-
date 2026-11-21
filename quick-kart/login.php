@@ -93,7 +93,7 @@ require_once __DIR__ . '/common/sidebar.php';
             <div class="w-12 h-12 rounded-2xl bg-orange-600 text-white flex items-center justify-center mx-auto shadow-md shadow-orange-600/20">
                 <i class="fa-solid fa-bolt text-xl"></i>
             </div>
-            <h1 class="mt-3 text-xl font-extrabold text-slate-900">Welcome to Quick Kart</h1>
+            <h1 class="mt-3 text-xl font-extrabold text-slate-900">Welcome to Smart Basket</h1>
             <p class="mt-1 text-xs text-slate-500">Fast doorstep delivery across India with Cash on Delivery</p>
 
             <!-- Two Tabs: Login & Sign Up -->

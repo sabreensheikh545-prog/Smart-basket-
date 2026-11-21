@@ -40,7 +40,7 @@ if (isAdminLoggedIn()) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Admin Login — Quick Kart</title>
+    <title>Admin Login — Smart Basket</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <style>
@@ -60,8 +60,8 @@ if (isAdminLoggedIn()) {
         <div class="w-12 h-12 rounded-2xl bg-orange-600 text-white flex items-center justify-center mx-auto shadow-md shadow-orange-600/20">
             <i class="fa-solid fa-shield-halved text-xl"></i>
         </div>
-        <h1 class="mt-3 text-xl font-extrabold text-slate-900">Quick Kart Admin</h1>
-        <p class="mt-1 text-xs text-slate-500">Default credentials: Seraj / seraj123</p>
+        <h1 class="mt-3 text-xl font-extrabold text-slate-900">Smart Basket Admin</h1>
+        <p class="mt-1 text-xs text-slate-500">Authorized administrators only</p>
     </div>
 
     <div id="adminErrBox" class="hidden mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center gap-2">
@@ -73,7 +73,7 @@ if (isAdminLoggedIn()) {
         <input type="hidden" name="ajax_action" value="admin_login">
         <div>
             <label class="block text-xs font-semibold text-slate-700 mb-1.5">Username</label>
-            <input type="text" name="username" required placeholder="Seraj"
+            <input type="text" name="username" required placeholder="Admin username"
                 class="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-orange-500 focus:outline-none">
         </div>
         <div>

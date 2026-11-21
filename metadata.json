@@ -1,6 +1,6 @@
 {
-  "name": "Quick Kart",
-  "description": "Mobile-first E-commerce web application with PHP, MySQL, Tailwind CSS, AJAX, and Font Awesome.",
+  "name": "Smart Basket",
+  "description": "Smart Basket — Full-featured Indian e-commerce marketplace with Firebase Firestore real-time sync, verified Razorpay payments, and Cash on Delivery.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

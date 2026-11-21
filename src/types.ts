@@ -252,6 +252,56 @@ export interface StoreBannerSettings {
   updatedAt?: string;
 }
 
+export interface StoreSettings {
+  storeName: string;
+  supportEmail: string;
+  supportPhone: string;
+  gstin: string;
+  businessAddress: string;
+  updatedAt?: string;
+}
+
+export const DEFAULT_STORE_SETTINGS: StoreSettings = {
+  storeName: 'Smart Basket',
+  supportEmail: 'sabreensheikh545@gmail.com',
+  supportPhone: '+91 9876543210',
+  gstin: '07AABCS5142K1Z8',
+  businessAddress: 'JJ Colony, Bawana, New Delhi - 110039, India',
+};
+
+export interface AdminRecord {
+  uid: string;
+  docId?: string;
+  email: string;
+  name?: string;
+  role: 'admin';
+  active: boolean;
+  addedBy?: string;
+  created_at: string;
+  updatedAt?: string;
+}
+
+export type PaymentStatus = 'PAID' | 'PENDING' | 'COD' | 'FAILED' | 'REFUNDED';
+
+export interface PaymentAuditLog {
+  id: string;
+  docId?: string;
+  orderId?: number;
+  orderDocId?: string;
+  userId: string;
+  userEmail?: string;
+  amount: number;
+  currency: string;
+  provider: 'razorpay' | 'cod';
+  razorpayPaymentId?: string;
+  razorpayOrderId?: string;
+  razorpaySignature?: string;
+  verificationStatus: 'VERIFIED' | 'FAILED' | 'UNVERIFIED' | 'COD_PENDING';
+  verificationMessage?: string;
+  verifiedAt?: string;
+  created_at: string;
+}
+
 export interface PromoCode {
   id: string;
   docId?: string;
@@ -463,19 +513,20 @@ export const COURIER_PARTNERS = [
 ] as const;
 
 export const RETURN_REASONS = [
-  'Damaged Item',
-  'Wrong Item Delivered',
-  'Quality Issue',
-  'Missing Parts / Accessories',
-  'Defective / Not Working',
+  'Wrong/damaged item',
+  'Ordered by mistake',
+  'Delivery taking too long',
+  'Change delivery address',
+  'Quality issue / Defective',
+  'Missing parts / accessories',
 ] as const;
 
 export const CANCEL_REASONS = [
   'Ordered by mistake',
-  'Found better price',
-  'Change delivery address',
   'Delivery taking too long',
-  'Need to change payment method',
+  'Change delivery address',
+  'Wrong/damaged item',
+  'Found better price',
   'Other reason',
 ] as const;
 
@@ -530,6 +581,12 @@ export interface Order {
   stockDeducted?: boolean;
   stockRestored?: boolean;
   paymentMethod?: string;
+  paymentStatus?: PaymentStatus;
+  paymentVerified?: boolean;
+  razorpayPaymentId?: string;
+  razorpayOrderId?: string;
+  razorpaySignature?: string;
+  paymentVerifiedAt?: string;
   status: OrderStatus;
   courierName?: string;
   trackingId?: string;
@@ -699,7 +756,12 @@ export function extractPincodeFromAddress(address?: string, explicitPincode?: st
   return match ? match[1] : '';
 }
 
-export function isOnlinePaidOrder(order: Pick<Order, 'paymentMethod'>): boolean {
+export function isOnlinePaidOrder(
+  order: Pick<Order, 'paymentMethod' | 'paymentStatus' | 'paymentVerified' | 'razorpayPaymentId'>
+): boolean {
+  if (order.paymentStatus === 'FAILED' || order.paymentStatus === 'PENDING') return false;
+  if (order.paymentStatus === 'PAID' || order.paymentVerified === true) return true;
+  if (order.razorpayPaymentId && order.paymentVerified !== false) return true;
   const pm = (order.paymentMethod || '').trim().toLowerCase();
   if (!pm) return false;
   if (pm.includes('cash on delivery') || pm === 'cod' || pm.includes('(cod)')) return false;

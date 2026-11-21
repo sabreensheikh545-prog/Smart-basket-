@@ -1,0 +1,193 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==================== HELPER FUNCTIONS ====================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isVerifiedAdmin() {
+      return isSignedIn() && (
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'blocked') ||
+        (request.auth.token.email == 'sabreensheikh545@gmail.com' &&
+          request.auth.token.email_verified == true)
+      );
+    }
+
+    function isApprovedSeller() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/sellers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/sellers/$(request.auth.uid)).data.status == 'approved';
+    }
+
+    // ==================== ADMIN RBAC COLLECTION ====================
+    match /admins/{adminId} {
+      allow read: if isSignedIn();
+      allow create: if isVerifiedAdmin() || (
+        isOwner(adminId) &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.role == 'admin' &&
+        request.resource.data.active == true &&
+        request.resource.data.isMasterAdmin == true
+      );
+      allow update, delete: if isVerifiedAdmin();
+    }
+
+    // ==================== USERS ====================
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isVerifiedAdmin();
+      allow create: if isOwner(userId) &&
+        (!('role' in request.resource.data) || request.resource.data.role == 'customer' || isVerifiedAdmin());
+      allow update: if isVerifiedAdmin() || (
+        isOwner(userId) &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.status == resource.data.status
+      );
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // ==================== USER CARTS, WISHLISTS & ADDRESSES ====================
+    match /user_carts/{userId} {
+      allow read, write: if isOwner(userId) || isVerifiedAdmin();
+    }
+
+    match /wishlists/{userId} {
+      allow read, write: if isOwner(userId) || isVerifiedAdmin();
+    }
+
+    match /user_addresses/{userId} {
+      allow read, write: if isOwner(userId) || isVerifiedAdmin();
+    }
+
+    // ==================== PUBLIC CATALOG (CATEGORIES & PRODUCTS) ====================
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if isVerifiedAdmin();
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+      allow create: if isVerifiedAdmin() || (
+        isApprovedSeller() &&
+        request.resource.data.sellerId == request.auth.uid
+      );
+      allow update: if isVerifiedAdmin() || (
+        isApprovedSeller() &&
+        resource.data.sellerId == request.auth.uid
+      ) || (
+        // Allow authenticated buyers to adjust stock during order placement / cancel / return
+        isSignedIn() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'updatedAt'])
+      );
+      allow delete: if isVerifiedAdmin() || (
+        isApprovedSeller() &&
+        resource.data.sellerId == request.auth.uid
+      );
+    }
+
+    // ==================== ORDERS & RETURN REQUESTS ====================
+    match /orders/{orderId} {
+      allow read: if isVerifiedAdmin() ||
+        (isSignedIn() && (
+          resource.data.userId == request.auth.uid ||
+          (isApprovedSeller() && resource.data.sellerIds.hasAny([request.auth.uid]))
+        ));
+      allow create: if isSignedIn() &&
+        request.resource.data.userId == request.auth.uid &&
+        (
+          request.resource.data.paymentStatus == 'COD' ||
+          (
+            request.resource.data.paymentStatus == 'PAID' &&
+            request.resource.data.paymentVerified == true &&
+            request.resource.data.razorpayPaymentId is string &&
+            request.resource.data.razorpayOrderId is string &&
+            request.resource.data.razorpaySignature is string
+          )
+        );
+      allow update: if isVerifiedAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid) ||
+        (isApprovedSeller() && resource.data.sellerIds.hasAny([request.auth.uid]));
+      allow delete: if isVerifiedAdmin();
+    }
+
+    match /return_requests/{reqId} {
+      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isVerifiedAdmin();
+    }
+
+    // ==================== RAZORPAY PAYMENT AUDIT LOGS ====================
+    match /payment_audit_logs/{logId} {
+      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create, update: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow delete: if false; // Immutable payment audit trail
+    }
+
+    // ==================== SELLERS & PAYOUTS ====================
+    match /sellers/{sellerId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.auth.uid == sellerId && request.resource.data.status == 'pending';
+      allow update: if isVerifiedAdmin() || (
+        isOwner(sellerId) &&
+        request.resource.data.status == resource.data.status
+      );
+      allow delete: if isVerifiedAdmin();
+    }
+
+    match /payout_requests/{reqId} {
+      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.sellerId == request.auth.uid);
+      allow create: if isApprovedSeller() && request.resource.data.sellerId == request.auth.uid;
+      allow update, delete: if isVerifiedAdmin();
+    }
+
+    // ==================== PROMOS, SETTINGS, SUPPORT, REVIEWS & Q&A ====================
+    match /promo_codes/{promoId} {
+      allow read: if true;
+      allow create, delete: if isVerifiedAdmin();
+      allow update: if isVerifiedAdmin() || (
+        isSignedIn() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount', 'updatedAt'])
+      );
+    }
+
+    match /settings/{settingId} {
+      allow read: if true;
+      allow write: if isVerifiedAdmin();
+    }
+
+    match /support_tickets/{ticketId} {
+      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow delete: if isVerifiedAdmin();
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow create, update: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow delete: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+    }
+
+    match /product_questions/{questionId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isVerifiedAdmin() || isApprovedSeller();
+      allow delete: if isVerifiedAdmin();
+    }
+
+    match /delivery_boys/{riderId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn();
+      allow delete: if isVerifiedAdmin();
+    }
+  }
+}

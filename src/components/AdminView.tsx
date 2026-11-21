@@ -1,34 +1,52 @@
 import React, { useEffect, useState } from 'react';
 import {
+  User as FirebaseUser,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
+import { auth, getFirebaseAuthErrorMessage, googleProvider } from '../firebase';
+import {
   assignOrderRiderFirestore,
+  checkHasAnyAdminFirestore,
+  claimMasterAdminFirestore,
   deleteCategoryFirestore,
   deleteDeliveryBoyFirestore,
   deleteProductFirestore,
   deleteUserFirestore,
   filterOrderForSeller,
+  grantAdminRoleFirestore,
   markSellerPayoutPaidFirestore,
   reviewRiderKycFirestore,
+  revokeAdminRoleFirestore,
   saveCategoryFirestore,
   saveDeliveryBoyFirestore,
   saveProductFirestore,
   saveStoreBannerFirestore,
+  saveStoreSettingsFirestore,
   settleRiderCodCashFirestore,
   shipOrderViaCourierFirestore,
+  subscribeAdminStatusFirestore,
+  subscribeAllAdminsFirestore,
   subscribeAllOrdersFirestore,
   subscribeAllSellersFirestore,
   subscribeAllSupportTicketsFirestore,
   subscribeAllUsersFirestore,
   subscribeDeliveryBoysFirestore,
   subscribeDeliverySettingsFirestore,
+  subscribePaymentAuditLogsFirestore,
   subscribePayoutRequestsFirestore,
   subscribeProductQuestionsFirestore,
   subscribePromoCodesFirestore,
   subscribeStoreBannerFirestore,
+  subscribeStoreSettingsFirestore,
   toggleDeliveryBoyStatusFirestore,
   toggleUserBlockFirestore,
   updateOrderStatusFirestore,
   updateOrderTrackingFirestore,
   updateSellerStatusFirestore,
+  verifyAdminAccessFirestore,
 } from '../services/firestoreService';
 import { AdminFinancePanel } from './AdminFinancePanel';
 import { AdminPromosPanel } from './AdminPromosPanel';
@@ -38,35 +56,37 @@ import { TaxInvoiceModal } from './TaxInvoiceModal';
 import {
   ASSETS,
   IMAGE_CHOICES,
-  getBootstrapData,
   getDeliverySettingsLocal,
+  getPaymentAuditLogsLocal,
   getPayoutRequestsLocal,
   getProductQuestionsLocal,
   getPromoCodesLocal,
   getStoreBannerLocal,
+  getStoreSettingsLocal,
   getStoredDeliveryBoysLocal,
   getStoredSellersLocal,
   getSupportTicketsLocal,
-  loginAdminLocal,
   saveProductLocal,
-  setStoredAdminLoggedIn,
-  updateAdminSettingsLocal,
 } from '../store/localStore';
 import {
+  AdminRecord,
   COURIER_PARTNERS,
   Category,
   DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
   DeliverySettings,
   ORDER_STATUS_OPTIONS,
   Order,
   OrderStatus,
+  PaymentAuditLog,
   PayoutRequest,
   Product,
   ProductQuestion,
   PromoCode,
   SellerProfile,
   StoreBannerSettings,
+  StoreSettings,
   SupportTicket,
   User,
   buildWhatsAppOrderShareUrl,
@@ -154,7 +174,7 @@ interface Props {
   products: Product[];
   orders: Order[];
   users: User[];
-  adminUsername: string;
+  adminUsername?: string;
   onRefresh: () => void;
   onExitAdmin: () => void;
   showLoader: (text?: string) => void;
@@ -174,7 +194,18 @@ export const AdminView: React.FC<Props> = ({
   hideLoader,
   showModal,
 }) => {
-  const [isAdminLoggedIn, setIsAdminLoggedIn] = useState<boolean>(() => getBootstrapData().adminLoggedIn);
+  // Real Firebase Auth + Firestore Admin RBAC state (zero hardcoded credentials)
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(() => auth.currentUser);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [adminCheckLoading, setAdminCheckLoading] = useState<boolean>(true);
+  const [isAdminVerified, setIsAdminVerified] = useState<boolean>(false);
+  const [verifiedAdminRecord, setVerifiedAdminRecord] = useState<AdminRecord | null>(null);
+  const [accessDeniedReason, setAccessDeniedReason] = useState<string>('');
+  const [hasAnyAdmin, setHasAnyAdmin] = useState<boolean | null>(null);
+  const [checkingAdminsEmpty, setCheckingAdminsEmpty] = useState<boolean>(false);
+  const [claimingMaster, setClaimingMaster] = useState<boolean>(false);
+  const [adminCheckNotice, setAdminCheckNotice] = useState<string>('');
+
   const [adminTab, setAdminTab] = useState<AdminTab>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
@@ -195,12 +226,17 @@ export const AdminView: React.FC<Props> = ({
   const [liveProductQuestions, setLiveProductQuestions] = useState<ProductQuestion[]>(() =>
     getProductQuestionsLocal()
   );
+  const [liveAdmins, setLiveAdmins] = useState<AdminRecord[]>([]);
+  const [livePaymentLogs, setLivePaymentLogs] = useState<PaymentAuditLog[]>(() =>
+    getPaymentAuditLogsLocal()
+  );
   const [invoiceModalOrder, setInvoiceModalOrder] = useState<Order | null>(null);
 
-  // Admin Login Form
-  const [loginUser, setLoginUser] = useState('Seraj');
-  const [loginPass, setLoginPass] = useState('seraj123');
+  // Firebase Admin Sign-In Form (no default or hardcoded password)
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
 
   // Category Modal State
   const [catModalOpen, setCatModalOpen] = useState(false);
@@ -254,17 +290,85 @@ export const AdminView: React.FC<Props> = ({
   // KYC Document Lightbox Preview
   const [kycLightbox, setKycLightbox] = useState<{ title: string; subtitle: string; src: string } | null>(null);
 
-  // Admin Settings & Store Banner (settings/banner)
-  const [settingsUser, setSettingsUser] = useState(adminUsername);
-  const [settingsPass, setSettingsPass] = useState('');
+  // Firestore Store Settings (settings/store), Store Banner (settings/banner) & RBAC Admin Grant Form
+  const [storeSettings, setStoreSettings] = useState<StoreSettings>(() => getStoreSettingsLocal() || DEFAULT_STORE_SETTINGS);
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminName, setNewAdminName] = useState('');
   const [storeBanner, setStoreBanner] = useState<StoreBannerSettings | null>(() => getStoreBannerLocal());
   const [bannerTitle, setBannerTitle] = useState<string>(() => getStoreBannerLocal()?.title || '');
   const [bannerSubtitle, setBannerSubtitle] = useState<string>(() => getStoreBannerLocal()?.subtitle || '');
   const [bannerImageUrl, setBannerImageUrl] = useState<string>(() => getStoreBannerLocal()?.imageUrl || '');
   const [bannerUploading, setBannerUploading] = useState(false);
 
+  // Track Firebase Auth session & verify against Firestore admins / users/{uid}.role === 'admin'
   useEffect(() => {
-    if (!isAdminLoggedIn) return;
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      setFirebaseUser(fbUser);
+      setAuthReady(true);
+      if (!fbUser) {
+        setIsAdminVerified(false);
+        setVerifiedAdminRecord(null);
+        setAccessDeniedReason('');
+        setHasAnyAdmin(null);
+        setAdminCheckNotice('');
+        setAdminCheckLoading(false);
+      }
+    });
+    return () => unsubAuth();
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseUser) return;
+    let active = true;
+    setAdminCheckLoading(true);
+    setAccessDeniedReason('');
+    setAdminCheckNotice('');
+
+    verifyAdminAccessFirestore({
+      uid: firebaseUser.uid,
+      email: firebaseUser.email,
+      displayName: firebaseUser.displayName,
+    }).then(async (res) => {
+      if (!active) return;
+      setIsAdminVerified(res.isAdmin);
+      setVerifiedAdminRecord(res.adminRecord || null);
+      setAccessDeniedReason(res.isAdmin ? '' : res.reason || 'Admin privileges not found for this account.');
+      setAdminCheckLoading(false);
+
+      if (!res.isAdmin) {
+        setCheckingAdminsEmpty(true);
+        const existingCheck = await checkHasAnyAdminFirestore();
+        if (!active) return;
+        setHasAnyAdmin(existingCheck.hasAnyAdmin);
+        setAdminCheckNotice(existingCheck.error || '');
+        setCheckingAdminsEmpty(false);
+      } else {
+        setHasAnyAdmin(true);
+      }
+    });
+
+    const unsubAdminStatus = subscribeAdminStatusFirestore(
+      firebaseUser.uid,
+      firebaseUser.email || undefined,
+      (isAdmin, rec) => {
+        if (!active) return;
+        setIsAdminVerified(isAdmin);
+        setVerifiedAdminRecord(rec);
+        if (isAdmin) {
+          setAccessDeniedReason('');
+          setHasAnyAdmin(true);
+        }
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubAdminStatus();
+    };
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    if (!isAdminVerified) return;
     const unsubOrders = subscribeAllOrdersFirestore(
       (list) => setLiveOrders(list),
       (errMsg) => showModal({ title: 'Orders Sync Notice', message: errMsg, type: 'error' })
@@ -282,6 +386,7 @@ export const AdminView: React.FC<Props> = ({
       setBannerSubtitle(banner?.subtitle || '');
       setBannerImageUrl(banner?.imageUrl || '');
     });
+    const unsubStoreSettings = subscribeStoreSettingsFirestore((s) => setStoreSettings(s));
     const unsubPromos = subscribePromoCodesFirestore((promos) => setLivePromos(promos));
     const unsubPayouts = subscribePayoutRequestsFirestore((reqs) => setLivePayoutRequests(reqs));
     const unsubTickets = subscribeAllSupportTicketsFirestore((tickets) =>
@@ -290,6 +395,8 @@ export const AdminView: React.FC<Props> = ({
     const unsubQuestions = subscribeProductQuestionsFirestore((qs) =>
       setLiveProductQuestions(qs)
     );
+    const unsubAdmins = subscribeAllAdminsFirestore((admins) => setLiveAdmins(admins));
+    const unsubPaymentLogs = subscribePaymentAuditLogsFirestore((logs) => setLivePaymentLogs(logs));
     return () => {
       unsubOrders();
       unsubUsers();
@@ -297,81 +404,349 @@ export const AdminView: React.FC<Props> = ({
       unsubRiders();
       unsubDelivery();
       unsubBanner();
+      unsubStoreSettings();
       unsubPromos();
       unsubPayouts();
       unsubTickets();
       unsubQuestions();
+      unsubAdmins();
+      unsubPaymentLogs();
     };
-  }, [isAdminLoggedIn, showModal]);
+  }, [isAdminVerified, showModal]);
 
-  const handleAdminLogin = (e: React.FormEvent) => {
+  const activeAdminDisplayName =
+    verifiedAdminRecord?.name ||
+    firebaseUser?.displayName ||
+    adminUsername ||
+    'Smart Basket Admin';
+  const activeAdminEmail = verifiedAdminRecord?.email || firebaseUser?.email || '';
+  const activeAdminInitials = activeAdminDisplayName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || '')
+    .join('') || 'SB';
+
+  const handleFirebaseEmailAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginErr('');
-    showLoader('Signing in...');
-    const res = loginAdminLocal(loginUser, loginPass);
-    hideLoader();
-    if (res.success) {
-      setIsAdminLoggedIn(true);
-    } else {
-      setLoginErr(res.message);
+    if (!loginEmail.trim() || !loginPass) {
+      setLoginErr('Please enter your Firebase Admin email and password.');
+      return;
+    }
+    setAuthBusy(true);
+    showLoader('Signing in & verifying Firebase Admin role...');
+    try {
+      const cred = await signInWithEmailAndPassword(auth, loginEmail.trim(), loginPass);
+      const check = await verifyAdminAccessFirestore({
+        uid: cred.user.uid,
+        email: cred.user.email,
+        displayName: cred.user.displayName,
+      });
+      setLoginPass('');
+      if (check.isAdmin) {
+        setIsAdminVerified(true);
+        setVerifiedAdminRecord(check.adminRecord || null);
+        setHasAnyAdmin(true);
+        setAccessDeniedReason('');
+      } else {
+        setIsAdminVerified(false);
+        setAccessDeniedReason(
+          check.reason || 'This account does not yet have role: "admin" in Firestore.'
+        );
+        setCheckingAdminsEmpty(true);
+        const existingCheck = await checkHasAnyAdminFirestore();
+        setHasAnyAdmin(existingCheck.hasAnyAdmin);
+        setAdminCheckNotice(existingCheck.error || '');
+        setCheckingAdminsEmpty(false);
+      }
+    } catch (err) {
+      setLoginErr(getFirebaseAuthErrorMessage(err));
+    } finally {
+      setAuthBusy(false);
+      hideLoader();
     }
   };
 
-  if (!isAdminLoggedIn) {
+  const handleFirebaseGoogleAdminLogin = async () => {
+    setLoginErr('');
+    setAuthBusy(true);
+    showLoader('Signing in with Google...');
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      const check = await verifyAdminAccessFirestore({
+        uid: cred.user.uid,
+        email: cred.user.email,
+        displayName: cred.user.displayName,
+      });
+      if (check.isAdmin) {
+        setIsAdminVerified(true);
+        setVerifiedAdminRecord(check.adminRecord || null);
+        setHasAnyAdmin(true);
+        setAccessDeniedReason('');
+      } else {
+        setIsAdminVerified(false);
+        setAccessDeniedReason(
+          check.reason || 'This Google account does not yet have role: "admin" in Firestore.'
+        );
+        setCheckingAdminsEmpty(true);
+        const existingCheck = await checkHasAnyAdminFirestore();
+        setHasAnyAdmin(existingCheck.hasAnyAdmin);
+        setAdminCheckNotice(existingCheck.error || '');
+        setCheckingAdminsEmpty(false);
+      }
+    } catch (err) {
+      setLoginErr(getFirebaseAuthErrorMessage(err));
+    } finally {
+      setAuthBusy(false);
+      hideLoader();
+    }
+  };
+
+  const handleClaimMasterAdmin = async () => {
+    if (!firebaseUser) {
+      setLoginErr('Please sign in with your Firebase account first to claim Master Admin.');
+      return;
+    }
+    setLoginErr('');
+    setClaimingMaster(true);
+    showLoader('Setting up Master Admin role in Firestore...');
+    try {
+      const res = await claimMasterAdminFirestore({
+        uid: firebaseUser.uid,
+        email: firebaseUser.email,
+        displayName: firebaseUser.displayName,
+      });
+      if (res.success) {
+        setIsAdminVerified(true);
+        setVerifiedAdminRecord(res.adminRecord || null);
+        setHasAnyAdmin(true);
+        setAccessDeniedReason('');
+        onRefresh();
+        showModal({
+          title: 'Master Admin Activated',
+          message: res.message,
+          type: 'success',
+        });
+      } else {
+        setLoginErr(res.message);
+        const existingCheck = await checkHasAnyAdminFirestore();
+        setHasAnyAdmin(existingCheck.hasAnyAdmin);
+        setAdminCheckNotice(existingCheck.error || '');
+      }
+    } finally {
+      setClaimingMaster(false);
+      hideLoader();
+    }
+  };
+
+  const handleAdminSignOut = async () => {
+    showLoader('Signing out...');
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore sign-out errors
+    } finally {
+      setIsAdminVerified(false);
+      setVerifiedAdminRecord(null);
+      setAccessDeniedReason('');
+      setHasAnyAdmin(null);
+      setAdminCheckNotice('');
+      hideLoader();
+    }
+  };
+
+  if (!authReady || adminCheckLoading) {
     return (
       <div className="min-h-screen bg-[#F1F3F6] flex items-center justify-center p-4">
-        <div className="w-full max-w-sm bg-white rounded-2xl border border-slate-200 shadow-lg overflow-hidden">
+        <div className="w-full max-w-sm bg-white rounded-2xl border border-slate-200 shadow-lg p-6 text-center space-y-3">
+          <div className="w-12 h-12 rounded-xl bg-[#2874F0] text-[#FFE500] flex items-center justify-center mx-auto">
+            <i className="fa-solid fa-shield-halved text-xl animate-pulse"></i>
+          </div>
+          <h1 className="text-base font-extrabold text-slate-900">Verifying Admin Session</h1>
+          <p className="text-xs text-slate-500">
+            Checking Firebase Authentication &amp; Firestore Admin role permissions...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAdminVerified) {
+    return (
+      <div className="min-h-screen bg-[#F1F3F6] flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-lg overflow-hidden">
           <div className="bg-[#2874F0] px-6 py-6 text-center text-white">
             <div className="w-12 h-12 rounded-xl bg-[#FFE500] text-[#2874F0] flex items-center justify-center mx-auto shadow-sm">
               <i className="fa-solid fa-shield-halved text-xl"></i>
             </div>
-            <h1 className="mt-3 text-xl font-extrabold tracking-tight">Smart Basket Admin</h1>
-            <p className="mt-1 text-xs text-blue-100">Default credentials: Seraj / seraj123</p>
+            <h1 className="mt-3 text-xl font-extrabold tracking-tight">Smart Basket Admin Portal</h1>
+            <p className="mt-1 text-xs text-blue-100">
+              Sign in with your Admin Firebase account or complete one-time Master Admin setup
+            </p>
           </div>
-          <div className="p-6">
+
+          <div className="p-6 space-y-4">
+            {/* Signed-in non-admin status & One-Time Master Admin Claim */}
+            {firebaseUser && (
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        Signed-In Firebase Account
+                      </p>
+                      <p className="text-xs font-extrabold text-slate-900 truncate">
+                        {firebaseUser.email || firebaseUser.uid}
+                      </p>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-extrabold shrink-0">
+                      Not Admin Yet
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    {accessDeniedReason ||
+                      'This Firebase account does not yet have role: "admin" in Firestore users/{uid}.'}
+                  </p>
+                </div>
+
+                {checkingAdminsEmpty ? (
+                  <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-[#2874F0] text-xs font-semibold flex items-center gap-2">
+                    <i className="fa-solid fa-spinner fa-spin"></i>
+                    <span>Checking Firestore admins collection for initial setup eligibility...</span>
+                  </div>
+                ) : hasAnyAdmin === false ? (
+                  <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-3">
+                    <div className="flex items-start gap-2.5">
+                      <div className="w-9 h-9 rounded-lg bg-[#2E7D32] text-white flex items-center justify-center shrink-0">
+                        <i className="fa-solid fa-crown text-sm text-[#FFE500]"></i>
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="text-xs font-extrabold text-emerald-950">
+                          One-Time Master Admin Setup Available
+                        </h2>
+                        <p className="text-[11px] text-emerald-800 mt-0.5 leading-relaxed">
+                          No admin exists yet in your Firestore <code className="font-mono font-bold">admins</code> collection. Claim Master Admin now to assign <code className="font-mono font-bold">role: &quot;admin&quot;</code> to{' '}
+                          <span className="font-bold">{firebaseUser.email || firebaseUser.uid}</span>. This button locks permanently once claimed.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={claimingMaster || authBusy}
+                      onClick={handleClaimMasterAdmin}
+                      className="w-full h-11 rounded-xl bg-[#2E7D32] hover:bg-[#236327] text-white text-xs sm:text-sm font-extrabold transition flex items-center justify-center gap-2 disabled:opacity-60 shadow-sm"
+                    >
+                      <i className="fa-solid fa-user-shield"></i>
+                      <span>
+                        {claimingMaster
+                          ? 'Claiming Master Admin...'
+                          : 'Claim Master Admin Role (One-Time)'}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 space-y-2">
+                    <div className="flex items-start gap-2 text-xs font-bold">
+                      <i className="fa-solid fa-lock mt-0.5 shrink-0"></i>
+                      <span>Admin Role Required</span>
+                    </div>
+                    <p className="text-[11px] text-rose-700 leading-relaxed">
+                      An Admin account is already configured in Firestore. Sign in below with your authorized Admin Firebase account or ask an existing Admin to grant your email access in Admin Settings.
+                    </p>
+                    {adminCheckNotice && (
+                      <p className="text-[10px] text-rose-600 font-medium bg-white/70 rounded-lg px-2.5 py-1.5 border border-rose-200">
+                        Firestore check note: {adminCheckNotice}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleAdminSignOut}
+                      className="w-full py-2 rounded-lg bg-white border border-rose-300 text-rose-700 text-xs font-bold hover:bg-rose-100 transition"
+                    >
+                      <i className="fa-solid fa-right-from-bracket mr-1.5"></i>
+                      Sign Out Current Account
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {loginErr && (
-              <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center gap-2">
-                <i className="fa-solid fa-circle-exclamation"></i>
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2">
+                <i className="fa-solid fa-circle-exclamation mt-0.5 shrink-0"></i>
                 <span>{loginErr}</span>
               </div>
             )}
-            <form onSubmit={handleAdminLogin} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Username</label>
-                <input
-                  type="text"
-                  value={loginUser}
-                  onChange={(e) => setLoginUser(e.target.value)}
-                  required
-                  placeholder="Seraj"
-                  className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
+
+            {/* Always-available Firebase Email/Password & Google Admin Sign-In */}
+            <div className={firebaseUser ? 'pt-3 border-t border-slate-200 space-y-3.5' : 'space-y-3.5'}>
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 text-center">
+                {firebaseUser ? 'Or Sign In With Another Admin Account' : 'Sign In With Firebase Admin Account'}
+              </p>
+
+              <form onSubmit={handleFirebaseEmailAdminLogin} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Admin Firebase Email
+                  </label>
+                  <input
+                    type="email"
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    required
+                    autoComplete="username"
+                    placeholder="Enter your Firebase email"
+                    className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Firebase Password
+                  </label>
+                  <input
+                    type="password"
+                    value={loginPass}
+                    onChange={(e) => setLoginPass(e.target.value)}
+                    required
+                    autoComplete="current-password"
+                    placeholder="Enter your Firebase password"
+                    className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={authBusy || claimingMaster}
+                  className="w-full h-11 rounded-xl bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:opacity-60 transition flex items-center justify-center gap-2"
+                >
+                  <span>{authBusy ? 'Verifying...' : 'Sign In with Firebase Email'}</span>
+                  <i className="fa-solid fa-arrow-right text-xs"></i>
+                </button>
+              </form>
+
+              <div className="flex items-center gap-2.5 text-[11px] text-slate-400">
+                <div className="h-px flex-1 bg-slate-200" />
+                <span>OR</span>
+                <div className="h-px flex-1 bg-slate-200" />
               </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Password</label>
-                <input
-                  type="password"
-                  value={loginPass}
-                  onChange={(e) => setLoginPass(e.target.value)}
-                  required
-                  placeholder="seraj123"
-                  className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
-              </div>
+
               <button
-                type="submit"
-                className="w-full h-11 rounded-xl bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] transition flex items-center justify-center gap-2"
+                type="button"
+                disabled={authBusy || claimingMaster}
+                onClick={handleFirebaseGoogleAdminLogin}
+                className="w-full h-11 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-sm font-bold transition flex items-center justify-center gap-2.5 disabled:opacity-60"
               >
-                <span>Sign In to Admin</span>
-                <i className="fa-solid fa-arrow-right text-xs"></i>
+                <i className="fa-brands fa-google text-[#2874F0]"></i>
+                <span>Sign in with Admin Google Account</span>
               </button>
-            </form>
+            </div>
+
             <button
               type="button"
               onClick={onExitAdmin}
-              className="mt-5 w-full min-h-[44px] text-center text-xs font-semibold text-[#2874F0] hover:underline"
+              className="w-full min-h-[40px] text-center text-xs font-semibold text-[#2874F0] hover:underline"
             >
-              <i className="fa-solid fa-arrow-left mr-1"></i> Back to Storefront
+              <i className="fa-solid fa-arrow-left mr-1"></i> Back to Smart Basket Storefront
             </button>
           </div>
         </div>
@@ -740,7 +1115,7 @@ export const AdminView: React.FC<Props> = ({
       confirmText: 'Confirm & Settle Cash',
       onConfirm: async () => {
         showLoader('Settling COD cash...');
-        const res = await settleRiderCodCashFirestore(rider, `Collected by ${adminUsername}`);
+        const res = await settleRiderCodCashFirestore(rider, `Collected by ${activeAdminDisplayName}`);
         hideLoader();
         setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
         showModal({
@@ -944,7 +1319,7 @@ export const AdminView: React.FC<Props> = ({
     const res = await markSellerPayoutPaidFirestore(seller, amount, {
       utrNumber: options.utrNumber,
       requestId: options.requestId,
-      paidBy: adminUsername,
+      paidBy: activeAdminDisplayName,
     });
     hideLoader();
     if (res.success && res.seller) {
@@ -1045,14 +1420,57 @@ export const AdminView: React.FC<Props> = ({
     });
   };
 
-  const saveAdminSettings = (e: React.FormEvent) => {
+  const handleSaveStoreSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    showLoader('Saving...');
-    const res = updateAdminSettingsLocal(settingsUser, settingsPass);
+    showLoader('Saving store settings to Firestore...');
+    const res = await saveStoreSettingsFirestore(storeSettings);
     hideLoader();
-    setSettingsPass('');
+    setStoreSettings(res.settings);
     onRefresh();
-    showModal({ title: res.success ? 'Saved' : 'Error', message: res.message, type: res.success ? 'success' : 'error' });
+    showModal({
+      title: res.success ? 'Store Settings Saved' : 'Sync Notice',
+      message: res.message,
+      type: res.success ? 'success' : 'error',
+    });
+  };
+
+  const handleGrantAdminRole = async (e: React.FormEvent) => {
+    e.preventDefault();
+    showLoader('Authorizing admin in Firestore...');
+    const res = await grantAdminRoleFirestore({
+      email: newAdminEmail,
+      name: newAdminName,
+      addedBy: activeAdminEmail || activeAdminDisplayName,
+    });
+    hideLoader();
+    if (res.success) {
+      setNewAdminEmail('');
+      setNewAdminName('');
+    }
+    showModal({
+      title: res.success ? 'Admin Access Granted' : 'Validation Error',
+      message: res.message,
+      type: res.success ? 'success' : 'error',
+    });
+  };
+
+  const handleRevokeAdminRole = (adminRec: AdminRecord) => {
+    showModal({
+      title: 'Revoke Admin Access',
+      message: `Remove Admin privileges from ${adminRec.email}? They will lose Admin Panel access immediately.`,
+      type: 'error',
+      confirmText: 'Revoke Access',
+      onConfirm: async () => {
+        showLoader('Revoking admin role...');
+        const res = await revokeAdminRoleFirestore(adminRec);
+        hideLoader();
+        showModal({
+          title: res.success ? 'Access Revoked' : 'Cannot Revoke',
+          message: res.message,
+          type: res.success ? 'success' : 'error',
+        });
+      },
+    });
   };
 
   const handleBannerPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1180,12 +1598,12 @@ export const AdminView: React.FC<Props> = ({
               className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/20 transition text-left"
             >
               <span className="w-7 h-7 rounded-full bg-[#FFE500] text-[#2874F0] text-xs font-extrabold flex items-center justify-center shrink-0">
-                MS
+                {activeAdminInitials}
               </span>
               <div className="leading-tight min-w-0">
-                <p className="text-[11px] sm:text-xs font-bold text-white truncate max-w-[105px] sm:max-w-none">Md. Seraj (Mudassir)</p>
+                <p className="text-[11px] sm:text-xs font-bold text-white truncate max-w-[105px] sm:max-w-none">{activeAdminDisplayName}</p>
                 <span className="inline-block text-[9px] font-extrabold uppercase tracking-wide px-1.5 py-0.2 rounded bg-[#FFE500] text-[#2874F0]">
-                  Store Owner
+                  Verified Admin
                 </span>
               </div>
             </button>
@@ -1207,15 +1625,15 @@ export const AdminView: React.FC<Props> = ({
         <div className="px-5 py-4 bg-[#2874F0] text-white flex items-start justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-full bg-[#FFE500] text-[#2874F0] font-extrabold text-sm flex items-center justify-center shrink-0">
-              MS
+              {activeAdminInitials}
             </div>
             <div className="min-w-0">
-              <p className="text-sm font-extrabold text-white truncate">Md. Seraj (Mudassir)</p>
+              <p className="text-sm font-extrabold text-white truncate">{activeAdminDisplayName}</p>
               <div className="mt-1 flex items-center gap-1.5">
                 <span className="px-1.5 py-0.5 rounded bg-[#FFE500] text-[#2874F0] text-[10px] font-extrabold uppercase">
-                  Store Owner
+                  Firebase Admin
                 </span>
-                <span className="text-[11px] text-blue-100 truncate">@{adminUsername}</span>
+                <span className="text-[11px] text-blue-100 truncate">{activeAdminEmail}</span>
               </div>
             </div>
           </div>
@@ -1258,16 +1676,23 @@ export const AdminView: React.FC<Props> = ({
             </button>
           ))}
         </nav>
-        <div className="p-4 border-t border-slate-100">
+        <div className="p-4 border-t border-slate-100 space-y-2">
           <button
             type="button"
             onClick={() => {
-              setStoredAdminLoggedIn(false);
-              setIsAdminLoggedIn(false);
+              setSidebarOpen(false);
+              onExitAdmin();
             }}
+            className="w-full py-2.5 rounded-xl bg-slate-100 text-slate-700 text-sm font-bold hover:bg-slate-200"
+          >
+            <i className="fa-solid fa-store mr-2"></i>Back to Storefront
+          </button>
+          <button
+            type="button"
+            onClick={handleAdminSignOut}
             className="w-full py-2.5 rounded-xl bg-rose-50 text-rose-600 text-sm font-bold hover:bg-rose-100"
           >
-            <i className="fa-solid fa-right-from-bracket mr-2"></i>Logout
+            <i className="fa-solid fa-right-from-bracket mr-2"></i>Sign Out Firebase Admin
           </button>
         </div>
       </aside>
@@ -1279,17 +1704,17 @@ export const AdminView: React.FC<Props> = ({
             <div className="bg-white rounded-xl border border-slate-200/80 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3.5 min-w-0">
                 <div className="w-12 h-12 rounded-full bg-[#2874F0] text-[#FFE500] font-extrabold text-base flex items-center justify-center shrink-0 shadow-xs">
-                  MS
+                  {activeAdminInitials}
                 </div>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-base sm:text-lg font-extrabold text-slate-900 truncate">Md. Seraj (Mudassir)</h2>
+                    <h2 className="text-base sm:text-lg font-extrabold text-slate-900 truncate">{activeAdminDisplayName}</h2>
                     <span className="px-2 py-0.5 rounded-sm bg-[#2874F0] text-[#FFE500] text-[10px] font-extrabold uppercase tracking-wide">
-                      Store Owner
+                      Verified Firebase Admin
                     </span>
                   </div>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Admin Username: <span className="font-semibold text-slate-700">{adminUsername}</span> · Smart Basket Store Management
+                  <p className="text-xs text-slate-500 mt-0.5 truncate">
+                    Firebase Account: <span className="font-semibold text-slate-700">{activeAdminEmail}</span> · Smart Basket Store Management
                   </p>
                 </div>
               </div>
@@ -3041,37 +3466,230 @@ export const AdminView: React.FC<Props> = ({
               </div>
             </form>
 
-            {/* Admin Profile & Credentials */}
+            {/* Firestore Store Settings & Authorized Firebase Admins (RBAC) */}
             <div className="space-y-4">
               <div className="bg-white rounded-2xl border border-slate-200 p-5 flex items-center gap-3.5">
                 <div className="w-12 h-12 rounded-full bg-[#2874F0] text-[#FFE500] font-extrabold text-base flex items-center justify-center shrink-0">
-                  MS
+                  {activeAdminInitials}
                 </div>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-base font-extrabold text-slate-900">Md. Seraj (Mudassir)</h2>
+                    <h2 className="text-base font-extrabold text-slate-900 truncate">{activeAdminDisplayName}</h2>
                     <span className="px-2 py-0.5 rounded-sm bg-[#2874F0] text-[#FFE500] text-[10px] font-extrabold uppercase tracking-wide">
-                      Store Owner
+                      Firebase Verified
                     </span>
                   </div>
-                  <p className="text-xs text-slate-500 mt-0.5">Login Username: {adminUsername}</p>
+                  <p className="text-xs text-slate-500 mt-0.5 truncate">{activeAdminEmail}</p>
                 </div>
               </div>
 
-              <form onSubmit={saveAdminSettings} className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
-                <h1 className="text-base sm:text-lg font-extrabold text-slate-900">Admin Profile &amp; Credentials</h1>
+              {/* Store Profile & GST Settings synced to Firestore settings/store */}
+              <form onSubmit={handleSaveStoreSettings} className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-3.5">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Username</label>
-                  <input type="text" value={settingsUser} onChange={(e) => setSettingsUser(e.target.value)} required className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm" />
+                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                    Store Settings (Firestore Synced)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Synced live to <span className="font-mono">settings/store</span> across all devices.
+                  </p>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">New Password (optional)</label>
-                  <input type="password" value={settingsPass} onChange={(e) => setSettingsPass(e.target.value)} placeholder="Min 6 characters" className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm" />
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Store Brand Name</label>
+                  <input
+                    type="text"
+                    value={storeSettings.storeName}
+                    onChange={(e) => setStoreSettings((s) => ({ ...s, storeName: e.target.value }))}
+                    required
+                    className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
                 </div>
-                <button type="submit" className="w-full h-11 rounded-xl bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition">
-                  Save Changes
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Support Email</label>
+                    <input
+                      type="email"
+                      value={storeSettings.supportEmail}
+                      onChange={(e) => setStoreSettings((s) => ({ ...s, supportEmail: e.target.value }))}
+                      required
+                      className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Support Phone</label>
+                    <input
+                      type="text"
+                      value={storeSettings.supportPhone}
+                      onChange={(e) => setStoreSettings((s) => ({ ...s, supportPhone: e.target.value }))}
+                      required
+                      className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">GSTIN</label>
+                  <input
+                    type="text"
+                    value={storeSettings.gstin}
+                    onChange={(e) => setStoreSettings((s) => ({ ...s, gstin: e.target.value.toUpperCase() }))}
+                    className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-mono focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Registered Business Address</label>
+                  <input
+                    type="text"
+                    value={storeSettings.businessAddress}
+                    onChange={(e) => setStoreSettings((s) => ({ ...s, businessAddress: e.target.value }))}
+                    className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="w-full h-11 rounded-xl bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition"
+                >
+                  Save Store Settings to Firestore
                 </button>
               </form>
+
+              {/* Authorized Firebase Admins (RBAC Management) */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+                <div>
+                  <h2 className="text-base font-extrabold text-slate-900">
+                    Authorized Firebase Admins
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Only accounts in Firestore <span className="font-mono">admins</span> or <span className="font-mono">users/{'{uid}'}.role = &quot;admin&quot;</span> can open Admin Panel.
+                  </p>
+                </div>
+
+                <form onSubmit={handleGrantAdminRole} className="space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="email"
+                      value={newAdminEmail}
+                      onChange={(e) => setNewAdminEmail(e.target.value)}
+                      required
+                      placeholder="New admin Firebase email"
+                      className="h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={newAdminName}
+                      onChange={(e) => setNewAdminName(e.target.value)}
+                      placeholder="Display name (optional)"
+                      className="h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="w-full h-10 rounded-xl bg-[#2E7D32] text-white text-xs font-bold hover:bg-emerald-800 transition"
+                  >
+                    <i className="fa-solid fa-user-shield mr-1.5"></i>Grant Admin Role
+                  </button>
+                </form>
+
+                <div className="divide-y divide-slate-100">
+                  {liveAdmins.length === 0 ? (
+                    <p className="text-xs text-slate-400 py-2">
+                      Synced with Firestore <span className="font-mono">admins</span> collection.
+                    </p>
+                  ) : (
+                    liveAdmins.map((adm) => (
+                      <div key={adm.docId || adm.uid} className="py-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-900 truncate">{adm.name}</p>
+                          <p className="text-[11px] text-slate-500 truncate">{adm.email}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRevokeAdminRole(adm)}
+                          className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-600 text-[11px] font-bold hover:bg-rose-100 shrink-0"
+                        >
+                          Revoke
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Razorpay Payment Verification Audit Log (Full Width) */}
+            <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-extrabold text-slate-900">
+                    Razorpay Payment Audit Log
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Real-time Firestore <span className="font-mono">payment_audit_logs</span> recording payment IDs, order IDs, signatures, and server verification results.
+                  </p>
+                </div>
+                <span className="text-xs font-bold text-slate-500 tabular-nums">
+                  {livePaymentLogs.length} record{livePaymentLogs.length === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              {livePaymentLogs.length === 0 ? (
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-100 text-center text-xs text-slate-500">
+                  No payment verification logs recorded yet. Online Razorpay checkouts will appear here automatically.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase">
+                        <th className="py-2 pr-3">Status</th>
+                        <th className="py-2 pr-3">Order / Amount</th>
+                        <th className="py-2 pr-3">Razorpay Payment ID</th>
+                        <th className="py-2 pr-3">Razorpay Order ID</th>
+                        <th className="py-2">Verified At</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {livePaymentLogs.slice(0, 20).map((log) => (
+                        <tr key={log.id} className="hover:bg-slate-50">
+                          <td className="py-2.5 pr-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-extrabold uppercase ${
+                                log.verificationStatus === 'VERIFIED'
+                                  ? 'bg-emerald-50 text-[#2E7D32] border border-emerald-200'
+                                  : log.verificationStatus === 'FAILED'
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                  : 'bg-slate-100 text-slate-700 border border-slate-200'
+                              }`}
+                            >
+                              {log.verificationStatus}
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-3 whitespace-nowrap">
+                            <span className="font-bold text-slate-900 font-mono">
+                              {formatINR(log.amount)}
+                            </span>
+                            {log.orderId ? (
+                              <span className="ml-1.5 text-slate-500">#{log.orderId}</span>
+                            ) : null}
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono text-[11px] text-slate-700">
+                            {log.razorpayPaymentId || '—'}
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono text-[11px] text-slate-600">
+                            {log.razorpayOrderId || '—'}
+                          </td>
+                          <td className="py-2.5 text-[11px] text-slate-500 whitespace-nowrap">
+                            {new Date(log.verifiedAt || log.created_at).toLocaleString('en-IN', {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -3083,7 +3701,7 @@ export const AdminView: React.FC<Props> = ({
             products={products}
             deliveryBoys={liveDeliveryBoys}
             payoutRequests={livePayoutRequests}
-            adminUsername={adminUsername}
+            adminUsername={activeAdminDisplayName}
             onMarkPayoutPaid={handleFinanceMarkPayoutPaid}
             onSettleRiderCod={handleFinanceSettleRiderCod}
             showModal={showModal}
@@ -3104,7 +3722,7 @@ export const AdminView: React.FC<Props> = ({
           <AdminSupportPanel
             tickets={liveSupportTickets}
             questions={liveProductQuestions}
-            adminName={adminUsername || 'Smart Basket Admin'}
+            adminName={activeAdminDisplayName}
             onTicketUpdated={(updatedTicket) => {
               setLiveSupportTickets((prev) =>
                 prev.map((t) => (t.id === updatedTicket.id ? updatedTicket : t))

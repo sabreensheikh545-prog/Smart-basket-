@@ -1,5 +1,5 @@
 <?php
-$pageTitle = $pageTitle ?? 'Quick Kart';
+$pageTitle = $pageTitle ?? 'Smart Basket';
 $showSearch = $showSearch ?? true;
 $cartCount = getCartCount();
 $currentUser = isset($conn) && !$conn->connect_errno ? getCurrentUser($conn) : null;
@@ -10,7 +10,7 @@ $searchQuery = trim($_GET['q'] ?? '');
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title><?= e($pageTitle) ?> — Quick Kart</title>
+    <title><?= e($pageTitle) ?> — Smart Basket</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -65,7 +65,7 @@ $searchQuery = trim($_GET['q'] ?? '');
                 <span class="w-8 h-8 rounded-lg bg-orange-600 text-white flex items-center justify-center shadow-sm">
                     <i class="fa-solid fa-bolt text-sm"></i>
                 </span>
-                <span class="text-lg font-extrabold tracking-tight text-slate-900">Quick Kart</span>
+                <span class="text-lg font-extrabold tracking-tight text-slate-900">Smart Basket</span>
             </a>
         </div>
 

@@ -86,6 +86,7 @@ export const ProductDetailsView: React.FC<Props> = ({
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
   const [replySubmittingId, setReplySubmittingId] = useState<string | null>(null);
+  const [copiedPromoCode, setCopiedPromoCode] = useState<string | null>(null);
   const touchStartXRef = useRef<number | null>(null);
   const touchDeltaXRef = useRef<number>(0);
 
@@ -165,36 +166,52 @@ export const ProductDetailsView: React.FC<Props> = ({
     ? 'Free'
     : formatINR(Number(deliverySettings.deliveryCharge || 40));
 
-  // Build authentic inline Available Offers list (Razorpay UPI offer + real active Firestore promos + Free delivery threshold)
-  const availableOffers = useMemo(() => {
-    const rows: { id: string; label: string; text: string }[] = [
+  const sellerDisplayName = product.sellerName?.trim() || 'Smart Basket Assured Retail';
+
+  // Active Promo Codes from Firestore + Delivery Offer
+  const activeFirestorePromos = useMemo(
+    () => promoCodes.filter((p) => p.active),
+    [promoCodes]
+  );
+
+  const handleCopyPromoCode = (code: string) => {
+    navigator.clipboard?.writeText(code).catch(() => {});
+    setCopiedPromoCode(code);
+    window.setTimeout(() => {
+      setCopiedPromoCode((prev) => (prev === code ? null : prev));
+    }, 2000);
+  };
+
+  const productSpecifications = useMemo(() => {
+    const rows: { label: string; value: string }[] = [
+      { label: 'Category', value: detailCategory },
+      { label: 'Brand / Seller', value: sellerDisplayName },
       {
-        id: 'razorpay-upi',
-        label: 'Bank Offer',
-        text: 'Flat ₹50 off on Razorpay UPI orders above ₹499',
+        label: 'Availability',
+        value:
+          product.stock <= 0
+            ? 'Out of Stock'
+            : product.stock <= 5
+            ? `In Stock (Only ${product.stock} left)`
+            : `In Stock (${product.stock} units)`,
       },
     ];
-    const activePromos = promoCodes.filter((p) => p.active).slice(0, 2);
-    activePromos.forEach((promo) => {
-      const valueText =
-        promo.discountType === 'percent'
-          ? `${promo.discountValue}% off${promo.maxDiscount ? ` (up to ${formatINR(promo.maxDiscount)})` : ''}`
-          : `Flat ${formatINR(promo.discountValue)} off`;
-      rows.push({
-        id: promo.id || promo.code,
-        label: `Code ${promo.code}`,
-        text: `${valueText} on orders above ${formatINR(promo.minOrderValue)}`,
+    if (variantGroups.length > 0) {
+      variantGroups.forEach((grp) => {
+        rows.push({
+          label: grp.label,
+          value: grp.options.join(', '),
+        });
       });
-    });
-    rows.push({
-      id: 'free-delivery-rule',
-      label: 'Delivery Offer',
-      text: `Free doorstep delivery on orders above ${formatINR(
-        deliverySettings.freeDeliveryThreshold || 499
-      )} · Cash on Delivery available`,
-    });
+    }
+    rows.push(
+      { label: 'Return Policy', value: '7-Day Easy Replacement / Return' },
+      { label: 'Payment Options', value: 'UPI / Cards / NetBanking (Razorpay) & Cash on Delivery' },
+      { label: 'GST Invoice', value: 'Included with every order' },
+      { label: 'Country of Origin', value: 'India' }
+    );
     return rows;
-  }, [promoCodes, deliverySettings.freeDeliveryThreshold]);
+  }, [detailCategory, sellerDisplayName, product.stock, variantGroups]);
 
   // Similar / Recommended products prioritized from the same category
   const similarProducts = useMemo(() => {
@@ -520,22 +537,99 @@ export const ProductDetailsView: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Inline Available Offers (Clean left-aligned rows with small green tag icons) */}
-              <div className="pt-3 border-t border-slate-100 space-y-2">
-                <h2 className="text-xs sm:text-sm font-extrabold text-slate-900">
-                  Available Offers
-                </h2>
-                <ul className="space-y-2">
-                  {availableOffers.map((offer) => (
-                    <li key={offer.id} className="flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed">
-                      <i className="fa-solid fa-tag text-[#2E7D32] text-xs mt-0.5 shrink-0"></i>
+              {/* Flipkart-Style Available Offers Card (Live Active Promo Codes from Firestore) */}
+              <div className="pt-3 border-t border-slate-100">
+                <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/35 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs sm:text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
+                      <i className="fa-solid fa-tags text-[#2E7D32] text-xs"></i>
+                      <span>Available Offers</span>
+                    </h2>
+                    {activeFirestorePromos.length > 0 && (
+                      <span className="text-[10px] font-extrabold text-[#2E7D32] uppercase tracking-wide">
+                        {activeFirestorePromos.length} Active {activeFirestorePromos.length === 1 ? 'Coupon' : 'Coupons'}
+                      </span>
+                    )}
+                  </div>
+
+                  <ul className="space-y-2">
+                    {activeFirestorePromos.map((promo) => {
+                      const valueText =
+                        promo.discountType === 'percent'
+                          ? `${promo.discountValue}% off${promo.maxDiscount ? ` (up to ${formatINR(promo.maxDiscount)})` : ''}`
+                          : `Flat ${formatINR(promo.discountValue)} off`;
+                      const isCopied = copiedPromoCode === promo.code;
+                      return (
+                        <li
+                          key={promo.id || promo.code}
+                          className="flex items-start justify-between gap-2.5 text-xs text-slate-700 leading-relaxed bg-white/90 rounded-lg border border-emerald-100 px-2.5 py-2"
+                        >
+                          <div className="flex items-start gap-2 min-w-0">
+                            <i className="fa-solid fa-tag text-[#2E7D32] text-xs mt-0.5 shrink-0"></i>
+                            <span className="min-w-0">
+                              <strong className="font-extrabold text-slate-900 font-mono">
+                                {promo.code}
+                              </strong>
+                              {': '}
+                              {valueText}
+                              {promo.minOrderValue > 0
+                                ? ` on orders above ${formatINR(promo.minOrderValue)}`
+                                : ' on all orders'}
+                              {promo.description ? ` — ${promo.description}` : ''}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyPromoCode(promo.code)}
+                            className={`px-2 py-1 rounded text-[10px] font-extrabold shrink-0 transition ${
+                              isCopied
+                                ? 'bg-[#2E7D32] text-white'
+                                : 'bg-blue-50 text-[#2874F0] hover:bg-blue-100'
+                            }`}
+                          >
+                            {isCopied ? 'Copied' : 'Copy'}
+                          </button>
+                        </li>
+                      );
+                    })}
+
+                    <li className="flex items-start gap-2 text-xs text-slate-700 leading-relaxed px-1">
+                      <i className="fa-solid fa-truck-fast text-[#2E7D32] text-xs mt-0.5 shrink-0"></i>
                       <span>
-                        <strong className="font-bold text-slate-900">{offer.label}:</strong>{' '}
-                        {offer.text}
+                        <strong className="font-bold text-slate-900">Delivery Offer:</strong>{' '}
+                        Free doorstep delivery on orders above{' '}
+                        {formatINR(deliverySettings.freeDeliveryThreshold || 499)} · Cash on Delivery available
                       </span>
                     </li>
-                  ))}
-                </ul>
+                  </ul>
+                </div>
+              </div>
+
+              {/* Flipkart-Style "Sold by [Seller Name]" Row */}
+              <div className="pt-3 border-t border-slate-100 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span className="w-8 h-8 rounded-lg bg-blue-50 text-[#2874F0] flex items-center justify-center shrink-0 mt-0.5">
+                    <i className="fa-solid fa-store text-xs"></i>
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs text-slate-500">
+                      Sold by{' '}
+                      <strong className="text-sm font-extrabold text-[#2874F0]">
+                        {sellerDisplayName}
+                      </strong>
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="inline-flex items-center gap-1 text-[#2E7D32] font-semibold">
+                        <i className="fa-solid fa-circle-check text-[10px]"></i>
+                        <span>Verified Seller</span>
+                      </span>
+                      <span>·</span>
+                      <span>7-Day Replacement Policy</span>
+                      <span>·</span>
+                      <span>GST Invoice Available</span>
+                    </p>
+                  </div>
+                </div>
               </div>
 
               {/* Inline "Deliver to [Pincode]" Row directly below Offers */}
@@ -729,6 +823,30 @@ export const ProductDetailsView: React.FC<Props> = ({
                   {product.description}
                 </p>
               </div>
+            </section>
+
+            {/* Clean Flipkart-Style Product Specifications Box */}
+            <section className="bg-white sm:rounded-xl border-y sm:border border-slate-200/80 overflow-hidden">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 bg-slate-50/60">
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                  Product Specifications
+                </h2>
+              </div>
+              <dl className="divide-y divide-slate-100 px-4 sm:px-5">
+                {productSpecifications.map((spec) => (
+                  <div
+                    key={spec.label}
+                    className="py-2.5 grid grid-cols-12 gap-2 text-xs sm:text-sm"
+                  >
+                    <dt className="col-span-5 sm:col-span-4 text-slate-500 font-semibold">
+                      {spec.label}
+                    </dt>
+                    <dd className="col-span-7 sm:col-span-8 text-slate-900 font-medium">
+                      {spec.value}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
             </section>
 
             {/* Verified Purchase Customer Reviews Only */}

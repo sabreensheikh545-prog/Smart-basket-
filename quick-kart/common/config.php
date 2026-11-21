@@ -6,7 +6,7 @@ if (session_status() === PHP_SESSION_NONE) {
 define('DB_HOST', '127.0.0.1');
 define('DB_USER', 'root');
 define('DB_PASS', 'root');
-define('DB_NAME', 'quick_kart');
+define('DB_NAME', 'smart_basket');
 
 mysqli_report(MYSQLI_REPORT_OFF);
 $conn = @new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);

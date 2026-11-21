@@ -52,8 +52,19 @@ export const OrderConfirmedView: React.FC<Props> = ({
             <span aria-hidden="true" className="text-emerald-200">
               ·
             </span>
-            <span>{isPaid ? 'Prepaid (Online Paid)' : 'Cash on Delivery'}</span>
+            <span>
+              {isPaid
+                ? order.paymentVerified
+                  ? 'PAID (Razorpay Verified)'
+                  : 'Prepaid (Online Paid)'
+                : 'Cash on Delivery'}
+            </span>
           </div>
+          {order.razorpayPaymentId && (
+            <p className="mt-2 text-[11px] font-mono text-emerald-100/95">
+              Payment ID: {order.razorpayPaymentId}
+            </p>
+          )}
         </div>
 
         {/* Estimated Delivery & Address Grid */}

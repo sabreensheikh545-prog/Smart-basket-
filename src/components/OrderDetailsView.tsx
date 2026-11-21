@@ -675,10 +675,20 @@ export const OrderDetailsView: React.FC<Props> = ({
             <i className="fa-solid fa-phone text-[#2874F0] mr-1.5"></i>
             +91 {order.phone}
           </p>
-          <p className="text-slate-600">
-            <i className="fa-solid fa-wallet text-[#2E7D32] mr-1.5"></i>
-            {order.paymentMethod || 'Cash on Delivery'}
+          <p className="text-slate-600 flex items-center gap-1.5 flex-wrap">
+            <i className="fa-solid fa-wallet text-[#2E7D32]"></i>
+            <span>{order.paymentMethod || 'Cash on Delivery'}</span>
+            {order.paymentVerified && order.paymentStatus === 'PAID' && (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[#2E7D32] text-[10px] font-extrabold uppercase">
+                PAID · Verified
+              </span>
+            )}
           </p>
+          {order.razorpayPaymentId && (
+            <p className="text-[11px] font-mono text-slate-500">
+              Razorpay Payment ID: {order.razorpayPaymentId}
+            </p>
+          )}
         </section>
 
         <section className="bg-white rounded-xl border border-slate-200/80 p-4 sm:p-5 space-y-2 text-xs">

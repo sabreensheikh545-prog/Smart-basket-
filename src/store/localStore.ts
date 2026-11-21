@@ -13,9 +13,11 @@ import {
   CartEntry,
   Category,
   DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
   DeliverySettings,
   Order,
+  PaymentAuditLog,
   PayoutRequest,
   Product,
   ProductQuestion,
@@ -28,6 +30,7 @@ import {
   SellerPayoutRecord,
   SellerProfile,
   StoreBannerSettings,
+  StoreSettings,
   SupportTicket,
   User,
   extractPincodeFromAddress,
@@ -74,38 +77,33 @@ interface StoredUser extends User {
   password: string;
 }
 
-interface AdminCreds {
-  username: string;
-  password: string;
-}
-
 const KEYS = {
-  seeded: 'qk_seeded_live_v4',
-  categories: 'qk_categories_v3',
-  products: 'qk_products_live_v4',
-  users: 'qk_users_live_v4',
-  orders: 'qk_orders_live_v4',
-  cart: 'qk_cart_v3',
-  currentUser: 'qk_current_user_v3',
-  adminCreds: 'qk_admin_creds_v3',
-  adminLoggedIn: 'qk_admin_logged_in_v3',
-  sellers: 'qk_sellers_v3',
-  currentSeller: 'qk_current_seller_v3',
-  deliveryBoys: 'qk_delivery_boys_v3',
-  currentRider: 'qk_current_rider_v3',
-  wishlist: 'qk_wishlist_v3',
-  savedAddress: 'qk_saved_address_v3',
-  savedAddresses: 'qk_saved_addresses_v4',
-  deliverySettings: 'qk_delivery_settings_v1',
-  storeBanner: 'qk_store_banner_v1',
-  promoCodes: 'qk_promo_codes_v1',
-  reviews: 'qk_reviews_v1',
-  recentlyViewed: 'qk_recently_viewed_v1',
-  payoutRequests: 'qk_payout_requests_v1',
-  recentSearches: 'qk_recent_searches_v1',
-  savedForLater: 'qk_saved_for_later_v1',
-  productQuestions: 'qk_product_questions_v1',
-  supportTickets: 'qk_support_tickets_v1',
+  seeded: 'sb_seeded_live_v4',
+  categories: 'sb_categories_cache_v3',
+  products: 'sb_products_cache_v4',
+  users: 'sb_users_cache_v4',
+  orders: 'sb_orders_cache_v4',
+  cart: 'sb_cart_cache_v3',
+  currentUser: 'sb_current_user_cache_v3',
+  sellers: 'sb_sellers_cache_v3',
+  currentSeller: 'sb_current_seller_cache_v3',
+  deliveryBoys: 'sb_delivery_boys_cache_v3',
+  currentRider: 'sb_current_rider_cache_v3',
+  wishlist: 'sb_wishlist_cache_v3',
+  savedAddress: 'sb_saved_address_cache_v3',
+  savedAddresses: 'sb_saved_addresses_cache_v4',
+  deliverySettings: 'sb_delivery_settings_cache_v1',
+  storeBanner: 'sb_store_banner_cache_v1',
+  storeSettings: 'sb_store_settings_cache_v1',
+  paymentAuditLogs: 'sb_payment_audit_logs_cache_v1',
+  promoCodes: 'sb_promo_codes_cache_v1',
+  reviews: 'sb_reviews_cache_v1',
+  recentlyViewed: 'sb_recently_viewed_cache_v1',
+  payoutRequests: 'sb_payout_requests_cache_v1',
+  recentSearches: 'sb_recent_searches_cache_v1',
+  savedForLater: 'sb_saved_for_later_cache_v1',
+  productQuestions: 'sb_product_questions_cache_v1',
+  supportTickets: 'sb_support_tickets_cache_v1',
 };
 
 export function resolveAssetImage(imageValue?: string): string {
@@ -137,11 +135,6 @@ export const DEFAULT_CATEGORIES: Category[] = [
   { id: 6, name: 'Grocery', image: groceryImg },
 ];
 
-const DEFAULT_ADMIN: AdminCreds = {
-  username: 'Seraj',
-  password: 'seraj123',
-};
-
 function readJSON<T>(key: string, fallback: T): T {
   try {
     const raw = window.localStorage.getItem(key);
@@ -171,6 +164,8 @@ const LEGACY_DUMMY_STORAGE_KEYS = [
   'qk_seeded',
   'qk_banners_v1',
   'qk_banners_v2',
+  'qk_admin_creds_v3',
+  'qk_admin_logged_in_v3',
 ];
 
 const LEGACY_DUMMY_TITLE_PATTERN =
@@ -178,7 +173,7 @@ const LEGACY_DUMMY_TITLE_PATTERN =
 
 export function ensureSeeded(): void {
   try {
-    // Always purge any previously seeded legacy dummy keys from localStorage
+    // Always purge legacy dummy keys and any deprecated local admin credential keys
     LEGACY_DUMMY_STORAGE_KEYS.forEach((legacyKey) => {
       try {
         window.localStorage.removeItem(legacyKey);
@@ -187,7 +182,7 @@ export function ensureSeeded(): void {
       }
     });
 
-    // Also strip any leftover dummy items that may have been cached in live products storage
+    // Strip any leftover dummy items that may have been cached in offline products cache
     const cachedProducts = readJSON<Product[]>(KEYS.products, []);
     if (
       Array.isArray(cachedProducts) &&
@@ -209,12 +204,7 @@ export function ensureSeeded(): void {
       if (!window.localStorage.getItem(KEYS.cart)) {
         writeJSON(KEYS.cart, []);
       }
-      if (!window.localStorage.getItem(KEYS.adminCreds)) {
-        writeJSON(KEYS.adminCreds, DEFAULT_ADMIN);
-      }
       window.localStorage.setItem(KEYS.seeded, '1');
-    } else if (!window.localStorage.getItem(KEYS.adminCreds)) {
-      writeJSON(KEYS.adminCreds, DEFAULT_ADMIN);
     }
   } catch {
     // Fallback handled by readJSON defaults
@@ -224,25 +214,26 @@ export function ensureSeeded(): void {
 export function getBootstrapData() {
   ensureSeeded();
   const categories = readJSON<Category[]>(KEYS.categories, DEFAULT_CATEGORIES);
-  // Strict rule: never hydrate stale/dummy products from localStorage; live Firestore is the sole source of truth
+  // Live Firestore is the primary source of truth; localStorage is an offline cache only
   const products: Product[] = [];
   const users = readJSON<StoredUser[]>(KEYS.users, []).map(({ password: _p, ...u }) => u);
   const orders = readJSON<Order[]>(KEYS.orders, []);
-  const adminCreds = readJSON<AdminCreds>(KEYS.adminCreds, DEFAULT_ADMIN);
   const cart = readJSON<CartEntry[]>(KEYS.cart, []);
   const currentUser = readJSON<User | null>(KEYS.currentUser, null);
-  const adminLoggedIn = readJSON<boolean>(KEYS.adminLoggedIn, false);
 
   return {
     categories,
     products,
     users,
     orders,
-    adminUsername: adminCreds.username,
     cart,
     currentUser,
-    adminLoggedIn,
   };
+}
+
+export function getCartLocal(): CartEntry[] {
+  const raw = readJSON<CartEntry[]>(KEYS.cart, []);
+  return Array.isArray(raw) ? raw.filter((e) => e && e.product && e.product.id) : [];
 }
 
 export function saveCart(cart: CartEntry[]): void {
@@ -272,10 +263,6 @@ export function cacheUsersLocal(users: User[]): void {
 
 export function setStoredCurrentUser(user: User | null): void {
   writeJSON(KEYS.currentUser, user);
-}
-
-export function setStoredAdminLoggedIn(val: boolean): void {
-  writeJSON(KEYS.adminLoggedIn, val);
 }
 
 export function loginUserLocal(identifier: string, password: string): { success: boolean; message: string; user?: User } {
@@ -560,15 +547,7 @@ export function cancelOrderLocal(
   return { success: true, message: `Order #${ord.id} cancelled.` };
 }
 
-export function loginAdminLocal(username: string, password: string): { success: boolean; message: string } {
-  ensureSeeded();
-  const creds = readJSON<AdminCreds>(KEYS.adminCreds, DEFAULT_ADMIN);
-  if (username.trim() === creds.username && password === creds.password) {
-    setStoredAdminLoggedIn(true);
-    return { success: true, message: `Welcome back, ${creds.username}.` };
-  }
-  return { success: false, message: 'Invalid admin credentials.' };
-}
+
 
 export function saveCategoryLocal(payload: { id?: number; name: string; image: string }): { success: boolean; message: string } {
   if (!payload.name.trim() || payload.name.trim().length < 2) {
@@ -876,18 +855,7 @@ export function deleteUserLocal(userId: number): void {
   writeJSON(KEYS.users, users);
 }
 
-export function updateAdminSettingsLocal(username: string, newPassword: string): { success: boolean; message: string } {
-  if (username.trim().length < 3) {
-    return { success: false, message: 'Username must be at least 3 characters.' };
-  }
-  const creds = readJSON<AdminCreds>(KEYS.adminCreds, DEFAULT_ADMIN);
-  creds.username = username.trim();
-  if (newPassword && newPassword.length >= 6) {
-    creds.password = newPassword;
-  }
-  writeJSON(KEYS.adminCreds, creds);
-  return { success: true, message: 'Admin settings updated.' };
-}
+
 
 export function getStoredSellersLocal(): SellerProfile[] {
   return readJSON<SellerProfile[]>(KEYS.sellers, []).map((s) => ({
@@ -2276,6 +2244,32 @@ export function getSupportTicketsLocal(): SupportTicket[] {
 export function saveSupportTicketsLocal(tickets: SupportTicket[]): void {
   writeJSON(KEYS.supportTickets, tickets);
 }
+
+export function getStoreSettingsLocal(): StoreSettings {
+  const stored = readJSON<Partial<StoreSettings> | null>(KEYS.storeSettings, null);
+  return {
+    storeName: stored?.storeName?.trim() || DEFAULT_STORE_SETTINGS.storeName,
+    supportEmail: stored?.supportEmail?.trim() || DEFAULT_STORE_SETTINGS.supportEmail,
+    supportPhone: stored?.supportPhone?.trim() || DEFAULT_STORE_SETTINGS.supportPhone,
+    gstin: stored?.gstin?.trim() || DEFAULT_STORE_SETTINGS.gstin,
+    businessAddress: stored?.businessAddress?.trim() || DEFAULT_STORE_SETTINGS.businessAddress,
+    updatedAt: stored?.updatedAt,
+  };
+}
+
+export function saveStoreSettingsLocal(settings: StoreSettings): void {
+  writeJSON(KEYS.storeSettings, settings);
+}
+
+export function getPaymentAuditLogsLocal(): PaymentAuditLog[] {
+  const raw = readJSON<PaymentAuditLog[]>(KEYS.paymentAuditLogs, []);
+  return Array.isArray(raw) ? raw : [];
+}
+
+export function savePaymentAuditLogsLocal(logs: PaymentAuditLog[]): void {
+  writeJSON(KEYS.paymentAuditLogs, logs);
+}
+
 
 
 

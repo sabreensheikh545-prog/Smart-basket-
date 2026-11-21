@@ -27,13 +27,17 @@ import {
   cacheUsersLocal,
   deductProductStockLocal,
   deleteDeliveryBoyLocal,
+  getCartLocal,
   getDeliverySettingsLocal,
+  getPaymentAuditLogsLocal,
   getPayoutRequestsLocal,
   getProductQuestionsLocal,
   getPromoCodesLocal,
   getReviewsLocal,
   getSavedAddressesLocal,
+  getSavedForLaterLocal,
   getSellerByEmailOrUidLocal,
+  getStoreSettingsLocal,
   getStoredDeliveryBoysLocal,
   getStoredOrdersLocal,
   getStoredSellersLocal,
@@ -51,14 +55,18 @@ import {
   restoreProductStockLocal,
   reviewRiderKycLocal,
   saveAddressesLocal,
+  saveCart,
   saveDeliveryBoyLocal,
   saveDeliverySettingsLocal,
+  savePaymentAuditLogsLocal,
   savePayoutRequestsLocal,
   saveProductQuestionsLocal,
   savePromoCodesLocal,
   saveReviewsLocal,
+  saveSavedForLaterLocal,
   saveSellerProfileLocal,
   saveStoreBannerLocal,
+  saveStoreSettingsLocal,
   saveSupportTicketsLocal,
   saveWishlistIdsLocal,
   settleRiderCodCashLocal,
@@ -73,13 +81,18 @@ import {
   verifyAndDeliverOrderLocal,
 } from '../store/localStore';
 import {
+  AdminRecord,
+  CartEntry,
   Category,
   DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
   DeliverySettings,
   Order,
   OrderItem,
   OrderStatus,
+  PaymentAuditLog,
+  PaymentStatus,
   PayoutRequest,
   Product,
   ProductQuestion,
@@ -92,6 +105,7 @@ import {
   SellerPayoutRecord,
   SellerProfile,
   StoreBannerSettings,
+  StoreSettings,
   SupportTicket,
   SupportTicketCategory,
   SupportTicketStatus,
@@ -108,6 +122,8 @@ import {
   isValidIndianMobile,
   isValidIndianPincodeFormat,
 } from '../utils/indianKycValidation';
+
+export const PRIMARY_STORE_OWNER_EMAIL = 'sabreensheikh545@gmail.com';
 
 let categoriesSeedAttempted = false;
 
@@ -240,6 +256,29 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     stockDeducted: data.stockDeducted === true,
     stockRestored: data.stockRestored === true,
     paymentMethod: String(data.paymentMethod || 'Cash on Delivery'),
+    paymentStatus:
+      data.paymentStatus === 'PAID' ||
+      data.paymentStatus === 'PENDING' ||
+      data.paymentStatus === 'COD' ||
+      data.paymentStatus === 'FAILED' ||
+      data.paymentStatus === 'REFUNDED'
+        ? (data.paymentStatus as PaymentStatus)
+        : undefined,
+    paymentVerified: data.paymentVerified === true,
+    razorpayPaymentId:
+      typeof data.razorpayPaymentId === 'string' && data.razorpayPaymentId.trim()
+        ? data.razorpayPaymentId.trim()
+        : undefined,
+    razorpayOrderId:
+      typeof data.razorpayOrderId === 'string' && data.razorpayOrderId.trim()
+        ? data.razorpayOrderId.trim()
+        : undefined,
+    razorpaySignature:
+      typeof data.razorpaySignature === 'string' && data.razorpaySignature.trim()
+        ? data.razorpaySignature.trim()
+        : undefined,
+    paymentVerifiedAt:
+      typeof data.paymentVerifiedAt === 'string' ? data.paymentVerifiedAt : undefined,
     status: validStatus,
     courierName: typeof data.courierName === 'string' && data.courierName.trim() ? data.courierName.trim() : undefined,
     trackingId: typeof data.trackingId === 'string' && data.trackingId.trim() ? data.trackingId.trim() : undefined,
@@ -908,6 +947,12 @@ export async function placeOrderFirestore(payload: {
   email: string;
   address: string;
   paymentMethod?: string;
+  paymentStatus?: PaymentStatus;
+  paymentVerified?: boolean;
+  razorpayPaymentId?: string;
+  razorpayOrderId?: string;
+  razorpaySignature?: string;
+  paymentVerifiedAt?: string;
   deliveryFee?: number;
   platformFee?: number;
   couponCode?: string;
@@ -916,6 +961,23 @@ export async function placeOrderFirestore(payload: {
 }): Promise<{ success: boolean; message: string; order?: Order }> {
   if (!payload.name.trim() || !payload.phone.trim() || !payload.address.trim() || payload.items.length === 0) {
     return { success: false, message: 'Please provide complete delivery details and cart items.' };
+  }
+
+  const isCodOrder = (payload.paymentMethod || 'Cash on Delivery').toLowerCase().includes('cash on delivery');
+  if (!isCodOrder) {
+    const hasVerifiedProof =
+      payload.paymentVerified === true &&
+      payload.paymentStatus === 'PAID' &&
+      Boolean(payload.razorpayPaymentId?.trim()) &&
+      Boolean(payload.razorpayOrderId?.trim()) &&
+      Boolean(payload.razorpaySignature?.trim());
+    if (!hasVerifiedProof) {
+      return {
+        success: false,
+        message:
+          'Online payment verification failed or incomplete. Order cannot be marked PAID without server-verified Razorpay credentials.',
+      };
+    }
   }
 
   const isBlocked = await checkUserBlockedFirestore(payload.userId, payload.email);
@@ -979,6 +1041,11 @@ export async function placeOrderFirestore(payload: {
     );
 
     const paymentMethod = payload.paymentMethod || 'Cash on Delivery';
+    const resolvedPaymentStatus: PaymentStatus = isCodOrder
+      ? 'COD'
+      : payload.paymentVerified === true && payload.paymentStatus === 'PAID'
+      ? 'PAID'
+      : 'PENDING';
     const orderDocRef = doc(collection(db, 'orders'));
     const deliveryOtp = generateDeliveryOtp();
     const pincode = extractPincodeFromAddress(payload.address);
@@ -1004,6 +1071,12 @@ export async function placeOrderFirestore(payload: {
       total,
       total_amount: total,
       paymentMethod,
+      paymentStatus: resolvedPaymentStatus,
+      paymentVerified: !isCodOrder && resolvedPaymentStatus === 'PAID',
+      ...(payload.razorpayPaymentId ? { razorpayPaymentId: payload.razorpayPaymentId.trim() } : {}),
+      ...(payload.razorpayOrderId ? { razorpayOrderId: payload.razorpayOrderId.trim() } : {}),
+      ...(payload.razorpaySignature ? { razorpaySignature: payload.razorpaySignature.trim() } : {}),
+      ...(payload.paymentVerifiedAt ? { paymentVerifiedAt: payload.paymentVerifiedAt } : {}),
       status: 'Confirmed' as const,
       stockDeducted: true,
       stockRestored: false,
@@ -1373,6 +1446,9 @@ export async function requestOrderReturnFirestore(
 
     await updateDoc(doc(db, 'orders', docId), orderPatch);
 
+    // Restore item inventory cleanly (idempotent via stockRestored flag)
+    await restoreOrderStockFirestore(order).catch(() => {});
+
     // Create structured return request record in Firestore `return_requests` collection
     await setDoc(doc(db, 'return_requests', returnRequestId), {
       id: returnRequestId,
@@ -1396,7 +1472,7 @@ export async function requestOrderReturnFirestore(
     return {
       success: true,
       returnRequestId,
-      message: `${resolution} request #${returnRequestId} submitted for Order #${order.id}. Admin/Seller will review it within 24 hours.`,
+      message: `${resolution} request #${returnRequestId} submitted for Order #${order.id} and item stock restored. Admin/Seller will review it within 24 hours.`,
     };
   } catch (err) {
     return {
@@ -1430,38 +1506,21 @@ export function subscribeAllSellersFirestore(
   onData: (sellers: SellerProfile[]) => void,
   onError?: (message: string) => void
 ): () => void {
-  const mergeWithLocal = (fsSellers: SellerProfile[]) => {
-    const localList = getStoredSellersLocal();
-    const byKey = new Map<string, SellerProfile>();
-    localList.forEach((s) => {
-      const k = (s.docId || s.uid || s.email || s.id).toLowerCase();
-      byKey.set(k, { ...s, status: normalizeSellerStatus(s.status) });
-    });
-    fsSellers.forEach((s) => {
-      const k = (s.docId || s.uid || s.email || s.id).toLowerCase();
-      byKey.set(k, { ...s, status: normalizeSellerStatus(s.status) });
-    });
-    const merged = Array.from(byKey.values()).sort(
-      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-    );
-    cacheSellersLocal(merged);
-    return merged;
-  };
-
-  // Emit local sellers immediately so UI is responsive even before snapshot arrives
-  const initialLocal = getStoredSellersLocal();
-  if (initialLocal.length > 0) {
-    onData(initialLocal);
-  }
-
+  // Firestore is authoritative; localStorage is only used as offline fallback
   return onSnapshot(
     collection(db, 'sellers'),
     (snapshot) => {
-      const fsList = snapshot.docs.map((d) => mapSellerDoc(d.id, d.data() as Record<string, unknown>));
-      onData(mergeWithLocal(fsList));
+      const fsList = snapshot.docs
+        .map((d) => mapSellerDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      cacheSellersLocal(fsList);
+      onData(fsList);
     },
     (err) => {
-      onData(getStoredSellersLocal());
+      const fallback = getStoredSellersLocal();
+      if (fallback.length > 0) {
+        onData(fallback);
+      }
       onError?.(getFirestoreErrorMessage(err));
     }
   );
@@ -3776,6 +3835,704 @@ export async function updateSupportTicketFirestore(input: {
     };
   }
 }
+
+// ==================== SECURE FIREBASE ADMIN VERIFICATION (admins & users/{uid}) ====================
+
+function mapAdminDoc(docId: string, data: Record<string, unknown>): AdminRecord {
+  return {
+    uid: typeof data.uid === 'string' && data.uid.trim() ? data.uid.trim() : docId,
+    docId,
+    email: String(data.email || '').trim().toLowerCase(),
+    name: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined,
+    role: 'admin',
+    active: data.active !== false,
+    addedBy: typeof data.addedBy === 'string' ? data.addedBy : undefined,
+    created_at:
+      typeof data.created_at === 'string'
+        ? data.created_at
+        : typeof data.createdAt === 'string'
+        ? data.createdAt
+        : new Date().toISOString(),
+    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+  };
+}
+
+export async function verifyAdminAccessFirestore(payload: {
+  uid: string;
+  email?: string | null;
+  displayName?: string | null;
+}): Promise<{ isAdmin: boolean; adminRecord?: AdminRecord; reason?: string }> {
+  const cleanUid = (payload.uid || '').trim();
+  const cleanEmail = (payload.email || '').trim().toLowerCase();
+  if (!cleanUid) {
+    return { isAdmin: false, reason: 'Please sign in with Firebase Authentication first.' };
+  }
+
+  try {
+    // 1. Check admins/{uid}
+    const adminByUidSnap = await getDoc(doc(db, 'admins', cleanUid));
+    if (adminByUidSnap.exists()) {
+      const rec = mapAdminDoc(adminByUidSnap.id, adminByUidSnap.data() as Record<string, unknown>);
+      if (rec.active) {
+        return { isAdmin: true, adminRecord: rec };
+      }
+    }
+
+    // 2. Check users/{uid} with explicit role === 'admin'
+    const userSnap = await getDoc(doc(db, 'users', cleanUid));
+    if (userSnap.exists()) {
+      const uData = userSnap.data() as Record<string, unknown>;
+      if (uData.role === 'admin' && uData.status !== 'blocked') {
+        const rec: AdminRecord = {
+          uid: cleanUid,
+          docId: cleanUid,
+          email: cleanEmail || String(uData.email || '').trim().toLowerCase(),
+          name: String(uData.name || payload.displayName || 'Smart Basket Admin'),
+          role: 'admin',
+          active: true,
+          created_at: String(uData.created_at || new Date().toISOString()),
+        };
+        return { isAdmin: true, adminRecord: rec };
+      }
+    }
+
+    // 3. Check admins collection by normalized email (for pre-authorized team admins)
+    if (cleanEmail) {
+      const q = query(collection(db, 'admins'), where('email', '==', cleanEmail));
+      const snap = await getDocs(q);
+      const matched = snap.docs
+        .map((d) => mapAdminDoc(d.id, d.data() as Record<string, unknown>))
+        .find((a) => a.active);
+      if (matched) {
+        const nowIso = new Date().toISOString();
+        // Bind verified UID into admins/{uid} and users/{uid}
+        await setDoc(
+          doc(db, 'admins', cleanUid),
+          {
+            uid: cleanUid,
+            email: cleanEmail,
+            name: payload.displayName || matched.name || 'Smart Basket Admin',
+            role: 'admin',
+            active: true,
+            created_at: matched.created_at || nowIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        ).catch(() => {});
+        await setDoc(
+          doc(db, 'users', cleanUid),
+          { uid: cleanUid, email: cleanEmail, role: 'admin', updatedAt: nowIso },
+          { merge: true }
+        ).catch(() => {});
+        return { isAdmin: true, adminRecord: { ...matched, uid: cleanUid, docId: cleanUid } };
+      }
+    }
+
+    return {
+      isAdmin: false,
+      reason:
+        'Your signed-in Firebase account does not yet have role: "admin" in Firestore (users/{uid} or admins collection).',
+    };
+  } catch (err) {
+    return {
+      isAdmin: false,
+      reason: getFirestoreErrorMessage(err),
+    };
+  }
+}
+
+export async function checkHasAnyAdminFirestore(): Promise<{
+  hasAnyAdmin: boolean;
+  count: number;
+  error?: string;
+}> {
+  try {
+    const snap = await getDocs(collection(db, 'admins'));
+    const activeAdmins = snap.docs
+      .map((d) => mapAdminDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((a) => a.active);
+    return { hasAnyAdmin: activeAdmins.length > 0, count: activeAdmins.length };
+  } catch (err) {
+    return {
+      hasAnyAdmin: true,
+      count: 0,
+      error: getFirestoreErrorMessage(err),
+    };
+  }
+}
+
+export async function claimMasterAdminFirestore(payload: {
+  uid: string;
+  email?: string | null;
+  displayName?: string | null;
+}): Promise<{ success: boolean; message: string; adminRecord?: AdminRecord }> {
+  const cleanUid = (payload.uid || '').trim();
+  const cleanEmail = (payload.email || '').trim().toLowerCase();
+  if (!cleanUid || !cleanEmail) {
+    return {
+      success: false,
+      message: 'Please sign in with a valid Firebase account before claiming Master Admin.',
+    };
+  }
+
+  try {
+    const existingSnap = await getDocs(collection(db, 'admins'));
+    const activeAdmins = existingSnap.docs
+      .map((d) => mapAdminDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((a) => a.active);
+
+    if (activeAdmins.length > 0) {
+      return {
+        success: false,
+        message:
+          'A Master Admin already exists in Firestore. One-time Master Admin Claim is closed — please sign in with an authorized Admin account.',
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const displayName =
+      (payload.displayName || '').trim() || cleanEmail.split('@')[0] || 'Master Admin';
+
+    const masterRecord: AdminRecord = {
+      uid: cleanUid,
+      docId: cleanUid,
+      email: cleanEmail,
+      name: displayName,
+      role: 'admin',
+      active: true,
+      addedBy: 'one-time-master-claim',
+      created_at: nowIso,
+      updatedAt: nowIso,
+    };
+
+    await setDoc(doc(db, 'admins', cleanUid), {
+      ...masterRecord,
+      isMasterAdmin: true,
+    });
+
+    await setDoc(
+      doc(db, 'users', cleanUid),
+      {
+        uid: cleanUid,
+        email: cleanEmail,
+        name: displayName,
+        role: 'admin',
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    return {
+      success: true,
+      adminRecord: masterRecord,
+      message: `Master Admin role granted to ${cleanEmail} and saved in Firestore.`,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      message: getFirestoreErrorMessage(err),
+    };
+  }
+}
+
+export function subscribeAdminStatusFirestore(
+  uid: string | undefined,
+  email: string | undefined,
+  onStatus: (isAdmin: boolean, record: AdminRecord | null) => void
+): () => void {
+  const cleanUid = (uid || '').trim();
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (!cleanUid) {
+    onStatus(false, null);
+    return () => {};
+  }
+
+  let adminDocActive = false;
+  let adminDocRecord: AdminRecord | null = null;
+  let userDocIsAdmin = false;
+  let userDocRecord: AdminRecord | null = null;
+  let emailDocActive = false;
+  let emailDocRecord: AdminRecord | null = null;
+
+  const emit = () => {
+    if (adminDocActive && adminDocRecord) {
+      onStatus(true, adminDocRecord);
+    } else if (userDocIsAdmin && userDocRecord) {
+      onStatus(true, userDocRecord);
+    } else if (emailDocActive && emailDocRecord) {
+      onStatus(true, emailDocRecord);
+    } else {
+      onStatus(false, null);
+    }
+  };
+
+  const unsubAdmin = onSnapshot(
+    doc(db, 'admins', cleanUid),
+    (snap) => {
+      if (snap.exists()) {
+        const mapped = mapAdminDoc(snap.id, snap.data() as Record<string, unknown>);
+        adminDocActive = mapped.active;
+        adminDocRecord = mapped.active ? mapped : null;
+      } else {
+        adminDocActive = false;
+        adminDocRecord = null;
+      }
+      emit();
+    },
+    () => {
+      adminDocActive = false;
+      adminDocRecord = null;
+      emit();
+    }
+  );
+
+  const unsubUser = onSnapshot(
+    doc(db, 'users', cleanUid),
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as Record<string, unknown>;
+        userDocIsAdmin = data.role === 'admin' && data.status !== 'blocked';
+        userDocRecord = userDocIsAdmin
+          ? {
+              uid: cleanUid,
+              docId: cleanUid,
+              email: cleanEmail || String(data.email || '').trim().toLowerCase(),
+              name: String(data.name || 'Smart Basket Admin'),
+              role: 'admin',
+              active: true,
+              created_at: String(data.created_at || new Date().toISOString()),
+            }
+          : null;
+      } else {
+        userDocIsAdmin = false;
+        userDocRecord = null;
+      }
+      emit();
+    },
+    () => {
+      userDocIsAdmin = false;
+      userDocRecord = null;
+      emit();
+    }
+  );
+
+  let unsubEmail: () => void = () => {};
+  if (cleanEmail) {
+    const q = query(collection(db, 'admins'), where('email', '==', cleanEmail));
+    unsubEmail = onSnapshot(
+      q,
+      (snap) => {
+        const matched = snap.docs
+          .map((d) => mapAdminDoc(d.id, d.data() as Record<string, unknown>))
+          .find((a) => a.active);
+        emailDocActive = Boolean(matched);
+        emailDocRecord = matched || null;
+        emit();
+      },
+      () => {
+        emailDocActive = false;
+        emailDocRecord = null;
+        emit();
+      }
+    );
+  }
+
+  return () => {
+    unsubAdmin();
+    unsubUser();
+    unsubEmail();
+  };
+}
+
+export function subscribeAllAdminsFirestore(
+  onData: (admins: AdminRecord[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  return onSnapshot(
+    collection(db, 'admins'),
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapAdminDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      onData(list);
+    },
+    (err) => {
+      onError?.(getFirestoreErrorMessage(err));
+    }
+  );
+}
+
+export async function grantAdminRoleFirestore(input: {
+  uid?: string;
+  email: string;
+  name?: string;
+  addedBy?: string;
+}): Promise<{ success: boolean; message: string }> {
+  const cleanEmail = input.email.trim().toLowerCase();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { success: false, message: 'Please enter a valid admin email address.' };
+  }
+  const nowIso = new Date().toISOString();
+  const docId = (input.uid || '').trim() || `email_${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
+
+  try {
+    await setDoc(
+      doc(db, 'admins', docId),
+      {
+        uid: (input.uid || '').trim() || docId,
+        email: cleanEmail,
+        name: (input.name || cleanEmail.split('@')[0] || 'Admin').trim(),
+        role: 'admin',
+        active: true,
+        addedBy: input.addedBy || 'admin',
+        created_at: nowIso,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+    if (input.uid?.trim()) {
+      await setDoc(
+        doc(db, 'users', input.uid.trim()),
+        { role: 'admin', updatedAt: nowIso },
+        { merge: true }
+      ).catch(() => {});
+    }
+    return { success: true, message: `Admin access granted to ${cleanEmail}.` };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+export async function revokeAdminRoleFirestore(
+  admin: AdminRecord
+): Promise<{ success: boolean; message: string }> {
+  if (admin.email.trim().toLowerCase() === PRIMARY_STORE_OWNER_EMAIL) {
+    return { success: false, message: 'Primary store owner admin access cannot be revoked.' };
+  }
+  const docId = admin.docId || admin.uid;
+  try {
+    await deleteDoc(doc(db, 'admins', docId));
+    if (admin.uid && !admin.uid.startsWith('email_')) {
+      await setDoc(
+        doc(db, 'users', admin.uid),
+        { role: 'customer', updatedAt: new Date().toISOString() },
+        { merge: true }
+      ).catch(() => {});
+    }
+    return { success: true, message: `Admin privileges revoked for ${admin.email}.` };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+// ==================== REAL-TIME USER CART & SAVED-FOR-LATER SYNC (user_carts/{uid}) ====================
+
+function sanitizeCartEntries(raw: unknown): CartEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const clean: CartEntry[] = [];
+  raw.forEach((item) => {
+    if (!item || typeof item !== 'object') return;
+    const obj = item as Record<string, unknown>;
+    const prod = obj.product as Record<string, unknown> | undefined;
+    if (!prod || typeof prod !== 'object' || !prod.id) return;
+    const mappedProd = mapProductDoc(
+      typeof prod.docId === 'string' ? prod.docId : String(prod.id),
+      prod
+    );
+    const qty = Math.max(1, Math.floor(Number(obj.quantity || 1)));
+    const selectedVariant =
+      typeof obj.selectedVariant === 'string' && obj.selectedVariant.trim()
+        ? obj.selectedVariant.trim()
+        : undefined;
+    clean.push({
+      product: mappedProd,
+      quantity: qty,
+      ...(selectedVariant ? { selectedVariant } : {}),
+    });
+  });
+  return clean;
+}
+
+function serializeCartEntriesForFirestore(entries: CartEntry[]): Record<string, unknown>[] {
+  return entries.slice(0, 60).map((entry) => ({
+    quantity: Math.max(1, Math.floor(Number(entry.quantity) || 1)),
+    ...(entry.selectedVariant ? { selectedVariant: entry.selectedVariant } : {}),
+    product: {
+      id: entry.product.id,
+      ...(entry.product.docId ? { docId: entry.product.docId } : {}),
+      cat_id: entry.product.cat_id,
+      name: entry.product.name,
+      description: entry.product.description || '',
+      price: entry.product.price,
+      ...(entry.product.mrp ? { mrp: entry.product.mrp } : {}),
+      stock: entry.product.stock,
+      image: entry.product.image,
+      created_at: entry.product.created_at || new Date().toISOString(),
+      ...(entry.product.sellerId ? { sellerId: entry.product.sellerId } : {}),
+      ...(entry.product.sellerEmail ? { sellerEmail: entry.product.sellerEmail } : {}),
+      ...(entry.product.sellerName ? { sellerName: entry.product.sellerName } : {}),
+    },
+  }));
+}
+
+export function subscribeUserCartFirestore(
+  uid: string | undefined,
+  onData: (payload: { cart: CartEntry[]; savedForLater: CartEntry[] }) => void
+): () => void {
+  if (!uid) {
+    onData({ cart: getCartLocal(), savedForLater: getSavedForLaterLocal() });
+    return () => {};
+  }
+  const ref = doc(db, 'user_carts', uid);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as Record<string, unknown>;
+        const cart = sanitizeCartEntries(data.items);
+        const savedForLater = sanitizeCartEntries(data.savedForLater);
+        saveCart(cart);
+        saveSavedForLaterLocal(savedForLater);
+        onData({ cart, savedForLater });
+      } else {
+        // Hydrate new cloud cart doc from offline cache if guest added items before sign-in
+        const offlineCart = getCartLocal();
+        const offlineSaved = getSavedForLaterLocal();
+        if (offlineCart.length > 0 || offlineSaved.length > 0) {
+          void saveUserCartFirestore(uid, offlineCart, offlineSaved);
+        }
+        onData({ cart: offlineCart, savedForLater: offlineSaved });
+      }
+    },
+    () => {
+      onData({ cart: getCartLocal(), savedForLater: getSavedForLaterLocal() });
+    }
+  );
+}
+
+export async function saveUserCartFirestore(
+  uid: string | undefined,
+  cart: CartEntry[],
+  savedForLater?: CartEntry[]
+): Promise<void> {
+  saveCart(cart);
+  if (savedForLater !== undefined) {
+    saveSavedForLaterLocal(savedForLater);
+  }
+  if (!uid) return;
+  try {
+    const payload: Record<string, unknown> = {
+      userId: uid,
+      items: serializeCartEntriesForFirestore(cart),
+      updatedAt: new Date().toISOString(),
+    };
+    if (savedForLater !== undefined) {
+      payload.savedForLater = serializeCartEntriesForFirestore(savedForLater);
+    }
+    await setDoc(doc(db, 'user_carts', uid), payload, { merge: true });
+  } catch {
+    // Offline fallback already saved in localStorage
+  }
+}
+
+// ==================== STORE SETTINGS (settings/store) ====================
+
+function mapStoreSettingsDoc(data: Record<string, unknown>): StoreSettings {
+  return {
+    storeName:
+      typeof data.storeName === 'string' && data.storeName.trim()
+        ? data.storeName.trim()
+        : DEFAULT_STORE_SETTINGS.storeName,
+    supportEmail:
+      typeof data.supportEmail === 'string' && data.supportEmail.trim()
+        ? data.supportEmail.trim()
+        : DEFAULT_STORE_SETTINGS.supportEmail,
+    supportPhone:
+      typeof data.supportPhone === 'string' && data.supportPhone.trim()
+        ? data.supportPhone.trim()
+        : DEFAULT_STORE_SETTINGS.supportPhone,
+    gstin:
+      typeof data.gstin === 'string' && data.gstin.trim()
+        ? data.gstin.trim()
+        : DEFAULT_STORE_SETTINGS.gstin,
+    businessAddress:
+      typeof data.businessAddress === 'string' && data.businessAddress.trim()
+        ? data.businessAddress.trim()
+        : DEFAULT_STORE_SETTINGS.businessAddress,
+    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+  };
+}
+
+export function subscribeStoreSettingsFirestore(
+  onData: (settings: StoreSettings) => void,
+  onError?: (message: string) => void
+): () => void {
+  const ref = doc(db, 'settings', 'store');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        const mapped = mapStoreSettingsDoc(snap.data() as Record<string, unknown>);
+        saveStoreSettingsLocal(mapped);
+        onData(mapped);
+      } else {
+        onData(getStoreSettingsLocal());
+      }
+    },
+    (err) => {
+      onData(getStoreSettingsLocal());
+      onError?.(getFirestoreErrorMessage(err));
+    }
+  );
+}
+
+export async function saveStoreSettingsFirestore(
+  settings: StoreSettings
+): Promise<{ success: boolean; message: string; settings: StoreSettings }> {
+  const clean: StoreSettings = {
+    storeName: settings.storeName.trim() || DEFAULT_STORE_SETTINGS.storeName,
+    supportEmail: settings.supportEmail.trim() || DEFAULT_STORE_SETTINGS.supportEmail,
+    supportPhone: settings.supportPhone.trim() || DEFAULT_STORE_SETTINGS.supportPhone,
+    gstin: settings.gstin.trim().toUpperCase() || DEFAULT_STORE_SETTINGS.gstin,
+    businessAddress: settings.businessAddress.trim() || DEFAULT_STORE_SETTINGS.businessAddress,
+    updatedAt: new Date().toISOString(),
+  };
+  saveStoreSettingsLocal(clean);
+  try {
+    await setDoc(doc(db, 'settings', 'store'), clean, { merge: true });
+    return {
+      success: true,
+      settings: clean,
+      message: 'Store settings saved and synced to Firestore.',
+    };
+  } catch (err) {
+    return {
+      success: false,
+      settings: clean,
+      message: getFirestoreErrorMessage(err),
+    };
+  }
+}
+
+// ==================== RAZORPAY PAYMENT AUDIT LOGS (payment_audit_logs) ====================
+
+function mapPaymentAuditLogDoc(docId: string, data: Record<string, unknown>): PaymentAuditLog {
+  const rawStatus = String(data.verificationStatus || 'UNVERIFIED');
+  const verificationStatus: PaymentAuditLog['verificationStatus'] =
+    rawStatus === 'VERIFIED' ||
+    rawStatus === 'FAILED' ||
+    rawStatus === 'COD_PENDING' ||
+    rawStatus === 'UNVERIFIED'
+      ? rawStatus
+      : 'UNVERIFIED';
+
+  return {
+    id: String(data.id || docId),
+    docId,
+    orderId: typeof data.orderId === 'number' ? data.orderId : undefined,
+    orderDocId: typeof data.orderDocId === 'string' ? data.orderDocId : undefined,
+    userId: String(data.userId || ''),
+    userEmail: typeof data.userEmail === 'string' ? data.userEmail : undefined,
+    amount: Number(data.amount || 0),
+    currency: String(data.currency || 'INR'),
+    provider: data.provider === 'cod' ? 'cod' : 'razorpay',
+    razorpayPaymentId:
+      typeof data.razorpayPaymentId === 'string' ? data.razorpayPaymentId : undefined,
+    razorpayOrderId: typeof data.razorpayOrderId === 'string' ? data.razorpayOrderId : undefined,
+    razorpaySignature:
+      typeof data.razorpaySignature === 'string' ? data.razorpaySignature : undefined,
+    verificationStatus,
+    verificationMessage:
+      typeof data.verificationMessage === 'string' ? data.verificationMessage : undefined,
+    verifiedAt: typeof data.verifiedAt === 'string' ? data.verifiedAt : undefined,
+    created_at:
+      typeof data.created_at === 'string'
+        ? data.created_at
+        : typeof data.createdAt === 'string'
+        ? data.createdAt
+        : new Date().toISOString(),
+  };
+}
+
+export async function recordPaymentAuditLogFirestore(
+  input: Omit<PaymentAuditLog, 'id' | 'docId' | 'created_at'> & { id?: string }
+): Promise<{ success: boolean; log: PaymentAuditLog }> {
+  const nowIso = new Date().toISOString();
+  const docId =
+    (input.id || '').trim() ||
+    (input.razorpayPaymentId || '').trim() ||
+    `paylog_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+  const log: PaymentAuditLog = {
+    id: docId,
+    docId,
+    orderId: input.orderId,
+    orderDocId: input.orderDocId,
+    userId: input.userId,
+    userEmail: input.userEmail,
+    amount: Math.max(0, Number(input.amount) || 0),
+    currency: input.currency || 'INR',
+    provider: input.provider,
+    razorpayPaymentId: input.razorpayPaymentId,
+    razorpayOrderId: input.razorpayOrderId,
+    razorpaySignature: input.razorpaySignature,
+    verificationStatus: input.verificationStatus,
+    verificationMessage: input.verificationMessage,
+    verifiedAt: input.verifiedAt,
+    created_at: nowIso,
+  };
+
+  const existing = getPaymentAuditLogsLocal();
+  savePaymentAuditLogsLocal([log, ...existing.filter((l) => l.id !== docId)].slice(0, 200));
+
+  try {
+    const cleanDoc: Record<string, unknown> = {
+      id: log.id,
+      userId: log.userId,
+      amount: log.amount,
+      currency: log.currency,
+      provider: log.provider,
+      verificationStatus: log.verificationStatus,
+      created_at: nowIso,
+      createdAt: nowIso,
+    };
+    if (log.orderId !== undefined) cleanDoc.orderId = log.orderId;
+    if (log.orderDocId) cleanDoc.orderDocId = log.orderDocId;
+    if (log.userEmail) cleanDoc.userEmail = log.userEmail;
+    if (log.razorpayPaymentId) cleanDoc.razorpayPaymentId = log.razorpayPaymentId;
+    if (log.razorpayOrderId) cleanDoc.razorpayOrderId = log.razorpayOrderId;
+    if (log.razorpaySignature) cleanDoc.razorpaySignature = log.razorpaySignature;
+    if (log.verificationMessage) cleanDoc.verificationMessage = log.verificationMessage;
+    if (log.verifiedAt) cleanDoc.verifiedAt = log.verifiedAt;
+
+    await setDoc(doc(db, 'payment_audit_logs', docId), cleanDoc, { merge: true });
+    return { success: true, log };
+  } catch {
+    return { success: false, log };
+  }
+}
+
+export function subscribePaymentAuditLogsFirestore(
+  onData: (logs: PaymentAuditLog[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  return onSnapshot(
+    collection(db, 'payment_audit_logs'),
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapPaymentAuditLogDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      savePaymentAuditLogsLocal(list);
+      onData(list);
+    },
+    (err) => {
+      const fallback = getPaymentAuditLogsLocal();
+      if (fallback.length > 0) onData(fallback);
+      onError?.(getFirestoreErrorMessage(err));
+    }
+  );
+}
+
 
 
 

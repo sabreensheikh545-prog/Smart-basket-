@@ -30,16 +30,20 @@ import { TaxInvoiceModal } from './components/TaxInvoiceModal';
 import { VerifiedReviewModal } from './components/VerifiedReviewModal';
 import { auth, getFirebaseAuthErrorMessage, googleProvider } from './firebase';
 import {
+  PRIMARY_STORE_OWNER_EMAIL,
   answerProductQuestionFirestore,
   authenticateDeliveryBoyFirestore,
   cancelOrderFirestore,
   checkUserBlockedFirestore,
   incrementPromoCodeUsageFirestore,
   placeOrderFirestore,
+  recordPaymentAuditLogFirestore,
   requestOrderReturnFirestore,
   saveUserAddressesFirestore,
+  saveUserCartFirestore,
   submitProductQuestionFirestore,
   submitProductReviewFirestore,
+  subscribeAdminStatusFirestore,
   subscribeAllSellersFirestore,
   subscribeCategoriesFirestore,
   subscribeCustomerOrdersFirestore,
@@ -51,7 +55,9 @@ import {
   subscribePromoCodesFirestore,
   subscribeSingleUserFirestore,
   subscribeStoreBannerFirestore,
+  subscribeStoreSettingsFirestore,
   subscribeUserAddressesFirestore,
+  subscribeUserCartFirestore,
   subscribeUserWishlistFirestore,
   syncUserProfileFirestore,
   toggleWishlistItemFirestore,
@@ -69,13 +75,12 @@ import {
   getSavedAddressesLocal,
   getSavedForLaterLocal,
   getStoreBannerLocal,
+  getStoreSettingsLocal,
   getStoredCurrentRider,
   getStoredSellersLocal,
   getSupportTicketsLocal,
   getWishlistIdsLocal,
   recordRecentlyViewedLocal,
-  saveCart,
-  saveSavedForLaterLocal,
   saveStructuredAddressLocal,
   setStoredCurrentRider,
   setStoredCurrentUser,
@@ -84,15 +89,18 @@ import {
   changePasswordLocal,
 } from './store/localStore';
 import {
+  AdminRecord,
   CartEntry,
   CatalogFilterState,
   CatalogSortOption,
   Category,
   DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
   DeliverySettings,
   EMPTY_CATALOG_FILTERS,
   Order,
+  PaymentStatus,
   Product,
   ProductQuestion,
   ProductReview,
@@ -100,6 +108,7 @@ import {
   SavedAddress,
   SellerProfile,
   StoreBannerSettings,
+  StoreSettings,
   SupportTicket,
   User,
   buildWhatsAppOrderShareUrl,
@@ -120,8 +129,6 @@ import {
 
 type LegalPolicyKey = 'privacy' | 'terms' | 'refund' | 'contact';
 
-const ADMIN_EMAIL = 'sabreensheikh545@gmail.com';
-const ADMIN_SECRET_PIN = '2026';
 export const RAZORPAY_KEY_ID = "rzp_live_U1t08rrhb6TEXG";
 const ONBOARDED_STORAGE_KEY = 'smart_basket_onboarded';
 const DEFAULT_DELIVERY_PINCODE = '110039';
@@ -227,26 +234,19 @@ export default function App() {
   const [riderToast, setRiderToast] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [page, setPage] = useState<UserPage>('home');
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [adminPinVerified, setAdminPinVerified] = useState(false);
-  const [adminPinModalOpen, setAdminPinModalOpen] = useState(false);
-  const [adminPinInput, setAdminPinInput] = useState('');
-  const [adminPinError, setAdminPinError] = useState('');
+  // Verified Firebase Admin status (live from Firestore admins collection or users/{uid}.role === 'admin')
+  const [isVerifiedAdmin, setIsVerifiedAdmin] = useState(false);
+  const [verifiedAdminRecord, setVerifiedAdminRecord] = useState<AdminRecord | null>(null);
   const logoTapTimestampsRef = useRef<number[]>([]);
 
-  // Offline localStorage + Firestore data
+  // Real-time Firestore data (localStorage used strictly as temporary offline fallback cache)
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [sellers, setSellers] = useState<SellerProfile[]>(() => getStoredSellersLocal());
   const [orders, setOrders] = useState<Order[]>([]);
   const [users, setUsers] = useState<User[]>([]);
-  const [adminUsername, setAdminUsername] = useState('Seraj');
   const [currentUser, setCurrentUser] = useState<User | null>(null);
-
-  const isStrictAdminEmail = useMemo(() => {
-    const emailA = currentUser?.email?.trim().toLowerCase() || '';
-    const emailB = auth.currentUser?.email?.trim().toLowerCase() || '';
-    return emailA === ADMIN_EMAIL || emailB === ADMIN_EMAIL;
-  }, [currentUser]);
+  const [storeSettings, setStoreSettings] = useState<StoreSettings>(() => getStoreSettingsLocal() || DEFAULT_STORE_SETTINGS);
 
   // Admin-Controlled Store Banner (Firestore settings/banner) & Home Category Filter
   const [storeBanner, setStoreBanner] = useState<StoreBannerSettings | null>(() => getStoreBannerLocal());
@@ -428,59 +428,15 @@ export default function App() {
   const refreshLocalSession = useCallback(() => {
     const data = getBootstrapData();
     setSellers(getStoredSellersLocal());
-    setAdminUsername(data.adminUsername);
     setCart(data.cart);
     setCurrentUser(data.currentUser);
   }, []);
 
-  // Strict runtime guard: never allow Admin Panel unless email matches ADMIN_EMAIL AND PIN is verified
-  useEffect(() => {
-    if (!isStrictAdminEmail) {
-      setAdminPinVerified(false);
-      setAdminPinModalOpen(false);
-      if (mode === 'admin') {
-        setMode('user');
-      }
-    } else if (mode === 'admin' && !adminPinVerified) {
-      setMode('user');
-    }
-  }, [isStrictAdminEmail, adminPinVerified, mode]);
-
   const requestAdminAccess = useCallback(() => {
     setSidebarOpen(false);
-    if (!isStrictAdminEmail) {
-      setMode('seller');
-      return;
-    }
-    if (adminPinVerified) {
-      setMode('admin');
-      return;
-    }
-    setAdminPinInput('');
-    setAdminPinError('');
-    setAdminPinModalOpen(true);
-  }, [isStrictAdminEmail, adminPinVerified]);
-
-  const handleVerifyAdminPin = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isStrictAdminEmail) {
-      setAdminPinModalOpen(false);
-      setAdminPinVerified(false);
-      setMode('user');
-      return;
-    }
-    if (adminPinInput.trim() === ADMIN_SECRET_PIN) {
-      setAdminPinVerified(true);
-      setAdminPinModalOpen(false);
-      setAdminPinInput('');
-      setAdminPinError('');
-      setSidebarOpen(false);
-      setMode('admin');
-    } else {
-      setAdminPinError('Incorrect 4-digit Admin Secret PIN. Access denied.');
-      setAdminPinInput('');
-    }
-  };
+    setMode('admin');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   const loadBootstrap = useCallback(() => {
     const data = getBootstrapData();
@@ -489,7 +445,6 @@ export default function App() {
     setProducts([]);
     setOrders([]);
     setUsers(data.users);
-    setAdminUsername(data.adminUsername);
     setCart(data.cart);
     setCurrentUser(data.currentUser);
   }, []);
@@ -498,7 +453,7 @@ export default function App() {
     loadBootstrap();
   }, [loadBootstrap]);
 
-  // Real-time Firestore sync for categories, products, and seller approvals across all devices
+  // Real-time Firestore sync for categories, products, sellers, delivery, banner, store settings, promos, reviews & Q&A
   useEffect(() => {
     const unsubCategories = subscribeCategoriesFirestore((list) => {
       setCategories(list);
@@ -523,6 +478,9 @@ export default function App() {
       setStoreBanner(banner);
       setBannerImgFailed(false);
     });
+    const unsubStoreSettings = subscribeStoreSettingsFirestore((settings) => {
+      setStoreSettings(settings);
+    });
     const unsubPromos = subscribePromoCodesFirestore((promos) => {
       setPromoCodes(promos);
     });
@@ -538,15 +496,32 @@ export default function App() {
       unsubSellers();
       unsubDelivery();
       unsubBanner();
+      unsubStoreSettings();
       unsubPromos();
       unsubReviews();
       unsubQuestions();
     };
   }, [showModal]);
 
-  // Real-time Firestore sync for signed-in customer's orders, wishlist, saved addresses, and support tickets
+  // Real-time Firestore sync for signed-in customer's cart, wishlist, saved addresses, orders, tickets & Admin RBAC role
   const activeCustomerUid = currentUser?.uid || auth.currentUser?.uid || '';
+  const activeCustomerEmail = currentUser?.email || auth.currentUser?.email || '';
   useEffect(() => {
+    const unsubAdminRole = subscribeAdminStatusFirestore(
+      activeCustomerUid || undefined,
+      activeCustomerEmail || undefined,
+      (isAdmin, rec) => {
+        setIsVerifiedAdmin(isAdmin);
+        setVerifiedAdminRecord(rec);
+      }
+    );
+    const unsubCart = subscribeUserCartFirestore(
+      activeCustomerUid || undefined,
+      ({ cart: syncedCart, savedForLater: syncedSaved }) => {
+        setCart(syncedCart);
+        setSavedForLater(syncedSaved);
+      }
+    );
     const unsubWishlist = subscribeUserWishlistFirestore(activeCustomerUid || undefined, (ids) => {
       setWishlistIds(ids);
     });
@@ -569,6 +544,8 @@ export default function App() {
       setOrders([]);
       setCustomerTickets([]);
       return () => {
+        unsubAdminRole();
+        unsubCart();
         unsubWishlist();
         unsubAddresses();
       };
@@ -586,12 +563,14 @@ export default function App() {
       setCustomerTickets(tickets);
     });
     return () => {
+      unsubAdminRole();
+      unsubCart();
       unsubOrders();
       unsubTickets();
       unsubWishlist();
       unsubAddresses();
     };
-  }, [activeCustomerUid, showModal]);
+  }, [activeCustomerUid, activeCustomerEmail, showModal]);
 
   // Live Firestore products & Admin-controlled banner sync handle Home Screen state (no fake auto-sliding ads)
 
@@ -766,7 +745,7 @@ export default function App() {
       const sEmail = prod.sellerEmail?.trim().toLowerCase() || '';
       const sId = prod.sellerId?.trim() || '';
       if (!sEmail && !sId) return true; // Admin / platform catalog product
-      if (sEmail === ADMIN_EMAIL) return true; // Admin's own product
+      if (sEmail === PRIMARY_STORE_OWNER_EMAIL) return true; // Store owner catalog product
       const matchedSeller = sellers.find(
         (s) =>
           (sEmail && s.email.trim().toLowerCase() === sEmail) ||
@@ -1285,21 +1264,21 @@ export default function App() {
 
   const handleSaveForLater = (entry: CartEntry) => {
     const key = getCartEntryKey(entry.product.id, entry.selectedVariant);
-    setSavedForLater((prev) => {
-      const exists = prev.some(
-        (item) => getCartEntryKey(item.product.id, item.selectedVariant) === key
-      );
-      const next = exists
-        ? prev.map((item) =>
-            getCartEntryKey(item.product.id, item.selectedVariant) === key
-              ? { ...item, product: entry.product, quantity: entry.quantity }
-              : item
-          )
-        : [entry, ...prev];
-      saveSavedForLaterLocal(next);
-      return next;
-    });
-    updateCartQty(entry.product.id, 0, entry.selectedVariant);
+    const nextSaved = savedForLater.some(
+      (item) => getCartEntryKey(item.product.id, item.selectedVariant) === key
+    )
+      ? savedForLater.map((item) =>
+          getCartEntryKey(item.product.id, item.selectedVariant) === key
+            ? { ...item, product: entry.product, quantity: entry.quantity }
+            : item
+        )
+      : [entry, ...savedForLater];
+    const nextCart = cart.filter(
+      (c) => getCartEntryKey(c.product.id, c.selectedVariant) !== key
+    );
+    setSavedForLater(nextSaved);
+    setCart(nextCart);
+    void saveUserCartFirestore(activeCustomerUid || undefined, nextCart, nextSaved);
     showRiderToast(`${entry.product.name} saved for later.`, 'info');
   };
 
@@ -1313,25 +1292,21 @@ export default function App() {
       return;
     }
     const key = getCartEntryKey(entry.product.id, entry.selectedVariant);
-    setSavedForLater((prev) => {
-      const next = prev.filter(
-        (item) => getCartEntryKey(item.product.id, item.selectedVariant) !== key
-      );
-      saveSavedForLaterLocal(next);
-      return next;
-    });
+    const nextSaved = savedForLater.filter(
+      (item) => getCartEntryKey(item.product.id, item.selectedVariant) !== key
+    );
+    setSavedForLater(nextSaved);
+    void saveUserCartFirestore(activeCustomerUid || undefined, cart, nextSaved);
     addToCart(entry.product, entry.quantity, false, entry.selectedVariant);
   };
 
   const handleRemoveSavedForLater = (entry: CartEntry) => {
     const key = getCartEntryKey(entry.product.id, entry.selectedVariant);
-    setSavedForLater((prev) => {
-      const next = prev.filter(
-        (item) => getCartEntryKey(item.product.id, item.selectedVariant) !== key
-      );
-      saveSavedForLaterLocal(next);
-      return next;
-    });
+    const nextSaved = savedForLater.filter(
+      (item) => getCartEntryKey(item.product.id, item.selectedVariant) !== key
+    );
+    setSavedForLater(nextSaved);
+    void saveUserCartFirestore(activeCustomerUid || undefined, cart, nextSaved);
     showRiderToast(`Removed ${entry.product.name} from Saved for Later.`, 'info');
   };
 
@@ -1376,9 +1351,9 @@ export default function App() {
   };
 
   const handleAnswerProductQuestion = async (question: ProductQuestion, answerText: string) => {
-    const role: 'Admin' | 'Seller' = isStrictAdminEmail ? 'Admin' : 'Seller';
-    const name = isStrictAdminEmail
-      ? 'Smart Basket Admin'
+    const role: 'Admin' | 'Seller' = isVerifiedAdmin ? 'Admin' : 'Seller';
+    const name = isVerifiedAdmin
+      ? verifiedAdminRecord?.name || 'Smart Basket Admin'
       : currentUser?.sellerStoreName || currentUser?.name || 'Verified Seller';
     const res = await answerProductQuestionFirestore({
       question,
@@ -1583,7 +1558,7 @@ export default function App() {
         addedNames.push(liveProd.name);
       });
       if (addedNames.length > 0) {
-        saveCart(nextCart);
+        void saveUserCartFirestore(activeCustomerUid || undefined, nextCart);
       }
       return nextCart;
     });
@@ -1650,7 +1625,7 @@ export default function App() {
                 selectedVariant: resolvedVariant,
               },
             ];
-        saveCart(nextCart);
+        void saveUserCartFirestore(activeCustomerUid || undefined, nextCart);
         return nextCart;
       });
       hideLoader();
@@ -1687,7 +1662,7 @@ export default function App() {
                 quantity: Math.min(maxStock, Math.floor(Number(qty) || 1)),
               };
             });
-      saveCart(nextCart);
+      void saveUserCartFirestore(activeCustomerUid || undefined, nextCart);
       return nextCart;
     });
   };
@@ -1908,8 +1883,8 @@ export default function App() {
     setOrders([]);
     setAuthError('');
     setAuthPassword('');
-    setAdminPinVerified(false);
-    setAdminPinModalOpen(false);
+    setIsVerifiedAdmin(false);
+    setVerifiedAdminRecord(null);
     setMode('user');
     signOut(auth).catch(() => {});
     setSidebarOpen(false);
@@ -1970,16 +1945,33 @@ export default function App() {
       quantity: Math.max(1, Math.floor(Number(c.quantity) || 1)),
     }));
 
-    const finalizeOrder = async (methodLabel: string) => {
+    const buyerUid = currentUser.uid || auth.currentUser?.uid || String(currentUser.id);
+    const buyerEmail = currentUser.email || auth.currentUser?.email || '';
+
+    const finalizeOrder = async (paymentMeta: {
+      methodLabel: string;
+      paymentStatus: PaymentStatus;
+      paymentVerified: boolean;
+      razorpayPaymentId?: string;
+      razorpayOrderId?: string;
+      razorpaySignature?: string;
+      paymentVerifiedAt?: string;
+    }) => {
       showLoader('Locking inventory & placing order...');
       const res = await placeOrderFirestore({
-        userId: currentUser.uid || auth.currentUser?.uid || String(currentUser.id),
+        userId: buyerUid,
         numericUserId: currentUser.id,
         name: checkoutName,
         phone: checkoutPhone,
-        email: currentUser.email || auth.currentUser?.email || '',
+        email: buyerEmail,
         address: checkoutAddress,
-        paymentMethod: methodLabel,
+        paymentMethod: paymentMeta.methodLabel,
+        paymentStatus: paymentMeta.paymentStatus,
+        paymentVerified: paymentMeta.paymentVerified,
+        razorpayPaymentId: paymentMeta.razorpayPaymentId,
+        razorpayOrderId: paymentMeta.razorpayOrderId,
+        razorpaySignature: paymentMeta.razorpaySignature,
+        paymentVerifiedAt: paymentMeta.paymentVerifiedAt,
         deliveryFee: checkoutDeliveryFee,
         platformFee: checkoutPlatformFee,
         couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : '',
@@ -2006,11 +1998,41 @@ export default function App() {
             return { ...p, stock: Math.max(0, Math.floor(Number(p.stock) - deduct)) };
           })
         );
-        saveCart([]);
+        void saveUserCartFirestore(activeCustomerUid || undefined, []);
         setCart([]);
         setAppliedCouponCode('');
         setOrderTab('active');
         if (res.order) {
+          if (paymentMeta.paymentVerified && paymentMeta.razorpayPaymentId) {
+            void recordPaymentAuditLogFirestore({
+              id: paymentMeta.razorpayPaymentId,
+              orderId: res.order.id,
+              orderDocId: res.order.docId,
+              userId: buyerUid,
+              userEmail: buyerEmail,
+              amount: checkoutPayableTotal,
+              currency: 'INR',
+              provider: 'razorpay',
+              razorpayPaymentId: paymentMeta.razorpayPaymentId,
+              razorpayOrderId: paymentMeta.razorpayOrderId,
+              razorpaySignature: paymentMeta.razorpaySignature,
+              verificationStatus: 'VERIFIED',
+              verificationMessage: 'Server HMAC-SHA256 verified and linked to order.',
+              verifiedAt: paymentMeta.paymentVerifiedAt,
+            });
+          } else {
+            void recordPaymentAuditLogFirestore({
+              orderId: res.order.id,
+              orderDocId: res.order.docId,
+              userId: buyerUid,
+              userEmail: buyerEmail,
+              amount: checkoutPayableTotal,
+              currency: 'INR',
+              provider: 'cod',
+              verificationStatus: 'COD_PENDING',
+              verificationMessage: 'Cash on Delivery order confirmed.',
+            });
+          }
           setConfirmedOrder(res.order);
           setPage('order_confirmed');
           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2024,29 +2046,112 @@ export default function App() {
     };
 
     if (paymentMethod === 'Cash on Delivery') {
-      await finalizeOrder('Cash on Delivery');
+      await finalizeOrder({
+        methodLabel: 'Cash on Delivery',
+        paymentStatus: 'COD',
+        paymentVerified: false,
+      });
       return;
     }
 
-    const RazorpayConstructor = (window as unknown as { Razorpay?: new (opts: Record<string, unknown>) => { open: () => void } }).Razorpay;
+    const RazorpayConstructor = (
+      window as unknown as {
+        Razorpay?: new (opts: Record<string, unknown>) => {
+          open: () => void;
+          on?: (event: string, cb: (payload: Record<string, unknown>) => void) => void;
+        };
+      }
+    ).Razorpay;
     if (!RazorpayConstructor) {
-      showModal({ title: 'Payment Unavailable', message: 'Razorpay SDK failed to load. Please check internet or select Cash on Delivery.', type: 'error' });
+      showModal({
+        title: 'Payment Unavailable',
+        message: 'Razorpay SDK failed to load. Please check internet or select Cash on Delivery.',
+        type: 'error',
+      });
       return;
     }
 
+    // Step 1: Create verified Razorpay Order on the backend server
+    showLoader('Creating secure Razorpay payment order...');
+    let createdOrder: { orderId: string; amount: number; currency: string; keyId: string } | null = null;
+    try {
+      const createRes = await fetch('/api/payments/razorpay/create-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          amount: checkoutPayableTotal,
+          currency: 'INR',
+          receipt: `sb_${Date.now()}`,
+          notes: {
+            userId: buyerUid,
+            customerName: checkoutName,
+          },
+        }),
+      });
+      const createData = (await createRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        orderId?: string;
+        amount?: number;
+        currency?: string;
+        keyId?: string;
+        code?: string;
+        message?: string;
+      };
+      if (!createRes.ok || !createData.success || !createData.orderId) {
+        hideLoader();
+        void recordPaymentAuditLogFirestore({
+          userId: buyerUid,
+          userEmail: buyerEmail,
+          amount: checkoutPayableTotal,
+          currency: 'INR',
+          provider: 'razorpay',
+          verificationStatus: 'FAILED',
+          verificationMessage: createData.message || 'Failed to create server Razorpay order.',
+        });
+        showModal({
+          title:
+            createData.code === 'RAZORPAY_SECRET_NOT_CONFIGURED'
+              ? 'Server Payment Secret Required'
+              : 'Razorpay Order Error',
+          message:
+            createData.message ||
+            'Unable to initialize verified Razorpay checkout right now. Please try again or select Cash on Delivery.',
+          type: 'error',
+        });
+        return;
+      }
+      createdOrder = {
+        orderId: createData.orderId,
+        amount: Number(createData.amount || Math.round(checkoutPayableTotal * 100)),
+        currency: createData.currency || 'INR',
+        keyId: createData.keyId || RAZORPAY_KEY_ID,
+      };
+    } catch {
+      hideLoader();
+      showModal({
+        title: 'Network Error',
+        message: 'Could not reach the Smart Basket payment verification server. Please retry or choose Cash on Delivery.',
+        type: 'error',
+      });
+      return;
+    }
+    hideLoader();
+
+    // Step 2: Open Razorpay Checkout bound to the server-generated order_id
     const rzp = new RazorpayConstructor({
-      key: 'rzp_live_U1t08rrhb6TEXG',
-      amount: Math.round(checkoutPayableTotal * 100),
-      currency: 'INR',
-      name: 'Smart Basket',
-      description: 'Order Payment',
+      key: createdOrder.keyId,
+      order_id: createdOrder.orderId,
+      amount: createdOrder.amount,
+      currency: createdOrder.currency,
+      name: storeSettings.storeName || 'Smart Basket',
+      description: 'Smart Basket Verified Order Payment',
       prefill: {
         name: checkoutName,
         contact: checkoutPhone,
-        email: currentUser.email || auth.currentUser?.email || '',
+        email: buyerEmail,
       },
       theme: { color: '#2874F0' },
-            config: {
+      config: {
         display: {
           blocks: {
             upi: {
@@ -2063,13 +2168,157 @@ export default function App() {
           preferences: { show_default_blocks: true },
         },
       },
-      
-      
-      handler: async (response: { razorpay_payment_id?: string }) => {
-        const payId = response?.razorpay_payment_id ? ` (${response.razorpay_payment_id})` : '';
-        await finalizeOrder(`Online Paid${payId}`);
+      handler: async (response: {
+        razorpay_payment_id?: string;
+        razorpay_order_id?: string;
+        razorpay_signature?: string;
+      }) => {
+        const paymentId = (response?.razorpay_payment_id || '').trim();
+        const rzpOrderId = (response?.razorpay_order_id || createdOrder?.orderId || '').trim();
+        const signature = (response?.razorpay_signature || '').trim();
+
+        if (!paymentId || !rzpOrderId || !signature) {
+          void recordPaymentAuditLogFirestore({
+            userId: buyerUid,
+            userEmail: buyerEmail,
+            amount: checkoutPayableTotal,
+            currency: 'INR',
+            provider: 'razorpay',
+            razorpayPaymentId: paymentId || undefined,
+            razorpayOrderId: rzpOrderId || undefined,
+            razorpaySignature: signature || undefined,
+            verificationStatus: 'FAILED',
+            verificationMessage: 'Missing Razorpay payment ID, order ID, or signature in callback.',
+          });
+          showModal({
+            title: 'Payment Verification Incomplete',
+            message: 'Missing Razorpay payment signature details. Order was not marked PAID.',
+            type: 'error',
+          });
+          return;
+        }
+
+        // Step 3: Verify HMAC-SHA256 signature on the server before marking order PAID
+        showLoader('Verifying Razorpay payment signature...');
+        try {
+          const verifyRes = await fetch('/api/payments/razorpay/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              razorpay_order_id: rzpOrderId,
+              razorpay_payment_id: paymentId,
+              razorpay_signature: signature,
+            }),
+          });
+          const verifyData = (await verifyRes.json().catch(() => ({}))) as {
+            success?: boolean;
+            verified?: boolean;
+            paymentStatus?: PaymentStatus;
+            verifiedAt?: string;
+            message?: string;
+          };
+
+          if (!verifyRes.ok || !verifyData.verified) {
+            hideLoader();
+            await recordPaymentAuditLogFirestore({
+              id: paymentId,
+              userId: buyerUid,
+              userEmail: buyerEmail,
+              amount: checkoutPayableTotal,
+              currency: 'INR',
+              provider: 'razorpay',
+              razorpayPaymentId: paymentId,
+              razorpayOrderId: rzpOrderId,
+              razorpaySignature: signature,
+              verificationStatus: 'FAILED',
+              verificationMessage: verifyData.message || 'Signature verification rejected by server.',
+            });
+            showModal({
+              title: 'Payment Verification Failed',
+              message:
+                verifyData.message ||
+                'Razorpay signature verification failed. Your order has NOT been marked PAID. If amount was debited, contact Smart Basket support with payment ID: ' +
+                  paymentId,
+              type: 'error',
+            });
+            return;
+          }
+
+          const verifiedAt = verifyData.verifiedAt || new Date().toISOString();
+          await recordPaymentAuditLogFirestore({
+            id: paymentId,
+            userId: buyerUid,
+            userEmail: buyerEmail,
+            amount: checkoutPayableTotal,
+            currency: 'INR',
+            provider: 'razorpay',
+            razorpayPaymentId: paymentId,
+            razorpayOrderId: rzpOrderId,
+            razorpaySignature: signature,
+            verificationStatus: 'VERIFIED',
+            verificationMessage: 'Signature verified via backend HMAC-SHA256.',
+            verifiedAt,
+          });
+
+          hideLoader();
+          await finalizeOrder({
+            methodLabel: `Online Paid (${paymentId})`,
+            paymentStatus: 'PAID',
+            paymentVerified: true,
+            razorpayPaymentId: paymentId,
+            razorpayOrderId: rzpOrderId,
+            razorpaySignature: signature,
+            paymentVerifiedAt: verifiedAt,
+          });
+        } catch {
+          hideLoader();
+          await recordPaymentAuditLogFirestore({
+            id: paymentId,
+            userId: buyerUid,
+            userEmail: buyerEmail,
+            amount: checkoutPayableTotal,
+            currency: 'INR',
+            provider: 'razorpay',
+            razorpayPaymentId: paymentId,
+            razorpayOrderId: rzpOrderId,
+            razorpaySignature: signature,
+            verificationStatus: 'UNVERIFIED',
+            verificationMessage: 'Network error while verifying signature with backend.',
+          });
+          showModal({
+            title: 'Verification Error',
+            message: `Could not verify payment signature right now. Please save your Razorpay Payment ID (${paymentId}) and contact support.`,
+            type: 'error',
+          });
+        }
       },
     });
+
+    if (typeof rzp.on === 'function') {
+      rzp.on('payment.failed', (failureResp: Record<string, unknown>) => {
+        const errObj = (failureResp?.error as Record<string, unknown> | undefined) || {};
+        const desc = String(errObj.description || errObj.reason || 'Payment failed or cancelled.');
+        const meta = (errObj.metadata as Record<string, unknown> | undefined) || {};
+        void recordPaymentAuditLogFirestore({
+          userId: buyerUid,
+          userEmail: buyerEmail,
+          amount: checkoutPayableTotal,
+          currency: 'INR',
+          provider: 'razorpay',
+          razorpayPaymentId: typeof meta.payment_id === 'string' ? meta.payment_id : undefined,
+          razorpayOrderId:
+            typeof meta.order_id === 'string' ? meta.order_id : createdOrder?.orderId,
+          verificationStatus: 'FAILED',
+          verificationMessage: desc,
+        });
+        showModal({
+          title: 'Payment Failed',
+          message: `${desc} Your order was not placed. You can retry or choose Cash on Delivery.`,
+          type: 'error',
+        });
+      });
+    }
+
     rzp.open();
   };
   
@@ -2911,18 +3160,15 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F1F3F6] text-slate-900 font-sans select-none overflow-x-hidden">
-      {mode === 'admin' && isStrictAdminEmail && adminPinVerified ? (
+      {mode === 'admin' ? (
         <AdminView
           categories={categories}
           products={products}
           orders={orders}
           users={users}
-          adminUsername={adminUsername}
+          adminUsername={verifiedAdminRecord?.name || currentUser?.name}
           onRefresh={refreshLocalSession}
-          onExitAdmin={() => {
-            setAdminPinVerified(false);
-            setMode('user');
-          }}
+          onExitAdmin={() => setMode('user')}
           showLoader={showLoader}
           hideLoader={hideLoader}
           showModal={showModal}
@@ -3024,14 +3270,8 @@ export default function App() {
                     const recentTaps = [...logoTapTimestampsRef.current.filter((t) => now - t < 2500), now];
                     if (recentTaps.length >= 5) {
                       logoTapTimestampsRef.current = [];
-                      if (isStrictAdminEmail) {
-                        setAdminPinInput('');
-                        setAdminPinError('');
-                        setAdminPinModalOpen(true);
-                      } else {
-                        setSidebarOpen(false);
-                        setMode('seller');
-                      }
+                      setSidebarOpen(false);
+                      setMode(isVerifiedAdmin ? 'admin' : 'seller');
                       return;
                     }
                     logoTapTimestampsRef.current = recentTaps;
@@ -3281,16 +3521,21 @@ export default function App() {
                   <span>Join as Delivery Partner</span>
                 </button>
 
-                {isStrictAdminEmail && (
-                  <button
-                    type="button"
-                    onClick={requestAdminAccess}
-                    className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-700 hover:bg-blue-50"
-                  >
+                <button
+                  type="button"
+                  onClick={requestAdminAccess}
+                  className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-700 hover:bg-blue-50"
+                >
+                  <span className="flex items-center gap-3">
                     <i className="fa-solid fa-shield-halved w-5 text-center text-[#2874F0]"></i>
-                    <span>Admin Panel</span>
-                  </button>
-                )}
+                    <span>Admin Portal</span>
+                  </span>
+                  {isVerifiedAdmin && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                      Verified
+                    </span>
+                  )}
+                </button>
               </div>
             </nav>
 
@@ -3503,7 +3748,7 @@ export default function App() {
                     </p>
 
                     <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-                      {isStrictAdminEmail && (
+                      {isVerifiedAdmin && (
                         <button
                           type="button"
                           onClick={requestAdminAccess}
@@ -3523,7 +3768,7 @@ export default function App() {
                           <span>Open Seller Dashboard</span>
                         </button>
                       )}
-                      {!isStrictAdminEmail && !currentUser?.isSeller && (
+                      {!isVerifiedAdmin && !currentUser?.isSeller && (
                         <button
                           type="button"
                           onClick={() => setMode('seller')}
@@ -3746,7 +3991,7 @@ export default function App() {
               onOpenCart={() => setPage('cart')}
               onOpenProduct={openProductDetail}
               onBackHome={() => setPage('home')}
-              onOpenAdmin={isStrictAdminEmail ? requestAdminAccess : undefined}
+              onOpenAdmin={isVerifiedAdmin ? requestAdminAccess : undefined}
               onOpenSeller={currentUser?.isSeller ? () => setMode('seller') : undefined}
               onBrowseShop={(opts) => {
                 const nextCat = opts.catId ?? 0;
@@ -3858,7 +4103,7 @@ export default function App() {
             const productQas = productQuestions.filter(
               (q) => Number(q.productId) === Number(selectedProduct.id)
             );
-            const canReplyQa = isStrictAdminEmail || Boolean(currentUser?.isSeller);
+            const canReplyQa = isVerifiedAdmin || Boolean(currentUser?.isSeller);
 
             return (
               <ProductDetailsView
@@ -3884,7 +4129,7 @@ export default function App() {
                 reviewCount={detailRealCount}
                 questions={productQas}
                 canAnswerQuestions={canReplyQa}
-                answerRole={isStrictAdminEmail ? 'Admin' : 'Seller'}
+                answerRole={isVerifiedAdmin ? 'Admin' : 'Seller'}
                 currentUser={currentUser}
                 deliveredOrderForReview={deliveredOrderForReview}
                 productReviewStats={productReviewStats}
@@ -4638,67 +4883,116 @@ export default function App() {
                 </div>
               )}
 
-              {/* Promo Code & Order Price Summary matching Cart, Razorpay, COD, and Tax Invoice */}
-              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2.5 text-xs sm:text-sm">
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <i className="fa-solid fa-ticket text-[#2874F0] text-xs"></i>
-                    {appliedCouponCode && checkoutCouponDiscount > 0 ? (
-                      <span className="text-xs font-bold text-[#2E7D32] truncate">
-                        {appliedCouponCode} applied (-{formatINR(checkoutCouponDiscount)})
-                      </span>
-                    ) : (
-                      <span className="text-xs font-semibold text-slate-700">Have a promo code?</span>
+              {/* Authentic Flipkart "Price Details" Card */}
+              {(() => {
+                const checkoutMrpTotal = normalizedCart.reduce(
+                  (sum, c) => sum + getEffectiveMrp(c.product.price, c.product.mrp) * c.quantity,
+                  0
+                );
+                const checkoutMrpDiscount = Math.max(0, checkoutMrpTotal - cartTotal);
+                const totalCheckoutDiscount = checkoutMrpDiscount + checkoutCouponDiscount;
+                const deliverySaved =
+                  checkoutDeliveryFee === 0 && normalizedCart.length > 0 ? baseDeliveryCharge : 0;
+                const totalCheckoutSavings = totalCheckoutDiscount + deliverySaved;
+
+                return (
+                  <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs">
+                    <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
+                      <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                        Price Details
+                      </h2>
+                      <div className="flex items-center gap-2">
+                        {appliedCouponCode && checkoutCouponDiscount > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => setAppliedCouponCode('')}
+                            className="text-xs font-bold text-rose-600 hover:underline"
+                          >
+                            Remove {appliedCouponCode}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCouponError('');
+                              setCouponDraft('');
+                              setCouponModalOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1 text-xs font-bold text-[#2874F0] hover:underline"
+                          >
+                            <i className="fa-solid fa-ticket text-[11px]"></i>
+                            <span>Apply Promo Code</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="p-4 space-y-2.5 text-xs sm:text-sm">
+                      <div className="flex items-center justify-between text-slate-700">
+                        <span>
+                          Item Price ({cartCount} {cartCount === 1 ? 'item' : 'items'})
+                        </span>
+                        <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                          {formatINR(checkoutMrpTotal)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between text-slate-700">
+                        <span className="flex items-center gap-1.5">
+                          <span>Discount</span>
+                          {appliedCouponCode && checkoutCouponDiscount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-[#2E7D32] text-[10px] font-bold">
+                              +{appliedCouponCode}
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-mono font-bold text-[#2E7D32] tabular-nums">
+                          {totalCheckoutDiscount > 0 ? `−${formatINR(totalCheckoutDiscount)}` : formatINR(0)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between text-slate-700">
+                        <span>Delivery Charges</span>
+                        <span className="font-mono font-semibold tabular-nums flex items-center gap-1.5">
+                          {checkoutDeliveryFee === 0 ? (
+                            <>
+                              {baseDeliveryCharge > 0 && (
+                                <span className="text-slate-400 line-through text-xs">
+                                  {formatINR(baseDeliveryCharge)}
+                                </span>
+                              )}
+                              <span className="text-[#2E7D32] font-extrabold">FREE</span>
+                            </>
+                          ) : (
+                            <span className="text-slate-900">{formatINR(checkoutDeliveryFee)}</span>
+                          )}
+                        </span>
+                      </div>
+
+                      {checkoutPlatformFee > 0 && (
+                        <div className="flex items-center justify-between text-slate-700">
+                          <span>Platform Fee</span>
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {formatINR(checkoutPlatformFee)}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="pt-3 border-t border-dashed border-slate-200 flex items-center justify-between font-extrabold text-slate-900 text-sm sm:text-base">
+                        <span>Total Payable Amount</span>
+                        <span className="font-mono tabular-nums">{formatINR(checkoutPayableTotal)}</span>
+                      </div>
+                    </div>
+
+                    {totalCheckoutSavings > 0 && (
+                      <div className="px-4 py-2.5 bg-emerald-50 border-t border-emerald-100 text-xs font-bold text-[#2E7D32] flex items-center gap-1.5">
+                        <i className="fa-solid fa-circle-check text-xs"></i>
+                        <span>You will save {formatINR(totalCheckoutSavings)} on this order</span>
+                      </div>
                     )}
                   </div>
-                  {appliedCouponCode && checkoutCouponDiscount > 0 ? (
-                    <button
-                      type="button"
-                      onClick={() => setAppliedCouponCode('')}
-                      className="text-xs font-bold text-rose-600 hover:underline shrink-0"
-                    >
-                      Remove
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCouponError('');
-                        setCouponDraft('');
-                        setCouponModalOpen(true);
-                      }}
-                      className="text-xs font-bold text-[#2874F0] hover:underline shrink-0"
-                    >
-                      Apply Coupon
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-between text-slate-600">
-                  <span>Items Subtotal ({cartCount} {cartCount === 1 ? 'item' : 'items'})</span>
-                  <span className="font-mono font-semibold text-slate-900 tabular-nums">{formatINR(cartTotal)}</span>
-                </div>
-                <div className="flex items-center justify-between text-slate-600">
-                  <span>Delivery Charge</span>
-                  <span className={`font-mono font-semibold tabular-nums ${checkoutDeliveryFee === 0 ? 'text-[#2E7D32]' : 'text-slate-900'}`}>
-                    {checkoutDeliveryFee === 0 ? 'FREE' : formatINR(checkoutDeliveryFee)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-slate-600">
-                  <span>Platform Fee</span>
-                  <span className="font-mono font-semibold text-slate-900 tabular-nums">{formatINR(checkoutPlatformFee)}</span>
-                </div>
-                {checkoutCouponDiscount > 0 && (
-                  <div className="flex items-center justify-between text-[#2E7D32] font-semibold">
-                    <span>Promo Discount ({appliedCouponCode})</span>
-                    <span className="font-mono tabular-nums">-{formatINR(checkoutCouponDiscount)}</span>
-                  </div>
-                )}
-                <div className="pt-2 border-t border-dashed border-slate-200 flex items-center justify-between font-extrabold text-slate-900 text-sm sm:text-base">
-                  <span>Total Payable</span>
-                  <span className="font-mono tabular-nums">{formatINR(checkoutPayableTotal)}</span>
-                </div>
-              </div>
+                );
+              })()}
 
               <form onSubmit={handlePlaceOrder} className="bg-white rounded-xl border border-slate-200 p-5 sm:p-6 space-y-4">
                 <div>
@@ -4732,68 +5026,99 @@ export default function App() {
                     className="w-full p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm"
                   />
                 </div>
-                              <div className="space-y-2.5">
-                <div
-                  onClick={() => setPaymentMethod('Online Payment')}
-                  className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between transition ${
-                    paymentMethod === 'Online Payment' ? 'border-[#2874F0] bg-blue-50/50' : 'border-slate-200 bg-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="w-10 h-10 rounded-lg bg-[#2874F0] text-white flex items-center justify-center">
-                      <i className="fa-solid fa-credit-card"></i>
-                    </span>
-                    <div>
-                      <p className="text-sm font-bold text-slate-900">Pay Online (UPI / Card / Netbanking)</p>
-                      <p className="text-xs text-slate-500">Instant payment via Razorpay</p>
-                    </div>
-                  </div>
-                  <i className={`fa-solid ${paymentMethod === 'Online Payment' ? 'fa-circle-check text-[#2874F0]' : 'fa-circle text-slate-300'} text-lg`}></i>
-                </div>
 
-                <div
-                  onClick={() => setPaymentMethod('Cash on Delivery')}
-                  className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between transition ${
-                    paymentMethod === 'Cash on Delivery' ? 'border-[#2874F0] bg-blue-50/50' : 'border-slate-200 bg-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="w-10 h-10 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
-                      <i className="fa-solid fa-money-bill-wave"></i>
-                    </span>
-                    <div>
-                      <p className="text-sm font-bold text-slate-900">Cash on Delivery (COD)</p>
-                      <p className="text-xs text-slate-500">Pay {formatINR(checkoutPayableTotal)} upon delivery</p>
-                    </div>
-                  </div>
-                  <i className={`fa-solid ${paymentMethod === 'Cash on Delivery' ? 'fa-circle-check text-[#2874F0]' : 'fa-circle text-slate-300'} text-lg`}></i>
-                </div>
-              </div>
+                {/* Flipkart Clean Radio-Button Payment Options */}
+                <fieldset className="space-y-2.5 pt-1">
+                  <legend className="text-xs font-extrabold uppercase tracking-wider text-slate-600 mb-2">
+                    Payment Options
+                  </legend>
 
-              {currentUser?.status === 'blocked' && (
-                <div className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700 flex items-start gap-2">
-                  <i className="fa-solid fa-ban mt-0.5 shrink-0"></i>
+                  <label
+                    className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between gap-3 transition ${
+                      paymentMethod === 'Online Payment'
+                        ? 'border-[#2874F0] bg-blue-50/50'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <input
+                        type="radio"
+                        name="checkoutPaymentMethod"
+                        value="Online Payment"
+                        checked={paymentMethod === 'Online Payment'}
+                        onChange={() => setPaymentMethod('Online Payment')}
+                        className="w-4 h-4 accent-[#2874F0] shrink-0"
+                      />
+                      <span className="w-10 h-10 rounded-lg bg-[#2874F0] text-white flex items-center justify-center shrink-0">
+                        <i className="fa-solid fa-credit-card"></i>
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900">
+                          UPI / Cards / NetBanking via Razorpay
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          100% server-verified instant payment via Razorpay
+                        </p>
+                      </div>
+                    </div>
+                    <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-[#2E7D32] text-[10px] font-extrabold shrink-0">
+                      <i className="fa-solid fa-shield-halved text-[9px]"></i>
+                      Verified
+                    </span>
+                  </label>
+
+                  <label
+                    className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between gap-3 transition ${
+                      paymentMethod === 'Cash on Delivery'
+                        ? 'border-[#2874F0] bg-blue-50/50'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <input
+                        type="radio"
+                        name="checkoutPaymentMethod"
+                        value="Cash on Delivery"
+                        checked={paymentMethod === 'Cash on Delivery'}
+                        onChange={() => setPaymentMethod('Cash on Delivery')}
+                        className="w-4 h-4 accent-[#2874F0] shrink-0"
+                      />
+                      <span className="w-10 h-10 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                        <i className="fa-solid fa-money-bill-wave"></i>
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900">Cash on Delivery</p>
+                        <p className="text-xs text-slate-500">
+                          Pay {formatINR(checkoutPayableTotal)} in cash or UPI upon doorstep delivery
+                        </p>
+                      </div>
+                    </div>
+                  </label>
+                </fieldset>
+
+                {currentUser?.status === 'blocked' && (
+                  <div className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700 flex items-start gap-2">
+                    <i className="fa-solid fa-ban mt-0.5 shrink-0"></i>
+                    <span>
+                      Your account is currently blocked by the administrator and cannot place new orders.
+                    </span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={currentUser?.status === 'blocked'}
+                  className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e85a12] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center justify-center gap-2 shadow-sm"
+                >
+                  <i className="fa-solid fa-lock text-xs"></i>
                   <span>
-                    Your account is currently blocked by the administrator and cannot place new orders.
+                    {currentUser?.status === 'blocked'
+                      ? 'Account Blocked — Ordering Disabled'
+                      : paymentMethod === 'Online Payment'
+                      ? `Pay ${formatINR(checkoutPayableTotal)} via Razorpay`
+                      : `Confirm Cash on Delivery (${formatINR(checkoutPayableTotal)})`}
                   </span>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={currentUser?.status === 'blocked'}
-                className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e85a12] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center justify-center gap-2 shadow-sm"
-              >
-                <i className="fa-solid fa-check"></i>
-                <span>
-                  {currentUser?.status === 'blocked'
-                    ? 'Account Blocked — Ordering Disabled'
-                    : paymentMethod === 'Online Payment'
-                    ? `Pay ${formatINR(checkoutPayableTotal)} Online`
-                    : `Confirm Order (${formatINR(checkoutPayableTotal)})`}
-                </span>
-              </button>
-                
+                </button>
               </form>
             </main>
           )}
@@ -5119,66 +5444,112 @@ export default function App() {
                 </button>
               </form>
 
-              {/* Dedicated Seller Hub Card */}
-              <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 flex items-center justify-between gap-4">
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <div className="w-11 h-11 rounded-xl bg-orange-50 text-[#FB641B] flex items-center justify-center shrink-0">
-                    <i className="fa-solid fa-store text-lg"></i>
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-extrabold text-slate-900 truncate">
-                      {currentUser.isSeller
-                        ? `Seller Hub · ${currentUser.sellerStoreName || 'My Store'}`
-                        : 'Become a Seller / Seller Hub'}
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      List your own products &amp; manage orders from your dedicated seller dashboard
-                    </p>
-                  </div>
+              {/* Store Management · Partner & Admin Section */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between px-1">
+                  <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                    Store Management · Partner &amp; Admin
+                  </h2>
+                  <span className="text-[11px] font-semibold text-[#2874F0]">Smart Basket Portals</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setMode('seller')}
-                  className="px-4 py-2 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] transition shrink-0 whitespace-nowrap"
-                >
-                  {currentUser.isSeller ? 'Open Hub' : 'Start Selling'}
-                </button>
-              </div>
 
-              {/* Delivery Partner Portal Card (Login + Join KYC) */}
-              <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-3">
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#2874F0] flex items-center justify-center shrink-0">
-                    <i className="fa-solid fa-motorcycle text-lg"></i>
+                {/* Always-Visible Admin Portal Entry Card */}
+                <div className="bg-white rounded-xl border border-blue-200 shadow-2xs p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-11 h-11 rounded-xl bg-[#2874F0] text-[#FFE500] flex items-center justify-center shrink-0 shadow-xs">
+                      <i className="fa-solid fa-shield-halved text-lg"></i>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-sm font-extrabold text-slate-900">Admin Portal</h3>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
+                            isVerifiedAdmin
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-blue-50 text-[#2874F0]'
+                          }`}
+                        >
+                          {isVerifiedAdmin ? 'Admin Verified' : 'Firebase Admin Sign-In'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {isVerifiedAdmin
+                          ? 'Manage products, orders, sellers, riders, promos & store settings'
+                          : 'Sign in with your Admin Firebase account or complete one-time Master Admin setup'}
+                      </p>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-extrabold text-slate-900 truncate">
-                      {currentRider
-                        ? `Delivery Partner · ${currentRider.name} (${currentRider.riderId})`
-                        : 'Smart Basket Delivery Partner Fleet'}
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Sign in for live assigned deliveries &amp; GPS dispatch, or apply with KYC to join our fleet
-                    </p>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={requestAdminAccess}
+                    className="px-4 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-extrabold hover:bg-[#1e60d5] transition shrink-0 whitespace-nowrap flex items-center justify-center gap-2"
+                  >
+                    <i className="fa-solid fa-shield-halved text-[#FFE500]"></i>
+                    <span>{isVerifiedAdmin ? 'Open Admin Portal' : 'Admin Portal Sign In'}</span>
+                  </button>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+
+                {/* Dedicated Seller Hub Card */}
+                <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-11 h-11 rounded-xl bg-orange-50 text-[#FB641B] flex items-center justify-center shrink-0">
+                      <i className="fa-solid fa-store text-lg"></i>
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-extrabold text-slate-900 truncate">
+                        {currentUser.isSeller
+                          ? `Seller Hub · ${currentUser.sellerStoreName || 'My Store'}`
+                          : 'Become a Seller / Seller Hub'}
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        List your own products &amp; manage orders from your dedicated seller dashboard
+                      </p>
+                    </div>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => openRiderPortal('login')}
-                    className="px-4 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition flex items-center justify-center gap-2"
+                    onClick={() => setMode('seller')}
+                    className="px-4 py-2 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] transition shrink-0 whitespace-nowrap"
                   >
-                    <i className="fa-solid fa-motorcycle"></i>
-                    <span>{currentRider ? 'Open Rider Dashboard' : 'Delivery Partner Login'}</span>
+                    {currentUser.isSeller ? 'Open Hub' : 'Start Selling'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => openRiderPortal('register')}
-                    className="px-4 py-2.5 rounded-lg bg-[#0F172A] text-white text-xs font-bold hover:bg-slate-800 transition flex items-center justify-center gap-2"
-                  >
-                    <i className="fa-solid fa-id-card text-[#FFE500]"></i>
-                    <span>Join as Delivery Partner</span>
-                  </button>
+                </div>
+
+                {/* Delivery Partner Portal Card (Login + Join KYC) */}
+                <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-3">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#2874F0] flex items-center justify-center shrink-0">
+                      <i className="fa-solid fa-motorcycle text-lg"></i>
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-extrabold text-slate-900 truncate">
+                        {currentRider
+                          ? `Delivery Partner · ${currentRider.name} (${currentRider.riderId})`
+                          : 'Smart Basket Delivery Partner Fleet'}
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Sign in for live assigned deliveries &amp; GPS dispatch, or apply with KYC to join our fleet
+                      </p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => openRiderPortal('login')}
+                      className="px-4 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition flex items-center justify-center gap-2"
+                    >
+                      <i className="fa-solid fa-motorcycle"></i>
+                      <span>{currentRider ? 'Open Rider Dashboard' : 'Delivery Partner Login'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openRiderPortal('register')}
+                      className="px-4 py-2.5 rounded-lg bg-[#0F172A] text-white text-xs font-bold hover:bg-slate-800 transition flex items-center justify-center gap-2"
+                    >
+                      <i className="fa-solid fa-id-card text-[#FFE500]"></i>
+                      <span>Join as Delivery Partner</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -5241,24 +5612,13 @@ export default function App() {
                 </div>
               </div>
 
-              <div className={`grid gap-3 ${isStrictAdminEmail ? 'grid-cols-2' : 'grid-cols-1'}`}>
-                {isStrictAdminEmail && (
-                  <button
-                    type="button"
-                    onClick={requestAdminAccess}
-                    className="h-11 rounded-lg bg-white border border-slate-200 text-[#2874F0] text-sm font-bold flex items-center justify-center gap-2 hover:bg-blue-50"
-                  >
-                    <i className="fa-solid fa-shield-halved"></i> Admin Panel
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={handleCustomerLogout}
-                  className="h-11 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-sm font-bold flex items-center justify-center gap-2"
-                >
-                  <i className="fa-solid fa-right-from-bracket"></i> Logout
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={handleCustomerLogout}
+                className="w-full h-11 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-sm font-bold flex items-center justify-center gap-2 hover:bg-rose-100 transition"
+              >
+                <i className="fa-solid fa-right-from-bracket"></i> Logout
+              </button>
             </main>
           )}
 
@@ -5519,11 +5879,19 @@ export default function App() {
                     <span>Continue with Google</span>
                   </button>
 
-                  {/* Delivery Partner Login & Join as Delivery Partner (KYC Self-Registration) */}
+                  {/* Store Management · Partner & Admin Portals */}
                   <div className="mt-5 pt-4 border-t border-slate-200 space-y-2.5">
                     <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 text-center">
-                      Delivery Partner Portal
+                      Store Management · Partner &amp; Admin
                     </p>
+                    <button
+                      type="button"
+                      onClick={requestAdminAccess}
+                      className="w-full h-11 px-3 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition flex items-center justify-center gap-2 shadow-2xs"
+                    >
+                      <i className="fa-solid fa-shield-halved text-[#FFE500]"></i>
+                      <span>Admin Portal (Sign In / Setup)</span>
+                    </button>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <button
                         type="button"
@@ -5717,91 +6085,6 @@ export default function App() {
                 {modal.confirmText}
               </button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Strict Admin Secret PIN Verification Modal */}
-      {adminPinModalOpen && isStrictAdminEmail && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="w-full max-w-sm rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-[#2874F0] px-6 py-5 text-white flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#FFE500] text-[#2874F0] flex items-center justify-center shrink-0">
-                  <i className="fa-solid fa-lock text-lg"></i>
-                </div>
-                <div>
-                  <h3 className="text-base font-extrabold leading-tight">Admin Secret PIN</h3>
-                  <p className="text-[11px] text-blue-100 mt-0.5 truncate">{ADMIN_EMAIL}</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setAdminPinModalOpen(false);
-                  setAdminPinInput('');
-                  setAdminPinError('');
-                }}
-                aria-label="Close PIN modal"
-                className="w-8 h-8 rounded-lg text-white/90 hover:bg-white/15 flex items-center justify-center"
-              >
-                <i className="fa-solid fa-xmark"></i>
-              </button>
-            </div>
-
-            <form onSubmit={handleVerifyAdminPin} className="p-6 space-y-4">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Enter your 4-digit Admin Secret PIN to unlock the Smart Basket Admin Panel.
-              </p>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">4-Digit PIN</label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  maxLength={4}
-                  autoFocus
-                  required
-                  value={adminPinInput}
-                  onChange={(e) => {
-                    setAdminPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
-                    if (adminPinError) setAdminPinError('');
-                  }}
-                  placeholder="••••"
-                  className="w-full h-12 px-4 rounded-xl bg-slate-50 border border-slate-300 text-center text-2xl font-mono font-extrabold tracking-[0.6em] text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
-              </div>
-
-              {adminPinError && (
-                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
-                  <i className="fa-solid fa-circle-exclamation shrink-0"></i>
-                  <span>{adminPinError}</span>
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAdminPinModalOpen(false);
-                    setAdminPinInput('');
-                    setAdminPinError('');
-                  }}
-                  className="px-4 py-2.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={adminPinInput.length !== 4}
-                  className="px-5 py-2.5 rounded-lg text-xs font-bold bg-[#2874F0] text-white hover:bg-[#1e60d5] disabled:opacity-50 disabled:cursor-not-allowed transition flex items-center gap-1.5"
-                >
-                  <i className="fa-solid fa-unlock-keyhole"></i>
-                  <span>Unlock Admin Panel</span>
-                </button>
-              </div>
-            </form>
           </div>
         </div>
       )}

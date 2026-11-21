@@ -6,7 +6,7 @@ if (session_status() === PHP_SESSION_NONE) {
 $host = '127.0.0.1';
 $user = 'root';
 $pass = 'root';
-$dbName = 'quick_kart';
+$dbName = 'smart_basket';
 
 $messages = [];
 $hasError = false;
@@ -106,16 +106,25 @@ if ($conn->connect_errno) {
     }
     $messages[] = 'Asset directories verified.';
 
-    // 4. Insert Default Admin Credentials (Seraj / seraj123)
-    $checkAdmin = $conn->query("SELECT id FROM admin WHERE username = 'Seraj' LIMIT 1");
-    if ($checkAdmin && $checkAdmin->num_rows === 0) {
-        $hashedAdminPass = password_hash('seraj123', PASSWORD_DEFAULT);
-        $stmt = $conn->prepare("INSERT INTO admin (username, password) VALUES (?, ?)");
-        $defaultUser = 'Seraj';
-        $stmt->bind_param('ss', $defaultUser, $hashedAdminPass);
-        $stmt->execute();
-        $stmt->close();
-        $messages[] = 'Default admin inserted (Seraj / seraj123).';
+    // 4. Configure Admin Account via Environment Variables (no hardcoded default password)
+    $envAdminUser = trim(getenv('SMART_BASKET_ADMIN_USER') ?: '');
+    $envAdminPass = getenv('SMART_BASKET_ADMIN_PASS') ?: '';
+    if ($envAdminUser !== '' && strlen($envAdminPass) >= 8) {
+        $stmtCheck = $conn->prepare("SELECT id FROM admin WHERE username = ? LIMIT 1");
+        $stmtCheck->bind_param('s', $envAdminUser);
+        $stmtCheck->execute();
+        $exists = $stmtCheck->get_result()->num_rows > 0;
+        $stmtCheck->close();
+        if (!$exists) {
+            $hashedAdminPass = password_hash($envAdminPass, PASSWORD_DEFAULT);
+            $stmt = $conn->prepare("INSERT INTO admin (username, password) VALUES (?, ?)");
+            $stmt->bind_param('ss', $envAdminUser, $hashedAdminPass);
+            $stmt->execute();
+            $stmt->close();
+            $messages[] = 'Admin account provisioned from environment configuration.';
+        }
+    } else {
+        $messages[] = 'Set SMART_BASKET_ADMIN_USER and SMART_BASKET_ADMIN_PASS (min 8 chars) to provision an admin user.';
     }
 
     // 5. Seed Sample Categories & Products if Empty
@@ -163,7 +172,7 @@ if ($conn->connect_errno) {
         $stmtUser = $conn->prepare("INSERT INTO users (name, phone, email, password, address) VALUES (?, ?, ?, ?, ?)");
         $uName = 'Aarav Sharma';
         $uPhone = '9876543210';
-        $uEmail = 'aarav@quickkart.in';
+        $uEmail = 'aarav@smartbasket.in';
         $uAddr = '402 Indiranagar 100ft Road, Bengaluru, Karnataka 560038';
         $stmtUser->bind_param('sssss', $uName, $uPhone, $uEmail, $demoPass, $uAddr);
         $stmtUser->execute();
@@ -183,7 +192,7 @@ if ($conn->connect_errno) {
             $stmtItem->execute();
             $stmtItem->close();
         }
-        $messages[] = 'Demo customer account created (aarav@quickkart.in / demo1234).';
+        $messages[] = 'Sample customer account seeded (aarav@smartbasket.in).';
     }
 }
 
@@ -197,7 +206,7 @@ if (!$hasError && isset($_GET['redirect']) && $_GET['redirect'] === '1') {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Install — Quick Kart</title>
+    <title>Install — Smart Basket</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <?php if (!$hasError): ?>
@@ -211,7 +220,7 @@ if (!$hasError && isset($_GET['redirect']) && $_GET['redirect'] === '1') {
                 <i class="fa-solid <?= $hasError ? 'fa-triangle-exclamation' : 'fa-bolt' ?>"></i>
             </span>
             <div>
-                <h1 class="text-lg font-bold text-slate-900">Quick Kart Installer</h1>
+                <h1 class="text-lg font-bold text-slate-900">Smart Basket Installer</h1>
                 <p class="text-xs text-slate-500">Database &amp; Directory Setup</p>
             </div>
         </div>

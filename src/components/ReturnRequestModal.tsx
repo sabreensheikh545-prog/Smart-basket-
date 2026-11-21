@@ -356,7 +356,7 @@ export const ReturnRequestModal: React.FC<Props> = ({ order, onClose, onSubmitRe
 
           <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 leading-relaxed">
             <i className="fa-solid fa-shield-halved text-[#2E7D32] mr-1.5"></i>
-            Approved refunds are credited to your original payment method within{' '}
+            Item stock is automatically restored upon request confirmation. Approved refunds are credited to your original payment method within{' '}
             <strong>5–7 business days</strong>.
           </div>
 

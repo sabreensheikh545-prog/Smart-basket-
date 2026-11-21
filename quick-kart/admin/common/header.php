@@ -6,7 +6,7 @@ $adminTitle = $adminTitle ?? 'Admin Panel';
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title><?= e($adminTitle) ?> — Quick Kart Admin</title>
+    <title><?= e($adminTitle) ?> — Smart Basket Admin</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -57,7 +57,7 @@ $adminTitle = $adminTitle ?? 'Admin Panel';
                 <span class="w-8 h-8 rounded-lg bg-orange-600 text-white flex items-center justify-center">
                     <i class="fa-solid fa-bolt text-sm"></i>
                 </span>
-                <span class="text-base font-extrabold tracking-tight">Quick Kart Admin</span>
+                <span class="text-base font-extrabold tracking-tight">Smart Basket Admin</span>
             </a>
         </div>
         <div class="flex items-center gap-3">

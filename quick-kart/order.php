@@ -70,7 +70,7 @@ function renderOrderCard(array $ord): void {
                     </span>
                 </div>
                 <h3 class="mt-0.5 text-sm font-bold text-slate-900 truncate">
-                    <?= e($firstItem['product_name'] ?? 'Quick Kart Order') ?><?= $extraCount > 0 ? " + $extraCount more" : '' ?>
+                    <?= e($firstItem['product_name'] ?? 'Smart Basket Order') ?><?= $extraCount > 0 ? " + $extraCount more" : '' ?>
                 </h3>
                 <div class="mt-1 flex items-center justify-between">
                     <span class="text-sm font-extrabold text-slate-900 font-mono tabular-nums"><?= formatINR($ord['total_amount']) ?></span>
