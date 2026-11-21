@@ -160,8 +160,45 @@ function writeJSON<T>(key: string, value: T): void {
   }
 }
 
+const LEGACY_DUMMY_STORAGE_KEYS = [
+  'qk_products_v1',
+  'qk_products_v2',
+  'qk_products_v3',
+  'qk_products',
+  'qk_seeded_v1',
+  'qk_seeded_v2',
+  'qk_seeded_v3',
+  'qk_seeded',
+  'qk_banners_v1',
+  'qk_banners_v2',
+];
+
+const LEGACY_DUMMY_TITLE_PATTERN =
+  /\b(boat airdopes|u\.s\. polo|happilo|wildcraft|campus north|redmi note|samsung galaxy m35|prestige electric|milton thermosteel|minimalist 10%|sony wh-1000xm|noise colorfit)\b/i;
+
 export function ensureSeeded(): void {
   try {
+    // Always purge any previously seeded legacy dummy keys from localStorage
+    LEGACY_DUMMY_STORAGE_KEYS.forEach((legacyKey) => {
+      try {
+        window.localStorage.removeItem(legacyKey);
+      } catch {
+        // ignore storage errors
+      }
+    });
+
+    // Also strip any leftover dummy items that may have been cached in live products storage
+    const cachedProducts = readJSON<Product[]>(KEYS.products, []);
+    if (
+      Array.isArray(cachedProducts) &&
+      cachedProducts.some((p) => !p.docId && LEGACY_DUMMY_TITLE_PATTERN.test(p.name || ''))
+    ) {
+      const cleaned = cachedProducts.filter(
+        (p) => Boolean(p.docId) || !LEGACY_DUMMY_TITLE_PATTERN.test(p.name || '')
+      );
+      writeJSON(KEYS.products, cleaned);
+    }
+
     if (!window.localStorage.getItem(KEYS.seeded)) {
       if (!window.localStorage.getItem(KEYS.categories)) {
         writeJSON(KEYS.categories, DEFAULT_CATEGORIES);
@@ -187,7 +224,8 @@ export function ensureSeeded(): void {
 export function getBootstrapData() {
   ensureSeeded();
   const categories = readJSON<Category[]>(KEYS.categories, DEFAULT_CATEGORIES);
-  const products = readJSON<Product[]>(KEYS.products, []);
+  // Strict rule: never hydrate stale/dummy products from localStorage; live Firestore is the sole source of truth
+  const products: Product[] = [];
   const users = readJSON<StoredUser[]>(KEYS.users, []).map(({ password: _p, ...u }) => u);
   const orders = readJSON<Order[]>(KEYS.orders, []);
   const adminCreds = readJSON<AdminCreds>(KEYS.adminCreds, DEFAULT_ADMIN);

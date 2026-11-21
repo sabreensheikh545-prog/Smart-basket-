@@ -122,6 +122,7 @@ interface Props {
   searchQuery?: string;
   maxPrice?: number;
   stickyTopClass?: string;
+  hideCategoryFilter?: boolean;
 }
 
 type FilterPaneTab = 'price' | 'category' | 'availability';
@@ -137,6 +138,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
   searchQuery = '',
   maxPrice = 0,
   stickyTopClass = 'top-[96px] md:top-[56px]',
+  hideCategoryFilter = false,
 }) => {
   const [sortSheetOpen, setSortSheetOpen] = useState(false);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
@@ -146,8 +148,11 @@ export const ShopSortFilterBar: React.FC<Props> = ({
   useEffect(() => {
     if (filterSheetOpen) {
       setDraftFilters(filters);
+      if (hideCategoryFilter && activeFilterTab === 'category') {
+        setActiveFilterTab('price');
+      }
     }
-  }, [filterSheetOpen, filters]);
+  }, [filterSheetOpen, filters, hideCategoryFilter, activeFilterTab]);
 
   const activeFilterCount = countActiveCatalogFilters(filters, maxPrice);
   const activeSortLabel = SORT_OPTIONS.find((o) => o.id === sortBy)?.label || 'Popularity';
@@ -417,11 +422,15 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                       label: 'Price Range',
                       count: draftFilters.priceRanges.length,
                     },
-                    {
-                      id: 'category' as const,
-                      label: 'Category',
-                      count: draftFilters.categoryIds.length,
-                    },
+                    ...(!hideCategoryFilter
+                      ? [
+                          {
+                            id: 'category' as const,
+                            label: 'Category',
+                            count: draftFilters.categoryIds.length,
+                          },
+                        ]
+                      : []),
                     {
                       id: 'availability' as const,
                       label: 'Availability',

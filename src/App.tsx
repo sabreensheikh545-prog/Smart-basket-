@@ -17,7 +17,6 @@ import { AdminView } from './components/AdminView';
 import { CancelOrderModal } from './components/CancelOrderModal';
 import { CategoriesView } from './components/CategoriesView';
 import { FirstLaunchAuthScreen } from './components/FirstLaunchAuthScreen';
-import { FlashSaleStrip } from './components/FlashSaleStrip';
 import { HelpCenterModal } from './components/HelpCenterModal';
 import { OrderConfirmedView } from './components/OrderConfirmedView';
 import { OrderDetailsView } from './components/OrderDetailsView';
@@ -51,6 +50,7 @@ import {
   subscribeProductsFirestore,
   subscribePromoCodesFirestore,
   subscribeSingleUserFirestore,
+  subscribeStoreBannerFirestore,
   subscribeUserAddressesFirestore,
   subscribeUserWishlistFirestore,
   syncUserProfileFirestore,
@@ -58,7 +58,6 @@ import {
   updateUserProfileFirestore,
 } from './services/firestoreService';
 import {
-  ASSETS,
   clearRecentlyViewedLocal,
   getBootstrapData,
   getDeliverySettingsLocal,
@@ -69,6 +68,7 @@ import {
   getSavedAddressLocal,
   getSavedAddressesLocal,
   getSavedForLaterLocal,
+  getStoreBannerLocal,
   getStoredCurrentRider,
   getStoredSellersLocal,
   getSupportTicketsLocal,
@@ -99,6 +99,7 @@ import {
   PromoCode,
   SavedAddress,
   SellerProfile,
+  StoreBannerSettings,
   SupportTicket,
   User,
   buildWhatsAppOrderShareUrl,
@@ -126,70 +127,87 @@ const ONBOARDED_STORAGE_KEY = 'smart_basket_onboarded';
 const DEFAULT_DELIVERY_PINCODE = '110039';
 const DEFAULT_DELIVERY_LABEL = 'Bawana, Delhi - 110039';
 
-type UserPage = 'home' | 'categories' | 'play' | 'shop' | 'detail' | 'cart' | 'checkout' | 'order_confirmed' | 'orders' | 'order_detail' | 'profile' | 'login';
+type UserPage = 'home' | 'categories' | 'shop' | 'detail' | 'cart' | 'checkout' | 'order_confirmed' | 'orders' | 'order_detail' | 'profile' | 'login';
 
 const HOME_CATEGORY_STRIP_ITEMS: {
   key: string;
   label: string;
   icon: string;
-  bgClass: string;
+  tileBg: string;
+  activeBg: string;
   iconColor: string;
   matchKeywords: string[];
   fallbackCatIds: number[];
 }[] = [
   {
+    key: 'all',
+    label: 'All',
+    icon: 'fa-border-all',
+    tileBg: 'bg-blue-50/90 border-blue-200/70',
+    activeBg: 'bg-[#2874F0] border-[#2874F0]',
+    iconColor: 'text-[#2874F0]',
+    matchKeywords: [],
+    fallbackCatIds: [],
+  },
+  {
     key: 'grocery',
     label: 'Grocery',
     icon: 'fa-basket-shopping',
-    bgClass: 'bg-emerald-50 border-emerald-200/80',
+    tileBg: 'bg-emerald-50/90 border-emerald-200/70',
+    activeBg: 'bg-[#2874F0] border-[#2874F0]',
     iconColor: 'text-[#2E7D32]',
     matchKeywords: ['grocery', 'food', 'pantry', 'staple'],
     fallbackCatIds: [6],
   },
   {
+    key: 'mobiles',
+    label: 'Mobiles',
+    icon: 'fa-mobile-screen-button',
+    tileBg: 'bg-sky-50/90 border-sky-200/70',
+    activeBg: 'bg-[#2874F0] border-[#2874F0]',
+    iconColor: 'text-[#2874F0]',
+    matchKeywords: ['mobile', 'phone', 'smartphone'],
+    fallbackCatIds: [1],
+  },
+  {
     key: 'fashion',
     label: 'Fashion',
     icon: 'fa-shirt',
-    bgClass: 'bg-pink-50 border-pink-200/80',
+    tileBg: 'bg-pink-50/90 border-pink-200/70',
+    activeBg: 'bg-[#2874F0] border-[#2874F0]',
     iconColor: 'text-pink-600',
-    matchKeywords: ['fashion', 'clothing', 'apparel', 'shoes'],
+    matchKeywords: ['fashion', 'clothing', 'apparel', 'shoes', 'footwear'],
     fallbackCatIds: [2],
   },
   {
     key: 'electronics',
     label: 'Electronics',
     icon: 'fa-laptop',
-    bgClass: 'bg-blue-50 border-blue-200/80',
-    iconColor: 'text-[#2874F0]',
-    matchKeywords: ['electronic', 'mobile', 'audio', 'tech', 'gadget'],
-    fallbackCatIds: [3, 1],
+    tileBg: 'bg-indigo-50/90 border-indigo-200/70',
+    activeBg: 'bg-[#2874F0] border-[#2874F0]',
+    iconColor: 'text-indigo-600',
+    matchKeywords: ['electronic', 'audio', 'laptop', 'tech', 'gadget', 'watch'],
+    fallbackCatIds: [3],
   },
   {
     key: 'home',
     label: 'Home',
     icon: 'fa-couch',
-    bgClass: 'bg-amber-50 border-amber-200/80',
+    tileBg: 'bg-amber-50/90 border-amber-200/70',
+    activeBg: 'bg-[#2874F0] border-[#2874F0]',
     iconColor: 'text-amber-700',
-    matchKeywords: ['home', 'kitchen', 'appliance', 'living'],
+    matchKeywords: ['home', 'kitchen', 'appliance', 'living', 'furniture'],
     fallbackCatIds: [4],
   },
   {
     key: 'beauty',
     label: 'Beauty',
-    icon: 'fa-sparkles',
-    bgClass: 'bg-purple-50 border-purple-200/80',
+    icon: 'fa-spray-can-sparkles',
+    tileBg: 'bg-purple-50/90 border-purple-200/70',
+    activeBg: 'bg-[#2874F0] border-[#2874F0]',
     iconColor: 'text-purple-600',
     matchKeywords: ['beauty', 'skincare', 'care', 'cosmetic'],
     fallbackCatIds: [5],
-  },
-  {
-    key: 'essentials',
-    label: 'Essentials',
-    icon: 'fa-bag-shopping',
-    bgClass: 'bg-orange-50 border-orange-200/80',
-    iconColor: 'text-[#FB641B]',
-    matchKeywords: ['essential', 'daily', 'grocery', 'home'],
-    fallbackCatIds: [6, 4, 5],
   },
 ];
 
@@ -201,39 +219,6 @@ interface ModalConfig {
   confirmText: string;
   onConfirm?: () => void;
 }
-
-const OFFER_BANNERS = [
-  {
-    id: 0,
-    tag: 'Big Saving Days',
-    title: 'Up to 60% Off on 5G Mobiles & Audio',
-    subtitle: 'Instant deals on Redmi, Samsung, boAt & Sony with Free Delivery',
-    cta: 'Shop Deals',
-    catId: 1,
-    image: ASSETS.bigSavingBanner,
-    bgClass: 'from-[#1854C6] via-[#2874F0] to-[#0D3B9E]',
-  },
-  {
-    id: 1,
-    tag: 'Fashion Super Saver',
-    title: 'Minimum 40% Off on Denim, Shoes & Bags',
-    subtitle: 'Fresh casual drops from U.S. Polo Assn., Campus & Wildcraft',
-    cta: 'Explore Fashion',
-    catId: 2,
-    image: ASSETS.fashion,
-    bgClass: 'from-[#1D4ED8] via-[#2874F0] to-[#1E3A8A]',
-  },
-  {
-    id: 2,
-    tag: 'Home, Beauty & Grocery',
-    title: 'Everyday Essentials Starting at ₹649',
-    subtitle: 'Prestige appliances, skincare combos & dry fruits on Cash on Delivery',
-    cta: 'View Essentials',
-    catId: 4,
-    image: ASSETS.homeAppliance,
-    bgClass: 'from-[#1746A2] via-[#2874F0] to-[#1E40AF]',
-  },
-];
 
 export default function App() {
   const [mode, setMode] = useState<'user' | 'admin' | 'seller' | 'rider'>('user');
@@ -263,8 +248,11 @@ export default function App() {
     return emailA === ADMIN_EMAIL || emailB === ADMIN_EMAIL;
   }, [currentUser]);
 
-  // Banner Carousel
-  const [bannerIdx, setBannerIdx] = useState(0);
+  // Admin-Controlled Store Banner (Firestore settings/banner) & Home Category Filter
+  const [storeBanner, setStoreBanner] = useState<StoreBannerSettings | null>(() => getStoreBannerLocal());
+  const [bannerImgFailed, setBannerImgFailed] = useState(false);
+  const [homeCategoryKey, setHomeCategoryKey] = useState<string>('all');
+  const [productsLoaded, setProductsLoaded] = useState(false);
 
   // Catalog Filters & Live Search
   const [searchQuery, setSearchQuery] = useState('');
@@ -439,7 +427,6 @@ export default function App() {
 
   const refreshLocalSession = useCallback(() => {
     const data = getBootstrapData();
-    setProducts(data.products);
     setSellers(getStoredSellersLocal());
     setAdminUsername(data.adminUsername);
     setCart(data.cart);
@@ -498,7 +485,8 @@ export default function App() {
   const loadBootstrap = useCallback(() => {
     const data = getBootstrapData();
     setCategories(data.categories);
-    setProducts(data.products);
+    // Strict live catalog rule: products hydrate exclusively from Firebase Firestore
+    setProducts([]);
     setOrders([]);
     setUsers(data.users);
     setAdminUsername(data.adminUsername);
@@ -518,8 +506,10 @@ export default function App() {
     const unsubProducts = subscribeProductsFirestore(
       (list) => {
         setProducts(list);
+        setProductsLoaded(true);
       },
       (errMsg) => {
+        setProductsLoaded(true);
         showModal({ title: 'Catalog Sync Notice', message: errMsg, type: 'error' });
       }
     );
@@ -528,6 +518,10 @@ export default function App() {
     });
     const unsubDelivery = subscribeDeliverySettingsFirestore((settings) => {
       setDeliverySettings(settings);
+    });
+    const unsubBanner = subscribeStoreBannerFirestore((banner) => {
+      setStoreBanner(banner);
+      setBannerImgFailed(false);
     });
     const unsubPromos = subscribePromoCodesFirestore((promos) => {
       setPromoCodes(promos);
@@ -543,6 +537,7 @@ export default function App() {
       unsubProducts();
       unsubSellers();
       unsubDelivery();
+      unsubBanner();
       unsubPromos();
       unsubReviews();
       unsubQuestions();
@@ -598,14 +593,7 @@ export default function App() {
     };
   }, [activeCustomerUid, showModal]);
 
-  // Auto-slide offer banners every 4 seconds on Home screen
-  useEffect(() => {
-    if (mode !== 'user' || page !== 'home') return;
-    const timer = window.setInterval(() => {
-      setBannerIdx((prev) => (prev + 1) % OFFER_BANNERS.length);
-    }, 4200);
-    return () => window.clearInterval(timer);
-  }, [mode, page]);
+  // Live Firestore products & Admin-controlled banner sync handle Home Screen state (no fake auto-sliding ads)
 
   // Handle Google redirect completion & Firebase auth state synchronization
   useEffect(() => {
@@ -788,6 +776,53 @@ export default function App() {
       return normalizeSellerStatus(matchedSeller.status) === 'approved';
     });
   }, [products, sellers]);
+
+  // Home Screen category filtering (strictly real Firestore products)
+  const homeActiveCategoryLabel = useMemo(() => {
+    if (homeCategoryKey === 'all') return 'All';
+    const builtIn = HOME_CATEGORY_STRIP_ITEMS.find((t) => t.key === homeCategoryKey);
+    if (builtIn) return builtIn.label;
+    if (homeCategoryKey.startsWith('cat-')) {
+      const catId = Number(homeCategoryKey.replace('cat-', ''));
+      return categories.find((c) => c.id === catId)?.name || 'Category';
+    }
+    return 'All';
+  }, [homeCategoryKey, categories]);
+
+  const homeFilteredProducts = useMemo(() => {
+    if (homeCategoryKey === 'all') return publicProducts;
+    if (homeCategoryKey.startsWith('cat-')) {
+      const targetId = Number(homeCategoryKey.replace('cat-', ''));
+      return publicProducts.filter((p) => p.cat_id === targetId);
+    }
+    const tile = HOME_CATEGORY_STRIP_ITEMS.find((t) => t.key === homeCategoryKey);
+    if (!tile) return publicProducts;
+    const matchedCatIds = new Set<number>(tile.fallbackCatIds);
+    categories.forEach((c) => {
+      if (tile.matchKeywords.some((kw) => c.name.toLowerCase().includes(kw))) {
+        matchedCatIds.add(c.id);
+      }
+    });
+    return publicProducts.filter((p) => matchedCatIds.has(p.cat_id));
+  }, [publicProducts, homeCategoryKey, categories]);
+
+  // Deals of the Day: ONLY real discounted Firestore products (mrp > price)
+  const homeDiscountedDeals = useMemo(() => {
+    return homeFilteredProducts
+      .filter((prod) => getDiscountPercent(prod.price, getEffectiveMrp(prod.price, prod.mrp)) > 0)
+      .sort((a, b) => {
+        const discA = getDiscountPercent(a.price, getEffectiveMrp(a.price, a.mrp));
+        const discB = getDiscountPercent(b.price, getEffectiveMrp(b.price, b.mrp));
+        return discB - discA;
+      });
+  }, [homeFilteredProducts]);
+
+  // Newly Added: real Firestore products sorted newest first
+  const homeNewlyAddedProducts = useMemo(() => {
+    return [...homeFilteredProducts].sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+  }, [homeFilteredProducts]);
 
   // Real verified product rating stats computed strictly from Firestore reviews (zero fake ratings)
   const productReviewStats = useMemo(() => {
@@ -2158,27 +2193,39 @@ export default function App() {
     const isOutOfStock = prod.stock <= 0;
     const isLowStock = prod.stock > 0 && prod.stock <= 5;
     const isWishlisted = wishlistIds.includes(prod.id);
+    const isFreeDelivery = freeDeliveryThreshold === 0 || prod.price >= freeDeliveryThreshold;
 
     return (
       <div
-        key={prod.id}
-        className="bg-white rounded-lg border border-slate-200/80 overflow-hidden flex flex-col hover:shadow-md transition"
+        key={prod.docId || prod.id}
+        onClick={() => openProductDetail(prod)}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openProductDetail(prod);
+          }
+        }}
+        className="group bg-white rounded-lg border border-slate-200/80 overflow-hidden flex flex-col hover:shadow-md transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2874F0]"
       >
-        <div className="relative aspect-square bg-slate-50 overflow-hidden p-2">
-          <button
-            type="button"
-            onClick={() => openProductDetail(prod)}
-            className="block w-full h-full overflow-hidden rounded-md"
-          >
-            <img
-              src={prod.image}
-              alt={prod.name}
-              referrerPolicy="no-referrer"
-              className={`w-full h-full object-cover rounded-md hover:scale-105 transition duration-300 ${
-                isOutOfStock ? 'opacity-55 grayscale-[30%]' : ''
-              }`}
-            />
-          </button>
+        <div className="relative aspect-square bg-[#F8FAFC] overflow-hidden p-2">
+          <div className="flex items-center justify-center w-full h-full overflow-hidden rounded-md bg-white">
+            {prod.image ? (
+              <img
+                src={prod.image}
+                alt={prod.name}
+                referrerPolicy="no-referrer"
+                className={`w-full h-full object-cover rounded-md group-hover:scale-105 transition duration-300 ${
+                  isOutOfStock ? 'opacity-55 grayscale-[30%]' : ''
+                }`}
+              />
+            ) : (
+              <div className="w-full h-full flex flex-col items-center justify-center text-slate-300 gap-1">
+                <i className="fa-solid fa-image text-2xl"></i>
+              </div>
+            )}
+          </div>
           {isOutOfStock && (
             <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-extrabold uppercase tracking-wide shadow-xs">
               Out of Stock
@@ -2199,14 +2246,10 @@ export default function App() {
           </button>
         </div>
 
-        <div className="p-2.5 sm:p-3.5 flex-1 flex flex-col">
-          <button
-            type="button"
-            onClick={() => openProductDetail(prod)}
-            className="text-left text-xs sm:text-sm font-semibold text-slate-900 line-clamp-2 leading-snug hover:text-[#2874F0] transition"
-          >
+        <div className="p-2.5 sm:p-3 flex-1 flex flex-col">
+          <h3 className="text-left text-xs sm:text-sm font-semibold text-slate-900 line-clamp-2 leading-snug group-hover:text-[#2874F0] transition">
             {prod.name}
-          </button>
+          </h3>
 
           <div className="mt-1.5 flex items-center gap-1.5 min-h-[18px]">
             {realRatingCount > 0 ? (
@@ -2220,7 +2263,7 @@ export default function App() {
                 </span>
               </>
             ) : (
-              <span className="text-[11px] text-slate-400 font-medium">No verified reviews yet</span>
+              <span className="text-[11px] text-slate-400 font-medium">New Arrival</span>
             )}
           </div>
 
@@ -2240,7 +2283,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="mt-1 flex items-center justify-between gap-1">
+          <div className="mt-auto pt-1.5 flex items-center justify-between gap-1">
             {isOutOfStock ? (
               <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-rose-600">
                 <i className="fa-solid fa-circle-xmark text-[10px]"></i>
@@ -2248,34 +2291,15 @@ export default function App() {
               </span>
             ) : isLowStock ? (
               <span className="text-[11px] font-extrabold text-rose-600">
-                Only {prod.stock} left in stock!
+                Only {prod.stock} left
               </span>
             ) : (
-              <p className="text-[11px] font-medium text-slate-600">
-                {freeDeliveryThreshold === 0 || prod.price >= freeDeliveryThreshold
+              <span className={`text-[11px] font-semibold ${isFreeDelivery ? 'text-[#2E7D32]' : 'text-slate-600'}`}>
+                {isFreeDelivery
                   ? 'Free Delivery'
                   : `Free delivery above ${formatINR(freeDeliveryThreshold)}`}
-              </p>
+              </span>
             )}
-          </div>
-
-          <div className="mt-auto pt-2.5 grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              disabled={isOutOfStock}
-              onClick={() => addToCart(prod, 1, false)}
-              className="min-h-[38px] px-1.5 rounded-md bg-[#FF9F00] text-white text-[11px] sm:text-xs font-bold hover:bg-[#e89100] active:scale-95 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed disabled:active:scale-100 transition whitespace-nowrap"
-            >
-              {isOutOfStock ? 'Out of Stock' : 'Add to Cart'}
-            </button>
-            <button
-              type="button"
-              disabled={isOutOfStock}
-              onClick={() => addToCart(prod, 1, true)}
-              className="min-h-[38px] px-1.5 rounded-md bg-[#FB641B] text-white text-[11px] sm:text-xs font-bold hover:bg-[#e55812] active:scale-95 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed disabled:active:scale-100 transition whitespace-nowrap"
-            >
-              Buy Now
-            </button>
           </div>
         </div>
       </div>
@@ -2393,12 +2417,18 @@ export default function App() {
           onClick={() => openOrderDetail(ord)}
           className="w-full p-4 flex items-center gap-3.5 text-left hover:bg-slate-50/70 transition group"
         >
-          <img
-            src={firstItem?.product_image || ASSETS.smartphone}
-            alt={firstItem?.product_name || 'Order'}
-            referrerPolicy="no-referrer"
-            className="w-16 h-16 rounded-lg bg-slate-100 object-cover shrink-0"
-          />
+          {firstItem?.product_image ? (
+            <img
+              src={firstItem.product_image}
+              alt={firstItem?.product_name || 'Order'}
+              referrerPolicy="no-referrer"
+              className="w-16 h-16 rounded-lg bg-slate-100 object-cover shrink-0"
+            />
+          ) : (
+            <div className="w-16 h-16 rounded-lg bg-slate-100 text-slate-400 flex items-center justify-center shrink-0">
+              <i className="fa-solid fa-box text-xl"></i>
+            </div>
+          )}
           <div className="flex-1 min-w-0">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-mono font-semibold text-slate-500">Order #{ord.id}</span>
@@ -3199,7 +3229,6 @@ export default function App() {
               {[
                 { id: 'home', label: 'Home', icon: 'fa-house' },
                 { id: 'categories', label: 'All Categories', icon: 'fa-table-cells-large' },
-                { id: 'play', label: 'Play & Reels', icon: 'fa-circle-play' },
                 { id: 'cart', label: 'My Cart', icon: 'fa-cart-shopping' },
                 { id: 'orders', label: 'My Orders', icon: 'fa-box' },
                 { id: 'profile', label: 'My Account', icon: 'fa-user' },
@@ -3291,14 +3320,14 @@ export default function App() {
             </div>
           </aside>
 
-          {/* HOME PAGE */}
+          {/* AUTHENTIC FLIPKART HOME PAGE (100% Real Firestore Products Only) */}
           {page === 'home' && (
             <main className="space-y-2.5 sm:space-y-4">
-              {/* Flipkart-style Compact Live GPS Location Bar */}
+              {/* White "Deliver to" Location Bar directly below Royal Blue Header */}
               <div className="bg-white border-b border-slate-200/80">
                 <button
                   type="button"
-                  onClick={openAddressModal}
+                  onClick={() => (savedAddresses.length > 0 ? openAddressBook('select') : openAddressModal())}
                   className="max-w-7xl w-full mx-auto px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-blue-50/40 transition"
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -3312,62 +3341,46 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Flipkart Horizontal Scrollable Category Icon Strip (Grocery, Fashion, Electronics, Home, Beauty, Essentials) */}
+              {/* Flipkart Clean Horizontal Category Icon Strip (All, Grocery, Mobiles, Fashion, Electronics, Home, Beauty) */}
               <section className="bg-white border-b border-slate-200/80">
-                <div className="max-w-7xl mx-auto px-3 sm:px-4 py-3 flex items-center justify-start gap-3.5 sm:gap-6 overflow-x-auto no-scrollbar">
+                <div className="max-w-7xl mx-auto px-3 sm:px-4 py-3 flex items-center justify-start sm:justify-between lg:justify-start gap-3 sm:gap-5 overflow-x-auto no-scrollbar">
                   {HOME_CATEGORY_STRIP_ITEMS.map((tile) => {
-                    const matchedCats = categories.filter((c) =>
-                      tile.matchKeywords.some((kw) => c.name.toLowerCase().includes(kw))
-                    );
-                    const targetCatIds =
-                      matchedCats.length > 0
-                        ? matchedCats.map((c) => c.id)
-                        : tile.fallbackCatIds;
-                    const primaryCat = matchedCats[0];
+                    const isActive = homeCategoryKey === tile.key;
                     return (
                       <button
                         key={tile.key}
                         type="button"
-                        onClick={() => {
-                          setSearchQuery('');
-                          setFilterCatId(targetCatIds.length === 1 ? targetCatIds[0] : 0);
-                          setCatalogFilters({
-                            ...EMPTY_CATALOG_FILTERS,
-                            categoryIds: targetCatIds,
-                          });
-                          setMaxPrice(0);
-                          setPage('shop');
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }}
-                        className="shrink-0 flex flex-col items-center text-center group min-w-[64px]"
+                        onClick={() => setHomeCategoryKey(tile.key)}
+                        className="shrink-0 flex flex-col items-center text-center group min-w-[60px] sm:min-w-[72px] focus-visible:outline-none"
                       >
                         <div
-                          className={`w-13 h-13 sm:w-15 sm:h-15 rounded-2xl border ${tile.bgClass} flex items-center justify-center group-hover:border-[#2874F0] transition overflow-hidden relative`}
+                          className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl border flex items-center justify-center transition-all ${
+                            isActive
+                              ? `${tile.activeBg} text-white shadow-sm scale-[1.03]`
+                              : `${tile.tileBg} ${tile.iconColor} group-hover:border-[#2874F0]`
+                          }`}
                         >
-                          {primaryCat?.image && tile.key !== 'essentials' ? (
-                            <>
-                              <img
-                                src={primaryCat.image}
-                                alt={tile.label}
-                                referrerPolicy="no-referrer"
-                                className="w-full h-full object-cover group-hover:scale-105 transition"
-                              />
-                              <span className="absolute bottom-1 right-1 w-5 h-5 rounded-full bg-white/95 shadow-2xs flex items-center justify-center">
-                                <i className={`fa-solid ${tile.icon} ${tile.iconColor} text-[10px]`}></i>
-                              </span>
-                            </>
-                          ) : (
-                            <i className={`fa-solid ${tile.icon} ${tile.iconColor} text-lg sm:text-xl`}></i>
-                          )}
+                          <i className={`fa-solid ${tile.icon} text-lg sm:text-xl`}></i>
                         </div>
-                        <span className="mt-1.5 text-[11px] sm:text-xs font-bold text-slate-800 group-hover:text-[#2874F0] whitespace-nowrap">
+                        <span
+                          className={`mt-1.5 text-[11px] sm:text-xs whitespace-nowrap transition-colors ${
+                            isActive
+                              ? 'font-extrabold text-[#2874F0]'
+                              : 'font-semibold text-slate-700 group-hover:text-[#2874F0]'
+                          }`}
+                        >
                           {tile.label}
                         </span>
+                        <span
+                          className={`mt-1 h-0.5 w-6 rounded-full transition-opacity ${
+                            isActive ? 'bg-[#2874F0] opacity-100' : 'opacity-0'
+                          }`}
+                        />
                       </button>
                     );
                   })}
 
-                  {/* Extra Admin-created categories not covered by the 6 primary strip items */}
+                  {/* Extra Admin-created custom categories not covered by the core 6 */}
                   {categories
                     .filter(
                       (cat) =>
@@ -3375,225 +3388,345 @@ export default function App() {
                           t.matchKeywords.some((kw) => cat.name.toLowerCase().includes(kw))
                         )
                     )
-                    .map((cat) => (
-                      <button
-                        key={`extra-cat-${cat.id}`}
-                        type="button"
-                        onClick={() => {
-                          setSearchQuery('');
-                          setFilterCatId(cat.id);
-                          setCatalogFilters({ ...EMPTY_CATALOG_FILTERS, categoryIds: [cat.id] });
-                          setMaxPrice(0);
-                          setPage('shop');
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }}
-                        className="shrink-0 flex flex-col items-center text-center group min-w-[64px]"
-                      >
-                        <div className="w-13 h-13 sm:w-15 sm:h-15 rounded-2xl bg-[#F1F3F6] p-1 border border-slate-200/80 group-hover:border-[#2874F0] transition overflow-hidden">
-                          <img
-                            src={cat.image}
-                            alt={cat.name}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full rounded-xl object-cover group-hover:scale-105 transition"
-                          />
-                        </div>
-                        <span className="mt-1.5 text-[11px] sm:text-xs font-bold text-slate-800 group-hover:text-[#2874F0] whitespace-nowrap">
-                          {cat.name}
-                        </span>
-                      </button>
-                    ))}
-                </div>
-              </section>
-
-              {/* Auto-Sliding Offer Banners ('Big Saving Days') */}
-              <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
-                <div className="relative rounded-xl overflow-hidden shadow-xs bg-[#2874F0]">
-                  <div
-                    className="flex transition-transform duration-500 ease-out"
-                    style={{ transform: `translateX(-${bannerIdx * 100}%)` }}
-                  >
-                    {OFFER_BANNERS.map((slide) => (
-                      <div
-                        key={slide.id}
-                        className={`w-full shrink-0 bg-gradient-to-r ${slide.bgClass} text-white grid grid-cols-12 items-stretch min-h-[156px] sm:min-h-[220px]`}
-                      >
-                        <div className="col-span-7 sm:col-span-7 p-4 sm:p-8 flex flex-col justify-center">
-                          <span className="text-[11px] sm:text-xs font-extrabold uppercase tracking-wider text-[#FFE500]">
-                            {slide.tag}
-                          </span>
-                          <h1 className="mt-1 text-base sm:text-3xl font-extrabold leading-tight text-white">
-                            {slide.title}
-                          </h1>
-                          <p className="mt-1 sm:mt-2 text-[11px] sm:text-sm text-blue-100 line-clamp-2">
-                            {slide.subtitle}
-                          </p>
-                          <div className="mt-3 sm:mt-5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setFilterCatId(slide.catId);
-                                setPage('shop');
-                              }}
-                              className="px-3.5 py-1.5 sm:px-5 sm:py-2.5 rounded-md bg-[#FFE500] text-[#2874F0] text-xs sm:text-sm font-extrabold hover:bg-yellow-300 transition inline-flex items-center gap-1.5 whitespace-nowrap"
-                            >
-                              <span>{slide.cta}</span>
-                              <i className="fa-solid fa-chevron-right text-[10px]"></i>
-                            </button>
-                          </div>
-                        </div>
-                        <div className="col-span-5 sm:col-span-5 relative overflow-hidden">
-                          <img
-                            src={slide.image}
-                            alt={slide.tag}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                          <div className="absolute inset-0 bg-gradient-to-r from-[#2874F0]/50 via-transparent to-transparent" />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-
-                  {/* Indicator Dots */}
-                  <div className="absolute bottom-2 left-1/2 -translate-x-1/2 flex items-center gap-1.5 z-10">
-                    {OFFER_BANNERS.map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        aria-label={`Slide ${s.id + 1}`}
-                        onClick={() => setBannerIdx(s.id)}
-                        className={`h-1.5 rounded-full transition-all ${
-                          bannerIdx === s.id ? 'w-5 bg-[#FFE500]' : 'w-1.5 bg-white/60'
-                        }`}
-                      />
-                    ))}
-                  </div>
-                </div>
-              </section>
-
-              {/* Clean Flipkart-style Flash Sale Strip with Subtle Countdown & % OFF Badges */}
-              <FlashSaleStrip
-                products={publicProducts}
-                onOpenProduct={openProductDetail}
-                onViewAll={() => {
-                  setFilterCatId(0);
-                  setCatalogFilters(EMPTY_CATALOG_FILTERS);
-                  setMaxPrice(0);
-                  setSortBy('relevance');
-                  setPage('shop');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-              />
-
-              {/* Recently Viewed Horizontal Row (appears once user opens products) */}
-              {recentlyViewedProducts.length > 0 && (
-                <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
-                  <div className="bg-white rounded-xl border border-slate-200/80 p-3 sm:p-4">
-                    <div className="flex items-center justify-between mb-3">
-                      <div className="flex items-center gap-2">
-                        <i className="fa-solid fa-clock-rotate-left text-[#2874F0] text-sm"></i>
-                        <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                          Recently Viewed
-                        </h2>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          clearRecentlyViewedLocal();
-                          setRecentlyViewedIds([]);
-                        }}
-                        className="text-[11px] font-bold text-slate-500 hover:text-[#2874F0] transition"
-                      >
-                        Clear
-                      </button>
-                    </div>
-                    <div className="flex items-stretch gap-2.5 sm:gap-3 overflow-x-auto no-scrollbar pb-1">
-                      {recentlyViewedProducts.map((prod) => {
-                        const mrp = getEffectiveMrp(prod.price, prod.mrp);
-                        const discount = getDiscountPercent(prod.price, mrp);
-                        const stats = productReviewStats.get(prod.id);
-                        const isOutOfStock = prod.stock <= 0;
-                        return (
-                          <button
-                            key={prod.docId || prod.id}
-                            type="button"
-                            onClick={() => openProductDetail(prod)}
-                            className="w-36 sm:w-44 shrink-0 rounded-lg border border-slate-200/80 bg-white hover:border-[#2874F0]/50 hover:shadow-xs overflow-hidden text-left flex flex-col transition group"
+                    .map((cat) => {
+                      const customKey = `cat-${cat.id}`;
+                      const isActive = homeCategoryKey === customKey;
+                      return (
+                        <button
+                          key={customKey}
+                          type="button"
+                          onClick={() => setHomeCategoryKey(customKey)}
+                          className="shrink-0 flex flex-col items-center text-center group min-w-[60px] sm:min-w-[72px] focus-visible:outline-none"
+                        >
+                          <div
+                            className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl border flex items-center justify-center transition-all ${
+                              isActive
+                                ? 'bg-[#2874F0] border-[#2874F0] text-white shadow-sm scale-[1.03]'
+                                : 'bg-slate-50 border-slate-200/80 text-slate-700 group-hover:border-[#2874F0]'
+                            }`}
                           >
-                            <div className="relative aspect-square bg-slate-50 p-2 overflow-hidden">
-                              <img
-                                src={prod.image}
-                                alt={prod.name}
-                                referrerPolicy="no-referrer"
-                                className={`w-full h-full object-cover rounded-md group-hover:scale-105 transition duration-200 ${
-                                  isOutOfStock ? 'opacity-50 grayscale' : ''
-                                }`}
-                              />
-                              {isOutOfStock && (
-                                <span className="absolute bottom-2 left-2 right-2 text-center py-0.5 rounded bg-slate-900/85 text-white text-[9px] font-bold">
-                                  Out of Stock
-                                </span>
-                              )}
-                            </div>
-                            <div className="p-2.5 flex-1 flex flex-col">
-                              <p className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug group-hover:text-[#2874F0]">
-                                {prod.name}
+                            <i className="fa-solid fa-tag text-lg sm:text-xl"></i>
+                          </div>
+                          <span
+                            className={`mt-1.5 text-[11px] sm:text-xs whitespace-nowrap transition-colors ${
+                              isActive
+                                ? 'font-extrabold text-[#2874F0]'
+                                : 'font-semibold text-slate-700 group-hover:text-[#2874F0]'
+                            }`}
+                          >
+                            {cat.name}
+                          </span>
+                          <span
+                            className={`mt-1 h-0.5 w-6 rounded-full transition-opacity ${
+                              isActive ? 'bg-[#2874F0] opacity-100' : 'opacity-0'
+                            }`}
+                          />
+                        </button>
+                      );
+                    })}
+                </div>
+              </section>
+
+              {/* Admin-Controlled Store Banner (Shown ONLY when Admin saves one in Firestore settings/banner) */}
+              {storeBanner && (storeBanner.imageUrl || storeBanner.title) && (
+                <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                  <div className="relative rounded-xl overflow-hidden border border-slate-200/80 bg-[#2874F0] shadow-xs">
+                    {storeBanner.imageUrl && !bannerImgFailed ? (
+                      <div className="relative w-full aspect-[16/6] sm:aspect-[21/6] max-h-[260px] bg-slate-100">
+                        <img
+                          src={storeBanner.imageUrl}
+                          alt={storeBanner.title || 'Store announcement banner'}
+                          referrerPolicy="no-referrer"
+                          onError={() => setBannerImgFailed(true)}
+                          className="w-full h-full object-cover"
+                        />
+                        {(storeBanner.title || storeBanner.subtitle) && (
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex flex-col justify-end p-4 sm:p-6">
+                            {storeBanner.title && (
+                              <h1 className="text-base sm:text-2xl font-extrabold text-white leading-tight drop-shadow-xs">
+                                {storeBanner.title}
+                              </h1>
+                            )}
+                            {storeBanner.subtitle && (
+                              <p className="mt-1 text-xs sm:text-sm text-white/90 line-clamp-2 max-w-2xl">
+                                {storeBanner.subtitle}
                               </p>
-                              {stats && stats.count > 0 && (
-                                <div className="mt-1 flex items-center gap-1">
-                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-[10px] font-bold leading-none tabular-nums">
-                                    {stats.avg.toFixed(1)}
-                                    <i className="fa-solid fa-star text-[8px]"></i>
-                                  </span>
-                                  <span className="text-[10px] text-slate-400 tabular-nums">
-                                    ({stats.count})
-                                  </span>
-                                </div>
-                              )}
-                              <div className="mt-auto pt-1.5 flex flex-wrap items-baseline gap-x-1.5">
-                                <span className="text-xs sm:text-sm font-extrabold text-slate-900 font-mono tabular-nums">
-                                  {formatINR(prod.price)}
-                                </span>
-                                {discount > 0 && (
-                                  <span className="text-[10px] font-bold text-[#388E3C] tabular-nums">
-                                    {discount}% off
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="px-5 py-5 sm:px-8 sm:py-7 text-white bg-gradient-to-r from-[#1D5FD1] to-[#2874F0]">
+                        {storeBanner.title && (
+                          <h1 className="text-base sm:text-2xl font-extrabold leading-tight">
+                            {storeBanner.title}
+                          </h1>
+                        )}
+                        {storeBanner.subtitle && (
+                          <p className="mt-1 text-xs sm:text-sm text-blue-100 max-w-2xl">
+                            {storeBanner.subtitle}
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </section>
               )}
 
-              {/* Deals of the Day — 2-Column Mobile Grid */}
-              <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
-                <div className="bg-white rounded-xl border border-slate-200/80 p-3 sm:p-5">
-                  <div className="flex items-center justify-between mb-3 sm:mb-4">
-                    <div>
-                      <h2 className="text-base sm:text-xl font-extrabold text-slate-900">Deals of the Day</h2>
-                      <p className="text-[11px] sm:text-xs text-slate-500">Top discounts with Free Delivery &amp; Cash on Delivery</p>
+              {/* Live Firestore Products Catalog OR Clean Empty-Store State */}
+              {!productsLoaded && publicProducts.length === 0 ? (
+                <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                  <div className="bg-white rounded-xl border border-slate-200/80 p-4 sm:p-5">
+                    <div className="h-5 w-40 bg-slate-100 rounded animate-pulse mb-4" />
+                    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
+                      {[1, 2, 3, 4].map((n) => (
+                        <div key={n} className="rounded-lg border border-slate-100 p-2.5 space-y-2.5">
+                          <div className="aspect-square rounded-md bg-slate-100 animate-pulse" />
+                          <div className="h-3.5 w-4/5 bg-slate-100 rounded animate-pulse" />
+                          <div className="h-4 w-1/2 bg-slate-100 rounded animate-pulse" />
+                        </div>
+                      ))}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFilterCatId(0);
-                        setPage('shop');
-                      }}
-                      className="px-3 py-1.5 rounded-md bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap"
-                    >
-                      View All
-                    </button>
                   </div>
+                </section>
+              ) : publicProducts.length === 0 ? (
+                <section className="max-w-7xl mx-auto px-2.5 sm:px-4 py-2">
+                  <div className="bg-white rounded-xl border border-slate-200/80 px-6 py-12 sm:py-16 text-center max-w-2xl mx-auto">
+                    <div className="w-16 h-16 rounded-2xl bg-blue-50 text-[#2874F0] flex items-center justify-center mx-auto">
+                      <i className="fa-solid fa-store text-2xl"></i>
+                    </div>
+                    <h2 className="mt-4 text-base sm:text-lg font-extrabold text-slate-900">
+                      No products listed yet
+                    </h2>
+                    <p className="mt-1.5 text-xs sm:text-sm text-slate-600 max-w-md mx-auto leading-relaxed">
+                      No products listed yet — Add products from Admin or Seller Dashboard to go live
+                    </p>
 
-                  <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
-                    {publicProducts.map(renderFlipkartProductCard)}
+                    <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                      {isStrictAdminEmail && (
+                        <button
+                          type="button"
+                          onClick={requestAdminAccess}
+                          className="px-5 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs sm:text-sm font-bold hover:bg-[#1e60d5] transition inline-flex items-center gap-2 whitespace-nowrap"
+                        >
+                          <i className="fa-solid fa-shield-halved text-xs"></i>
+                          <span>Open Admin Dashboard</span>
+                        </button>
+                      )}
+                      {currentUser?.isSeller && (
+                        <button
+                          type="button"
+                          onClick={() => setMode('seller')}
+                          className="px-5 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs sm:text-sm font-bold hover:bg-[#e55812] transition inline-flex items-center gap-2 whitespace-nowrap"
+                        >
+                          <i className="fa-solid fa-store text-xs"></i>
+                          <span>Open Seller Dashboard</span>
+                        </button>
+                      )}
+                      {!isStrictAdminEmail && !currentUser?.isSeller && (
+                        <button
+                          type="button"
+                          onClick={() => setMode('seller')}
+                          className="px-5 py-2.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-200 text-xs sm:text-sm font-bold hover:bg-blue-50 hover:text-[#2874F0] hover:border-blue-200 transition inline-flex items-center gap-2 whitespace-nowrap"
+                        >
+                          <i className="fa-solid fa-store text-xs"></i>
+                          <span>Sell on Smart Basket</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              </section>
+                </section>
+              ) : (
+                <>
+                  {/* Recently Viewed Horizontal Row (appears only when real Firestore products were opened) */}
+                  {homeCategoryKey === 'all' && recentlyViewedProducts.length > 0 && (
+                    <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                      <div className="bg-white rounded-xl border border-slate-200/80 p-3 sm:p-4">
+                        <div className="flex items-center justify-between mb-3">
+                          <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                            Recently Viewed
+                          </h2>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearRecentlyViewedLocal();
+                              setRecentlyViewedIds([]);
+                            }}
+                            className="text-[11px] font-bold text-slate-500 hover:text-[#2874F0] transition"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        <div className="flex items-stretch gap-2.5 sm:gap-3 overflow-x-auto no-scrollbar pb-1">
+                          {recentlyViewedProducts.map((prod) => {
+                            const mrp = getEffectiveMrp(prod.price, prod.mrp);
+                            const discount = getDiscountPercent(prod.price, mrp);
+                            const stats = productReviewStats.get(prod.id);
+                            const isOutOfStock = prod.stock <= 0;
+                            return (
+                              <button
+                                key={prod.docId || prod.id}
+                                type="button"
+                                onClick={() => openProductDetail(prod)}
+                                className="w-36 sm:w-44 shrink-0 rounded-lg border border-slate-200/80 bg-white hover:border-[#2874F0]/50 hover:shadow-xs overflow-hidden text-left flex flex-col transition group"
+                              >
+                                <div className="relative aspect-square bg-slate-50 p-2 overflow-hidden">
+                                  <img
+                                    src={prod.image}
+                                    alt={prod.name}
+                                    referrerPolicy="no-referrer"
+                                    className={`w-full h-full object-cover rounded-md group-hover:scale-105 transition duration-200 ${
+                                      isOutOfStock ? 'opacity-50 grayscale' : ''
+                                    }`}
+                                  />
+                                  {isOutOfStock && (
+                                    <span className="absolute bottom-2 left-2 right-2 text-center py-0.5 rounded bg-slate-900/85 text-white text-[9px] font-bold">
+                                      Out of Stock
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="p-2.5 flex-1 flex flex-col">
+                                  <p className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug group-hover:text-[#2874F0]">
+                                    {prod.name}
+                                  </p>
+                                  {stats && stats.count > 0 && (
+                                    <div className="mt-1 flex items-center gap-1">
+                                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-[10px] font-bold leading-none tabular-nums">
+                                        {stats.avg.toFixed(1)}
+                                        <i className="fa-solid fa-star text-[8px]"></i>
+                                      </span>
+                                      <span className="text-[10px] text-slate-400 tabular-nums">
+                                        ({stats.count})
+                                      </span>
+                                    </div>
+                                  )}
+                                  <div className="mt-auto pt-1.5 flex flex-wrap items-baseline gap-x-1.5">
+                                    <span className="text-xs sm:text-sm font-extrabold text-slate-900 font-mono tabular-nums">
+                                      {formatINR(prod.price)}
+                                    </span>
+                                    {discount > 0 && (
+                                      <span className="text-[10px] font-bold text-[#388E3C] tabular-nums">
+                                        {discount}% off
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </section>
+                  )}
+
+                  {/* Selected Category has 0 matching products */}
+                  {homeFilteredProducts.length === 0 ? (
+                    <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                      <div className="bg-white rounded-xl border border-slate-200/80 p-8 sm:p-10 text-center space-y-2.5">
+                        <i className="fa-solid fa-box-open text-3xl text-slate-300"></i>
+                        <p className="text-sm font-bold text-slate-800">
+                          No products listed in {homeActiveCategoryLabel} yet
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          Switch back to All to browse every live item in the store.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setHomeCategoryKey('all')}
+                          className="mt-1 px-4 py-2 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
+                        >
+                          Show All Products
+                        </button>
+                      </div>
+                    </section>
+                  ) : (
+                    <>
+                      {/* Deals of the Day — ONLY Real Discounted Firestore Products */}
+                      {homeDiscountedDeals.length > 0 && (
+                        <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                          <div className="bg-white rounded-xl border border-slate-200/80 p-3 sm:p-5">
+                            <div className="flex items-center justify-between gap-2 mb-3 sm:mb-4">
+                              <div className="min-w-0">
+                                <h2 className="text-base sm:text-xl font-extrabold text-slate-900 truncate">
+                                  {homeCategoryKey === 'all'
+                                    ? 'Deals of the Day'
+                                    : `${homeActiveCategoryLabel} Deals`}
+                                </h2>
+                                <p className="text-[11px] sm:text-xs text-slate-500 tabular-nums">
+                                  {homeDiscountedDeals.length} discounted product
+                                  {homeDiscountedDeals.length === 1 ? '' : 's'} live now
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFilterCatId(0);
+                                  setCatalogFilters(EMPTY_CATALOG_FILTERS);
+                                  setPage('shop');
+                                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                                }}
+                                className="px-3 py-1.5 rounded-md bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap shrink-0"
+                              >
+                                View All
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
+                              {homeDiscountedDeals.slice(0, 8).map(renderFlipkartProductCard)}
+                            </div>
+                          </div>
+                        </section>
+                      )}
+
+                      {/* Newly Added — Clean 2-Column Flipkart Product Grid */}
+                      <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                        <div className="bg-white rounded-xl border border-slate-200/80 p-3 sm:p-5">
+                          <div className="flex items-center justify-between gap-2 mb-3 sm:mb-4">
+                            <div className="min-w-0">
+                              <h2 className="text-base sm:text-xl font-extrabold text-slate-900 truncate">
+                                {homeCategoryKey === 'all'
+                                  ? 'Newly Added'
+                                  : `${homeActiveCategoryLabel} Products`}
+                              </h2>
+                              <p className="text-[11px] sm:text-xs text-slate-500 tabular-nums">
+                                {homeNewlyAddedProducts.length} item
+                                {homeNewlyAddedProducts.length === 1 ? '' : 's'} available
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {homeCategoryKey !== 'all' && (
+                                <button
+                                  type="button"
+                                  onClick={() => setHomeCategoryKey('all')}
+                                  className="px-2.5 py-1.5 rounded-md bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200 transition whitespace-nowrap"
+                                >
+                                  Clear Filter
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFilterCatId(0);
+                                  setCatalogFilters(EMPTY_CATALOG_FILTERS);
+                                  setPage('shop');
+                                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                                }}
+                                className="px-3 py-1.5 rounded-md bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap"
+                              >
+                                View All
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
+                            {homeNewlyAddedProducts.map(renderFlipkartProductCard)}
+                          </div>
+                        </div>
+                      </section>
+                    </>
+                  )}
+                </>
+              )}
             </main>
           )}
 
@@ -3602,12 +3735,19 @@ export default function App() {
             <CategoriesView
               categories={categories}
               products={publicProducts}
+              productsLoaded={productsLoaded}
+              reviewStats={productReviewStats}
+              wishlistIds={wishlistIds}
+              freeDeliveryThreshold={freeDeliveryThreshold}
               cartCount={cartCount}
               searchQuery={searchQuery}
               onSearchChange={setSearchQuery}
+              onToggleWishlist={toggleWishlist}
               onOpenCart={() => setPage('cart')}
               onOpenProduct={openProductDetail}
               onBackHome={() => setPage('home')}
+              onOpenAdmin={isStrictAdminEmail ? requestAdminAccess : undefined}
+              onOpenSeller={currentUser?.isSeller ? () => setMode('seller') : undefined}
               onBrowseShop={(opts) => {
                 const nextCat = opts.catId ?? 0;
                 setFilterCatId(nextCat);
@@ -3623,59 +3763,6 @@ export default function App() {
               }}
               showModal={showModal}
             />
-          )}
-
-          {/* PLAY / VIDEO DEALS SHOWCASE PAGE */}
-          {page === 'play' && (
-            <main className="max-w-5xl mx-auto px-3 sm:px-4 py-4 space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h1 className="text-lg sm:text-xl font-extrabold text-slate-900">Smart Basket Play</h1>
-                  <p className="text-xs text-slate-500">Shop trending drops &amp; top-rated picks in one tap</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPage('categories')}
-                  className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100 whitespace-nowrap"
-                >
-                  All Categories
-                </button>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-                {publicProducts.slice(0, 8).map((prod) => {
-                  const mrp = getEffectiveMrp(prod.price, prod.mrp);
-                  const discount = getDiscountPercent(prod.price, mrp);
-                  return (
-                    <button
-                      key={prod.docId || prod.id}
-                      type="button"
-                      onClick={() => openProductDetail(prod)}
-                      className="group relative aspect-[3/4] rounded-xl overflow-hidden bg-slate-900 text-left shadow-xs"
-                    >
-                      <img
-                        src={prod.image}
-                        alt={prod.name}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
-                      />
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
-                      <div className="absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/50 text-white flex items-center justify-center">
-                        <i className="fa-solid fa-play text-[10px] ml-0.5"></i>
-                      </div>
-                      <div className="absolute inset-x-0 bottom-0 p-3 text-white">
-                        <p className="text-xs font-bold line-clamp-2 leading-snug">{prod.name}</p>
-                        <div className="mt-1 flex items-baseline gap-1.5">
-                          <span className="text-sm font-extrabold font-mono tabular-nums">{formatINR(prod.price)}</span>
-                          {discount > 0 && (
-                            <span className="text-[10px] font-bold text-[#FFE500] tabular-nums">{discount}% off</span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </main>
           )}
 
           {/* SHOP / LIVE SEARCH & CATEGORY LISTING WITH FLIPKART SPLIT SORT | FILTER BAR */}
@@ -5187,7 +5274,7 @@ export default function App() {
                       </h1>
                       <p className="mt-1 text-xs text-blue-100 leading-relaxed">
                         {authTab === 'login'
-                          ? 'Get access to your Orders, Cart & Big Saving Days'
+                          ? 'Get access to your Orders, Wishlist & Saved Addresses'
                           : 'Sign up with your Name, Mobile Number & Email to start shopping'}
                       </p>
                     </div>
@@ -5487,10 +5574,10 @@ export default function App() {
             </main>
           )}
 
-          {/* Fixed Mobile Bottom Nav (hidden on PDP so sticky Add to Cart / Buy Now bar sits cleanly at bottom) */}
+          {/* Authentic Flipkart 4-Tab Bottom Navigation (Home, Categories, Account, Cart) */}
           {page !== 'detail' && (
           <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-xs">
-            <div className="grid grid-cols-5 h-14 items-center">
+            <div className="grid grid-cols-4 h-14 items-center">
               <button
                 type="button"
                 onClick={() => setPage('home')}
@@ -5500,17 +5587,6 @@ export default function App() {
               >
                 <i className="fa-solid fa-house text-base"></i>
                 <span className={`text-[10px] mt-0.5 ${page === 'home' ? 'font-extrabold' : 'font-semibold'}`}>Home</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setPage('play')}
-                className={`flex flex-col items-center justify-center h-full transition-colors ${
-                  page === 'play' ? 'text-[#2874F0]' : 'text-slate-500'
-                }`}
-              >
-                <i className="fa-solid fa-circle-play text-base"></i>
-                <span className={`text-[10px] mt-0.5 ${page === 'play' ? 'font-extrabold' : 'font-semibold'}`}>Play</span>
               </button>
 
               <button

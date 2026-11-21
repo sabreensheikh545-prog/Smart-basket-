@@ -11,6 +11,7 @@ import {
   saveCategoryFirestore,
   saveDeliveryBoyFirestore,
   saveProductFirestore,
+  saveStoreBannerFirestore,
   settleRiderCodCashFirestore,
   shipOrderViaCourierFirestore,
   subscribeAllOrdersFirestore,
@@ -22,6 +23,7 @@ import {
   subscribePayoutRequestsFirestore,
   subscribeProductQuestionsFirestore,
   subscribePromoCodesFirestore,
+  subscribeStoreBannerFirestore,
   toggleDeliveryBoyStatusFirestore,
   toggleUserBlockFirestore,
   updateOrderStatusFirestore,
@@ -41,6 +43,7 @@ import {
   getPayoutRequestsLocal,
   getProductQuestionsLocal,
   getPromoCodesLocal,
+  getStoreBannerLocal,
   getStoredDeliveryBoysLocal,
   getStoredSellersLocal,
   getSupportTicketsLocal,
@@ -63,6 +66,7 @@ import {
   ProductQuestion,
   PromoCode,
   SellerProfile,
+  StoreBannerSettings,
   SupportTicket,
   User,
   buildWhatsAppOrderShareUrl,
@@ -250,9 +254,14 @@ export const AdminView: React.FC<Props> = ({
   // KYC Document Lightbox Preview
   const [kycLightbox, setKycLightbox] = useState<{ title: string; subtitle: string; src: string } | null>(null);
 
-  // Admin Settings
+  // Admin Settings & Store Banner (settings/banner)
   const [settingsUser, setSettingsUser] = useState(adminUsername);
   const [settingsPass, setSettingsPass] = useState('');
+  const [storeBanner, setStoreBanner] = useState<StoreBannerSettings | null>(() => getStoreBannerLocal());
+  const [bannerTitle, setBannerTitle] = useState<string>(() => getStoreBannerLocal()?.title || '');
+  const [bannerSubtitle, setBannerSubtitle] = useState<string>(() => getStoreBannerLocal()?.subtitle || '');
+  const [bannerImageUrl, setBannerImageUrl] = useState<string>(() => getStoreBannerLocal()?.imageUrl || '');
+  const [bannerUploading, setBannerUploading] = useState(false);
 
   useEffect(() => {
     if (!isAdminLoggedIn) return;
@@ -267,6 +276,12 @@ export const AdminView: React.FC<Props> = ({
     const unsubSellers = subscribeAllSellersFirestore((list) => setLiveSellers(list));
     const unsubRiders = subscribeDeliveryBoysFirestore((list) => setLiveDeliveryBoys(list));
     const unsubDelivery = subscribeDeliverySettingsFirestore((settings) => setDeliverySettings(settings));
+    const unsubBanner = subscribeStoreBannerFirestore((banner) => {
+      setStoreBanner(banner);
+      setBannerTitle(banner?.title || '');
+      setBannerSubtitle(banner?.subtitle || '');
+      setBannerImageUrl(banner?.imageUrl || '');
+    });
     const unsubPromos = subscribePromoCodesFirestore((promos) => setLivePromos(promos));
     const unsubPayouts = subscribePayoutRequestsFirestore((reqs) => setLivePayoutRequests(reqs));
     const unsubTickets = subscribeAllSupportTicketsFirestore((tickets) =>
@@ -281,6 +296,7 @@ export const AdminView: React.FC<Props> = ({
       unsubSellers();
       unsubRiders();
       unsubDelivery();
+      unsubBanner();
       unsubPromos();
       unsubPayouts();
       unsubTickets();
@@ -1037,6 +1053,57 @@ export const AdminView: React.FC<Props> = ({
     setSettingsPass('');
     onRefresh();
     showModal({ title: res.success ? 'Saved' : 'Error', message: res.message, type: res.success ? 'success' : 'error' });
+  };
+
+  const handleBannerPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBannerUploading(true);
+    try {
+      const compressed = await compressImageFileToDataUrl(file, 1000, 0.78);
+      setBannerImageUrl(compressed);
+    } catch (err) {
+      showModal({
+        title: 'Image Upload Error',
+        message: err instanceof Error ? err.message : 'Unable to process banner image.',
+        type: 'error',
+      });
+    } finally {
+      setBannerUploading(false);
+    }
+  };
+
+  const handleSaveStoreBanner = async (e: React.FormEvent) => {
+    e.preventDefault();
+    showLoader('Publishing store banner...');
+    const res = await saveStoreBannerFirestore({
+      title: bannerTitle,
+      subtitle: bannerSubtitle,
+      imageUrl: bannerImageUrl,
+    });
+    hideLoader();
+    setStoreBanner(res.banner);
+    showModal({
+      title: res.banner ? 'Store Banner Published' : 'Store Banner Cleared',
+      message: res.message,
+      type: 'success',
+    });
+  };
+
+  const handleClearStoreBanner = async () => {
+    showLoader('Removing store banner...');
+    const res = await saveStoreBannerFirestore(null);
+    hideLoader();
+    setStoreBanner(null);
+    setBannerTitle('');
+    setBannerSubtitle('');
+    setBannerImageUrl('');
+    showModal({
+      title: 'Store Banner Removed',
+      message: res.message,
+      type: 'success',
+    });
   };
 
   const imageChoices = IMAGE_CHOICES;
@@ -2842,36 +2909,170 @@ export const AdminView: React.FC<Props> = ({
         )}
 
         {adminTab === 'settings' && (
-          <div className="max-w-md space-y-4">
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-full bg-[#2874F0] text-[#FFE500] font-extrabold text-base flex items-center justify-center shrink-0">
-                MS
-              </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-base font-extrabold text-slate-900">Md. Seraj (Mudassir)</h2>
-                  <span className="px-2 py-0.5 rounded-sm bg-[#2874F0] text-[#FFE500] text-[10px] font-extrabold uppercase tracking-wide">
-                    Store Owner
-                  </span>
+          <div className="max-w-4xl grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+            {/* Store Banner (Home Screen) — Firestore settings/banner */}
+            <form
+              onSubmit={handleSaveStoreBanner}
+              className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                    Store Banner (Home Screen)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Saved to Firestore (<span className="font-mono">settings/banner</span>). Leave blank to hide all promo banners from Home.
+                  </p>
                 </div>
-                <p className="text-xs text-slate-500 mt-0.5">Login Username: {adminUsername}</p>
+                {storeBanner && (storeBanner.title || storeBanner.imageUrl) && (
+                  <span className="text-[11px] font-bold text-[#2E7D32] shrink-0">Live</span>
+                )}
               </div>
-            </div>
 
-            <form onSubmit={saveAdminSettings} className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
-              <h1 className="text-lg font-extrabold text-slate-900">Admin Profile &amp; Credentials</h1>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Username</label>
-                <input type="text" value={settingsUser} onChange={(e) => setSettingsUser(e.target.value)} required className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm" />
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Banner Title
+                </label>
+                <input
+                  type="text"
+                  value={bannerTitle}
+                  onChange={(e) => setBannerTitle(e.target.value)}
+                  placeholder="e.g. Festive Deals Live Now"
+                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                />
               </div>
+
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">New Password (optional)</label>
-                <input type="password" value={settingsPass} onChange={(e) => setSettingsPass(e.target.value)} placeholder="Min 6 characters" className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm" />
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Subtitle (optional)
+                </label>
+                <input
+                  type="text"
+                  value={bannerSubtitle}
+                  onChange={(e) => setBannerSubtitle(e.target.value)}
+                  placeholder="Short description shown on the banner"
+                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                />
               </div>
-              <button type="submit" className="w-full h-11 rounded-xl bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition">
-                Save Changes
-              </button>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Banner Image URL
+                  </label>
+                  <label className="text-[11px] font-bold text-[#2874F0] hover:underline cursor-pointer">
+                    <i className="fa-solid fa-upload mr-1"></i>
+                    {bannerUploading ? 'Compressing...' : 'Upload Image'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleBannerPhotoUpload}
+                      disabled={bannerUploading}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  value={bannerImageUrl}
+                  onChange={(e) => setBannerImageUrl(e.target.value)}
+                  placeholder="https://example.com/banner.jpg (or leave blank)"
+                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                />
+              </div>
+
+              {/* Live Preview */}
+              <div className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50">
+                {bannerImageUrl.trim() || bannerTitle.trim() ? (
+                  bannerImageUrl.trim() ? (
+                    <div className="relative aspect-[16/6] bg-slate-200">
+                      <img
+                        src={bannerImageUrl.trim()}
+                        alt={bannerTitle || 'Banner preview'}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                      {(bannerTitle.trim() || bannerSubtitle.trim()) && (
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex flex-col justify-end p-3">
+                          {bannerTitle.trim() && (
+                            <p className="text-sm font-extrabold text-white leading-tight">
+                              {bannerTitle.trim()}
+                            </p>
+                          )}
+                          {bannerSubtitle.trim() && (
+                            <p className="text-[11px] text-white/90 line-clamp-1 mt-0.5">
+                              {bannerSubtitle.trim()}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-4 bg-[#2874F0] text-white">
+                      <p className="text-sm font-extrabold">{bannerTitle.trim()}</p>
+                      {bannerSubtitle.trim() && (
+                        <p className="text-xs text-blue-100 mt-0.5">{bannerSubtitle.trim()}</p>
+                      )}
+                    </div>
+                  )
+                ) : (
+                  <div className="p-4 text-center text-xs text-slate-500">
+                    No active banner — Home Screen stays clean without promotional ads.
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="submit"
+                  className="flex-1 h-11 rounded-xl bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition"
+                >
+                  Save Store Banner
+                </button>
+                {(storeBanner || bannerTitle || bannerSubtitle || bannerImageUrl) && (
+                  <button
+                    type="button"
+                    onClick={handleClearStoreBanner}
+                    className="h-11 px-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold hover:bg-rose-100 transition whitespace-nowrap"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
             </form>
+
+            {/* Admin Profile & Credentials */}
+            <div className="space-y-4">
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-full bg-[#2874F0] text-[#FFE500] font-extrabold text-base flex items-center justify-center shrink-0">
+                  MS
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base font-extrabold text-slate-900">Md. Seraj (Mudassir)</h2>
+                    <span className="px-2 py-0.5 rounded-sm bg-[#2874F0] text-[#FFE500] text-[10px] font-extrabold uppercase tracking-wide">
+                      Store Owner
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">Login Username: {adminUsername}</p>
+                </div>
+              </div>
+
+              <form onSubmit={saveAdminSettings} className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+                <h1 className="text-base sm:text-lg font-extrabold text-slate-900">Admin Profile &amp; Credentials</h1>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Username</label>
+                  <input type="text" value={settingsUser} onChange={(e) => setSettingsUser(e.target.value)} required className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">New Password (optional)</label>
+                  <input type="password" value={settingsPass} onChange={(e) => setSettingsPass(e.target.value)} placeholder="Min 6 characters" className="w-full h-11 px-4 rounded-xl bg-slate-50 border border-slate-200 text-sm" />
+                </div>
+                <button type="submit" className="w-full h-11 rounded-xl bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition">
+                  Save Changes
+                </button>
+              </form>
+            </div>
           </div>
         )}
 
