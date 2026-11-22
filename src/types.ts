@@ -328,7 +328,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   storeName: 'Smart Basket',
   supportEmail: 'sabreensheikh545@gmail.com',
   supportPhone: '+91 9876543210',
-  gstin: '07AABCS5142K1Z8',
+  gstin: '',
   businessAddress: 'JJ Colony, Bawana, New Delhi - 110039, India',
 };
 

@@ -3326,7 +3326,7 @@ export default function App() {
               className="text-xs font-bold text-slate-600 hover:text-[#2874F0] inline-flex items-center gap-1"
             >
               <i className="fa-solid fa-file-invoice text-[11px]"></i>
-              <span>GST Invoice</span>
+              <span>{(storeSettings.gstin || '').trim() ? 'GST Invoice' : 'View / Print Invoice'}</span>
             </button>
             <a
               href={whatsappShareUrl}
@@ -4855,7 +4855,11 @@ export default function App() {
                         </h2>
 
                         <div className="flex items-center justify-between text-xs sm:text-sm text-slate-700">
-                          <span>Selling Price (incl. of all taxes)</span>
+                          <span>
+                            {(storeSettings.gstin || '').trim()
+                              ? 'Selling Price (incl. of all taxes)'
+                              : 'Selling Price'}
+                          </span>
                           <span className="font-mono font-semibold text-slate-900 tabular-nums">
                             {formatINR(displayedCartMrpTotal)}
                           </span>
@@ -5373,6 +5377,15 @@ export default function App() {
                           <span>Platform Fee</span>
                           <span className="font-mono font-semibold text-slate-900 tabular-nums">
                             {formatINR(checkoutPlatformFee)}
+                          </span>
+                        </div>
+                      )}
+
+                      {!(storeSettings.gstin || '').trim() && (
+                        <div className="flex items-center justify-between text-slate-700">
+                          <span>GST Tax (Unregistered / Composition)</span>
+                          <span className="font-mono font-semibold text-[#2E7D32] tabular-nums">
+                            ₹0
                           </span>
                         </div>
                       )}
@@ -7298,9 +7311,10 @@ export default function App() {
         onSubmit={handleSubmitVerifiedReview}
       />
 
-      {/* Printable GST Tax Invoice / Packing Slip Modal */}
+      {/* Printable Tax Invoice / Retail Bill of Supply Modal */}
       <TaxInvoiceModal
         order={invoiceModalOrder}
+        storeSettings={storeSettings}
         onClose={() => setInvoiceModalOrder(null)}
       />
 

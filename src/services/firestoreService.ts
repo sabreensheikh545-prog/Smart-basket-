@@ -5202,8 +5202,8 @@ function mapStoreSettingsDoc(data: Record<string, unknown>): StoreSettings {
         : DEFAULT_STORE_SETTINGS.supportPhone,
     gstin:
       typeof data.gstin === 'string' && data.gstin.trim()
-        ? data.gstin.trim()
-        : DEFAULT_STORE_SETTINGS.gstin,
+        ? data.gstin.trim().toUpperCase()
+        : '',
     businessAddress:
       typeof data.businessAddress === 'string' && data.businessAddress.trim()
         ? data.businessAddress.trim()
@@ -5242,7 +5242,7 @@ export async function saveStoreSettingsFirestore(
     storeName: settings.storeName.trim() || DEFAULT_STORE_SETTINGS.storeName,
     supportEmail: settings.supportEmail.trim() || DEFAULT_STORE_SETTINGS.supportEmail,
     supportPhone: settings.supportPhone.trim() || DEFAULT_STORE_SETTINGS.supportPhone,
-    gstin: settings.gstin.trim().toUpperCase() || DEFAULT_STORE_SETTINGS.gstin,
+    gstin: (settings.gstin || '').trim().toUpperCase(),
     businessAddress: settings.businessAddress.trim() || DEFAULT_STORE_SETTINGS.businessAddress,
     updatedAt: new Date().toISOString(),
   };

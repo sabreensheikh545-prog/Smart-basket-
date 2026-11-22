@@ -1,10 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
-import { Order, buildWhatsAppOrderShareUrl, formatINR, isOnlinePaidOrder } from '../types';
+import { subscribeStoreSettingsFirestore } from '../services/firestoreService';
+import { getStoreSettingsLocal } from '../store/localStore';
+import {
+  DEFAULT_STORE_SETTINGS,
+  Order,
+  StoreSettings,
+  buildWhatsAppOrderShareUrl,
+  formatINR,
+  isOnlinePaidOrder,
+} from '../types';
 
 interface Props {
   order: Order | null;
+  storeSettings?: StoreSettings;
   onClose: () => void;
 }
 
@@ -22,9 +32,44 @@ function buildBarcodeBars(code: string): number[] {
   return widths;
 }
 
-export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
+function splitInclusiveGst(amount: number) {
+  const clean = Math.max(0, Number(amount || 0));
+  const taxable = Math.round((clean / 1.18) * 100) / 100;
+  const gst = Math.round((clean - taxable) * 100) / 100;
+  const cgst = Math.round((gst / 2) * 100) / 100;
+  const sgst = Math.round((gst - cgst) * 100) / 100;
+  return { taxable, gst, cgst, sgst };
+}
+
+export const TaxInvoiceModal: React.FC<Props> = ({ order, storeSettings, onClose }) => {
   const [layoutMode, setLayoutMode] = useState<'a4' | 'thermal'>('a4');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [liveStoreSettings, setLiveStoreSettings] = useState<StoreSettings>(
+    () => storeSettings || getStoreSettingsLocal() || DEFAULT_STORE_SETTINGS
+  );
+
+  useEffect(() => {
+    if (storeSettings) {
+      setLiveStoreSettings(storeSettings);
+      return;
+    }
+    if (!order) return;
+    const unsub = subscribeStoreSettingsFirestore((settings) => {
+      setLiveStoreSettings(settings);
+    });
+    return () => unsub();
+  }, [storeSettings, order]);
+
+  const resolvedStoreSettings = storeSettings || liveStoreSettings || DEFAULT_STORE_SETTINGS;
+  const storeGstin = (resolvedStoreSettings.gstin || '').trim().toUpperCase();
+  const isGstRegistered = storeGstin.length > 0;
+  const storeName = (resolvedStoreSettings.storeName || DEFAULT_STORE_SETTINGS.storeName).trim();
+  const businessAddress = (
+    resolvedStoreSettings.businessAddress || DEFAULT_STORE_SETTINGS.businessAddress
+  ).trim();
+  const supportEmail = (
+    resolvedStoreSettings.supportEmail || DEFAULT_STORE_SETTINGS.supportEmail
+  ).trim();
 
   const itemsSubtotal = useMemo(() => {
     if (!order) return 0;
@@ -44,9 +89,10 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
       return;
     }
     const payload = [
-      'SMART BASKET TAX INVOICE',
+      isGstRegistered ? 'SMART BASKET TAX INVOICE' : 'SMART BASKET RETAIL BILL OF SUPPLY',
       `INV: ${invoiceRef}`,
       `ORDER: #${order.id}`,
+      ...(isGstRegistered ? [`GSTIN: ${storeGstin}`] : ['GST: UNREGISTERED / COMPOSITION (INR 0)']),
       `TOTAL: INR ${grandTotal}`,
       `PAY: ${isOnlinePaidOrder(order) ? 'PAID' : 'COD'}`,
       `STATUS: ${order.status}`,
@@ -67,7 +113,7 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
     return () => {
       active = false;
     };
-  }, [order, invoiceRef, grandTotal]);
+  }, [order, invoiceRef, grandTotal, isGstRegistered, storeGstin]);
 
   useEffect(() => {
     const cleanup = () => {
@@ -87,11 +133,11 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
   const deliveryFee = Math.max(0, Number(order.deliveryFee || 0));
   const platformFee = Math.max(0, Number(order.platformFee || 0));
 
-  // Standard 18% GST inclusive breakdown for Indian e-commerce invoices
-  const taxableValue = Math.round((grandTotal / 1.18) * 100) / 100;
-  const totalGst = Math.round((grandTotal - taxableValue) * 100) / 100;
-  const cgst = Math.round((totalGst / 2) * 100) / 100;
-  const sgst = Math.round((totalGst - cgst) * 100) / 100;
+  // GST breakdown only applies when Store GSTIN is saved in Firestore settings/store;
+  // otherwise Retail Bill of Supply (Unregistered / Composition) with ₹0 GST tax.
+  const gstSummary = isGstRegistered
+    ? splitInclusiveGst(grandTotal)
+    : { taxable: grandTotal, gst: 0, cgst: 0, sgst: 0 };
 
   const onlinePaid = isOnlinePaidOrder(order);
   const paymentStatusLabel =
@@ -113,7 +159,7 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
     )
   );
   const sellerDisplay =
-    sellerNames.length > 0 ? sellerNames.join(', ') : 'Smart Basket Direct Retail';
+    sellerNames.length > 0 ? sellerNames.join(', ') : `${storeName} Direct Retail`;
 
   const barcodeWidths = buildBarcodeBars(barcodeText);
   let barCursor = 0;
@@ -151,7 +197,9 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
           <div className="flex items-center gap-2 min-w-0">
             <i className="fa-solid fa-file-invoice text-[#FFE500]"></i>
             <h2 className="text-xs sm:text-sm font-extrabold truncate">
-              Tax Invoice · #{order.id}
+              {isGstRegistered
+                ? `Tax Invoice · #${order.id}`
+                : `Retail Bill of Supply · #${order.id}`}
             </h2>
           </div>
 
@@ -193,7 +241,11 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
               className="px-3 py-1.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold inline-flex items-center gap-1.5"
             >
               <i className="fa-solid fa-print text-[11px]"></i>
-              <span>Download / Print GST Invoice</span>
+              <span>
+                {isGstRegistered
+                  ? 'Download / Print GST Invoice'
+                  : 'Download / Print Bill of Supply'}
+              </span>
             </button>
             <button
               type="button"
@@ -223,17 +275,23 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
                 <p className="text-lg font-extrabold tracking-tight text-[#2874F0] italic leading-none">
                   Smart <span className="text-[#FB641B]">Basket</span>
                 </p>
-                <p className="text-[11px] font-bold text-slate-800 mt-1">
-                  Smart Basket Retail Marketplace Pvt. Ltd.
-                </p>
-                <p className="text-[10px] text-slate-500">
-                  JJ Colony, Bawana, New Delhi - 110039, India
-                </p>
-                <p className="text-[10px] text-slate-500">GSTIN: 07AABCS5142K1Z8</p>
+                <p className="text-[11px] font-bold text-slate-800 mt-1">{storeName}</p>
+                <p className="text-[10px] text-slate-500">{businessAddress}</p>
+                {isGstRegistered ? (
+                  <p className="text-[10px] font-mono font-bold text-slate-700 mt-0.5">
+                    GSTIN: {storeGstin}
+                  </p>
+                ) : (
+                  <p className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-0.5 inline-block mt-1">
+                    Retail Bill of Supply (Unregistered / Composition)
+                  </p>
+                )}
               </div>
               <div className={isThermal ? 'text-center space-y-0.5' : 'text-left sm:text-right space-y-0.5'}>
                 <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                  TAX INVOICE / PACKING SLIP
+                  {isGstRegistered
+                    ? 'TAX INVOICE / PACKING SLIP'
+                    : 'RETAIL BILL OF SUPPLY (UNREGISTERED / COMPOSITION)'}
                 </p>
                 <p className="font-mono font-extrabold text-slate-900 text-xs">{invoiceRef}</p>
                 <p className="font-mono text-[11px] font-bold text-slate-700">Order #{order.id}</p>
@@ -306,54 +364,83 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
             </div>
 
             {/* Line Items Table */}
-            <div className="border border-slate-200 rounded-lg overflow-hidden">
+            <div className="border border-slate-200 rounded-lg overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-100 text-[10px] font-extrabold uppercase tracking-wider text-slate-600 border-b border-slate-200">
                     <th className="py-2 px-2.5">Item &amp; Variant</th>
-                    {!isThermal && <th className="py-2 px-1.5 text-center">HSN</th>}
+                    {!isThermal && isGstRegistered && <th className="py-2 px-1.5 text-center">HSN</th>}
                     <th className="py-2 px-1.5 text-center">Qty</th>
-                    {!isThermal && <th className="py-2 px-2.5 text-right">Rate</th>}
+                    {!isThermal && <th className="py-2 px-2 text-right">Rate</th>}
+                    {!isThermal && isGstRegistered && (
+                      <>
+                        <th className="py-2 px-1.5 text-right">Taxable</th>
+                        <th className="py-2 px-1.5 text-right">CGST 9%</th>
+                        <th className="py-2 px-1.5 text-right">SGST 9%</th>
+                      </>
+                    )}
                     <th className="py-2 px-2.5 text-right">Amount</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {order.items.map((it) => (
-                    <tr key={it.id}>
-                      <td className="py-2 px-2.5">
-                        <p className="font-semibold text-slate-900 leading-snug">
-                          {it.product_name}
-                        </p>
-                        {it.selectedVariant && (
-                          <p className="text-[10px] font-semibold text-[#2874F0] mt-0.5">
-                            {it.selectedVariant}
+                  {order.items.map((it) => {
+                    const lineAmount = Number(it.price) * Number(it.quantity);
+                    const itemGst = isGstRegistered ? splitInclusiveGst(lineAmount) : null;
+                    return (
+                      <tr key={it.id}>
+                        <td className="py-2 px-2.5">
+                          <p className="font-semibold text-slate-900 leading-snug">
+                            {it.product_name}
                           </p>
-                        )}
-                        {it.sellerName && (
-                          <p className="text-[10px] text-slate-400">Seller: {it.sellerName}</p>
-                        )}
-                      </td>
-                      {!isThermal && (
-                        <td className="py-2 px-1.5 text-center font-mono text-[10px] text-slate-500">
-                          9961
+                          {it.selectedVariant && (
+                            <p className="text-[10px] font-semibold text-[#2874F0] mt-0.5">
+                              {it.selectedVariant}
+                            </p>
+                          )}
+                          {it.sellerName && (
+                            <p className="text-[10px] text-slate-400">Seller: {it.sellerName}</p>
+                          )}
+                          {isThermal && itemGst && (
+                            <p className="text-[9px] font-mono text-slate-500 mt-0.5">
+                              Taxable ₹{itemGst.taxable.toFixed(2)} · CGST ₹{itemGst.cgst.toFixed(2)} · SGST ₹{itemGst.sgst.toFixed(2)}
+                            </p>
+                          )}
                         </td>
-                      )}
-                      <td className="py-2 px-1.5 text-center font-mono font-bold">
-                        {it.quantity}
-                      </td>
-                      {!isThermal && (
-                        <td className="py-2 px-2.5 text-right font-mono">{formatINR(it.price)}</td>
-                      )}
-                      <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900">
-                        {formatINR(it.price * it.quantity)}
-                      </td>
-                    </tr>
-                  ))}
+                        {!isThermal && isGstRegistered && (
+                          <td className="py-2 px-1.5 text-center font-mono text-[10px] text-slate-500">
+                            9961
+                          </td>
+                        )}
+                        <td className="py-2 px-1.5 text-center font-mono font-bold">
+                          {it.quantity}
+                        </td>
+                        {!isThermal && (
+                          <td className="py-2 px-2 text-right font-mono">{formatINR(it.price)}</td>
+                        )}
+                        {!isThermal && isGstRegistered && itemGst && (
+                          <>
+                            <td className="py-2 px-1.5 text-right font-mono text-[10px] text-slate-600">
+                              ₹{itemGst.taxable.toFixed(2)}
+                            </td>
+                            <td className="py-2 px-1.5 text-right font-mono text-[10px] text-slate-600">
+                              ₹{itemGst.cgst.toFixed(2)}
+                            </td>
+                            <td className="py-2 px-1.5 text-right font-mono text-[10px] text-slate-600">
+                              ₹{itemGst.sgst.toFixed(2)}
+                            </td>
+                          </>
+                        )}
+                        <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900">
+                          {formatINR(lineAmount)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
 
-            {/* Summary Totals & GST Breakdown */}
+            {/* Summary Totals & Tax / Bill of Supply Breakdown */}
             <div
               className={`grid ${
                 isThermal ? 'grid-cols-1 gap-3' : 'sm:grid-cols-12 gap-4 items-end'
@@ -435,28 +522,54 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
                     </span>
                   </div>
                 )}
+                {!isGstRegistered && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">GST Tax</span>
+                    <span className="font-mono font-semibold text-slate-900">₹0</span>
+                  </div>
+                )}
                 <div className="pt-2 border-t border-slate-200 flex justify-between text-sm font-extrabold text-slate-900">
-                  <span>Grand Total (incl. GST)</span>
+                  <span>{isGstRegistered ? 'Grand Total (incl. GST)' : 'Grand Total'}</span>
                   <span className="font-mono">{formatINR(grandTotal)}</span>
                 </div>
-                <div className="pt-1.5 text-[10px] text-slate-500 space-y-0.5 border-t border-dashed border-slate-200">
-                  <div className="flex justify-between">
-                    <span>Taxable Value (Excl. 18% GST)</span>
-                    <span className="font-mono">₹{taxableValue.toFixed(2)}</span>
+                {isGstRegistered ? (
+                  <div className="pt-1.5 text-[10px] text-slate-500 space-y-0.5 border-t border-dashed border-slate-200">
+                    <div className="flex justify-between">
+                      <span>Taxable Value (Excl. 18% GST)</span>
+                      <span className="font-mono">₹{gstSummary.taxable.toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>CGST (9%)</span>
+                      <span className="font-mono">₹{gstSummary.cgst.toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>SGST (9%)</span>
+                      <span className="font-mono">₹{gstSummary.sgst.toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between font-bold text-slate-700 pt-0.5">
+                      <span>Total GST (18%)</span>
+                      <span className="font-mono">₹{gstSummary.gst.toFixed(2)}</span>
+                    </div>
                   </div>
-                  <div className="flex justify-between">
-                    <span>CGST (9%) + SGST (9%)</span>
-                    <span className="font-mono">
-                      ₹{cgst.toFixed(2)} + ₹{sgst.toFixed(2)}
-                    </span>
+                ) : (
+                  <div className="pt-1.5 text-[10px] text-slate-500 space-y-0.5 border-t border-dashed border-slate-200">
+                    <div className="flex justify-between">
+                      <span>GST Tax (Unregistered / Composition)</span>
+                      <span className="font-mono font-semibold text-slate-700">₹0.00</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500">
+                      Retail Bill of Supply (Unregistered / Composition) — No GST charged on this
+                      order.
+                    </p>
                   </div>
-                </div>
+                )}
               </div>
             </div>
 
             <p className="text-[10px] text-slate-400 text-center pt-2 border-t border-slate-100">
-              Computer-generated Smart Basket Tax Invoice &amp; Packing Slip · No physical signature
-              required · Support: sabreensheikh545@gmail.com
+              {isGstRegistered
+                ? `Computer-generated ${storeName} Tax Invoice & Packing Slip · GSTIN ${storeGstin} · No physical signature required · Support: ${supportEmail}`
+                : `Computer-generated ${storeName} Retail Bill of Supply (Unregistered / Composition) · ₹0 GST charged · No physical signature required · Support: ${supportEmail}`}
             </p>
           </div>
         </div>
@@ -466,4 +579,3 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
 
   return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };
-

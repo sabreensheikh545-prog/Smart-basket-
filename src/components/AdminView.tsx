@@ -4073,11 +4073,14 @@ export const AdminView: React.FC<Props> = ({
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">GSTIN</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    GSTIN <span className="font-normal text-slate-400">(optional — leave blank for Unregistered / Composition)</span>
+                  </label>
                   <input
                     type="text"
                     value={storeSettings.gstin}
                     onChange={(e) => setStoreSettings((s) => ({ ...s, gstin: e.target.value.toUpperCase() }))}
+                    placeholder="Leave empty for Retail Bill of Supply (₹0 GST)"
                     className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-mono focus:bg-white focus:border-[#2874F0] focus:outline-none"
                   />
                 </div>
@@ -5136,9 +5139,10 @@ export const AdminView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Printable GST Tax Invoice / Packing Slip Modal */}
+      {/* Printable Tax Invoice / Retail Bill of Supply Modal */}
       <TaxInvoiceModal
         order={invoiceModalOrder}
+        storeSettings={storeSettings}
         onClose={() => setInvoiceModalOrder(null)}
       />
     </div>

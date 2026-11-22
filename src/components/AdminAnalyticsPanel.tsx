@@ -237,7 +237,9 @@ export const AdminAnalyticsPanel: React.FC<Props> = ({
             {formatINR(analytics.taxableValue)}
           </p>
           <p className="text-[11px] text-slate-500 mt-0.5">
-            GSTIN: {storeSettings.gstin}
+            {storeSettings.gstin?.trim()
+              ? `GSTIN: ${storeSettings.gstin.trim()}`
+              : 'Unregistered / Composition (No GSTIN)'}
           </p>
         </div>
       </div>
@@ -388,7 +390,13 @@ export const AdminAnalyticsPanel: React.FC<Props> = ({
                   </h2>
                   <p className="text-xs text-slate-600 mt-0.5">{storeSettings.businessAddress}</p>
                   <p className="text-xs font-mono text-slate-700 mt-0.5">
-                    GSTIN: <strong>{storeSettings.gstin}</strong>
+                    {storeSettings.gstin?.trim() ? (
+                      <>
+                        GSTIN: <strong>{storeSettings.gstin.trim()}</strong>
+                      </>
+                    ) : (
+                      <strong>Unregistered / Composition (No GSTIN)</strong>
+                    )}
                   </p>
                 </div>
                 <div className="text-right text-xs">

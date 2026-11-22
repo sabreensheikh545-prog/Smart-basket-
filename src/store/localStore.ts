@@ -2332,7 +2332,7 @@ export function getStoreSettingsLocal(): StoreSettings {
     storeName: stored?.storeName?.trim() || DEFAULT_STORE_SETTINGS.storeName,
     supportEmail: stored?.supportEmail?.trim() || DEFAULT_STORE_SETTINGS.supportEmail,
     supportPhone: stored?.supportPhone?.trim() || DEFAULT_STORE_SETTINGS.supportPhone,
-    gstin: stored?.gstin?.trim() || DEFAULT_STORE_SETTINGS.gstin,
+    gstin: typeof stored?.gstin === 'string' ? stored.gstin.trim().toUpperCase() : '',
     businessAddress: stored?.businessAddress?.trim() || DEFAULT_STORE_SETTINGS.businessAddress,
     updatedAt: stored?.updatedAt,
   };
