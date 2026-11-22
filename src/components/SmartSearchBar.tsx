@@ -58,6 +58,7 @@ export const SmartSearchBar: React.FC<Props> = ({
 
   // Voice Search Modal & Live Transcript State
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [isRequestingPermission, setIsRequestingPermission] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [voiceLang, setVoiceLang] = useState<VoiceLang>('en-IN');
   const [liveTranscript, setLiveTranscript] = useState('');
@@ -67,6 +68,8 @@ export const SmartSearchBar: React.FC<Props> = ({
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const liveTranscriptRef = useRef('');
   const committedByResultRef = useRef(false);
+  const voiceSessionIdRef = useRef(0);
+  const micPermissionGrantedRef = useRef(false);
 
   const stopRecognition = useCallback((abort = true) => {
     if (recognitionRef.current) {
@@ -103,7 +106,9 @@ export const SmartSearchBar: React.FC<Props> = ({
   );
 
   const closeVoiceModal = useCallback(() => {
+    voiceSessionIdRef.current += 1;
     stopRecognition(true);
+    setIsRequestingPermission(false);
     setVoiceModalOpen(false);
     setVoiceError('');
     setLiveTranscript('');
@@ -134,6 +139,7 @@ export const SmartSearchBar: React.FC<Props> = ({
 
   useEffect(() => {
     return () => {
+      voiceSessionIdRef.current += 1;
       stopRecognition(true);
     };
   }, [stopRecognition]);
@@ -159,8 +165,104 @@ export const SmartSearchBar: React.FC<Props> = ({
       .slice(0, 6);
   }, [products, categories, cleanQuery]);
 
+  const ensureMicrophonePermission = useCallback(
+    async (lang: VoiceLang): Promise<{ granted: boolean; errorMessage?: string }> => {
+      if (typeof navigator === 'undefined') {
+        return { granted: true };
+      }
+
+      // Check existing permission state if Permissions API supports 'microphone'
+      let queriedState: PermissionState | null = null;
+      if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+        try {
+          const status = await navigator.permissions.query({
+            name: 'microphone' as PermissionName,
+          });
+          queriedState = status.state;
+          if (status.state === 'granted' && micPermissionGrantedRef.current) {
+            return { granted: true };
+          }
+        } catch {
+          // Some Android WebViews / Safari builds do not support querying 'microphone'
+        }
+      }
+
+      // If already verified in this session and not revoked, avoid re-opening the mic stream
+      if (micPermissionGrantedRef.current && queriedState !== 'denied' && queriedState !== 'prompt') {
+        return { granted: true };
+      }
+
+      // Request runtime audio capture permission via MediaDevices API.
+      // On Android Capacitor WebView, this invokes BridgeWebChromeClient.onPermissionRequest,
+      // which smoothly triggers the native Android RECORD_AUDIO runtime permission dialog.
+      if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          // Immediately release hardware mic tracks so SpeechRecognition can claim audio input cleanly
+          stream.getTracks().forEach((track) => {
+            try {
+              track.stop();
+            } catch {
+              // ignore cleanup errors
+            }
+          });
+          micPermissionGrantedRef.current = true;
+          // Brief audio HAL handoff delay on Android devices before starting SpeechRecognition
+          await new Promise((resolve) => window.setTimeout(resolve, 120));
+          return { granted: true };
+        } catch (err) {
+          micPermissionGrantedRef.current = false;
+          const errName = (err as { name?: string })?.name || '';
+
+          if (
+            errName === 'NotAllowedError' ||
+            errName === 'PermissionDeniedError' ||
+            errName === 'SecurityError'
+          ) {
+            return {
+              granted: false,
+              errorMessage:
+                lang === 'hi-IN'
+                  ? 'माइक्रोफ़ोन अनुमति अस्वीकार की गई। कृपया Android App Settings (Smart Basket > Permissions > Microphone) या ब्राउज़र सेटिंग में माइक्रोफ़ोन अनुमति दें और फिर से प्रयास करें।'
+                  : 'Microphone permission was denied. Please allow Microphone access in Android App Settings (Smart Basket > Permissions > Microphone) or browser site settings, then tap Try Again.',
+            };
+          }
+
+          if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+            return {
+              granted: false,
+              errorMessage:
+                lang === 'hi-IN'
+                  ? 'इस डिवाइस पर कोई माइक्रोफ़ोन नहीं मिला। कृपया टाइप करके खोजें।'
+                  : 'No microphone was detected on this device. Connect a mic or type your search.',
+            };
+          }
+
+          if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+            return {
+              granted: false,
+              errorMessage:
+                lang === 'hi-IN'
+                  ? 'माइक्रोफ़ोन किसी अन्य ऐप द्वारा उपयोग किया जा रहा है। कृपया अन्य ऑडियो ऐप बंद करें और फिर से प्रयास करें।'
+                  : 'Microphone is currently in use by another app. Close other audio apps and tap Try Again.',
+            };
+          }
+
+          // For other unexpected mediaDevices errors, allow SpeechRecognition fallback to attempt directly
+          return { granted: true };
+        }
+      }
+
+      return { granted: true };
+    },
+    []
+  );
+
   const startVoiceSession = useCallback(
-    (lang: VoiceLang) => {
+    async (lang: VoiceLang) => {
+      const sessionId = voiceSessionIdRef.current + 1;
+      voiceSessionIdRef.current = sessionId;
+
       stopRecognition(true);
       setVoiceModalOpen(true);
       setVoiceError('');
@@ -178,9 +280,30 @@ export const SmartSearchBar: React.FC<Props> = ({
       if (!SpeechRec) {
         const msg =
           'Voice search is not supported in this browser. Try Chrome, Edge, or Android Chrome, or type your search instead.';
+        setIsRequestingPermission(false);
         setVoiceError(msg);
         setIsListening(false);
         onNotify?.('Voice search is not supported in this browser.', 'info');
+        return;
+      }
+
+      setIsRequestingPermission(true);
+      const permissionResult = await ensureMicrophonePermission(lang);
+
+      // Abort if user closed the modal or started a newer session while permission dialog was open
+      if (voiceSessionIdRef.current !== sessionId) {
+        return;
+      }
+
+      setIsRequestingPermission(false);
+
+      if (!permissionResult.granted) {
+        setIsListening(false);
+        setVoiceError(
+          permissionResult.errorMessage ||
+            'Microphone permission is required for Voice Search. Please allow access and tap Try Again.'
+        );
+        onNotify?.('Microphone permission denied. Allow mic access to use voice search.', 'error');
         return;
       }
 
@@ -192,11 +315,13 @@ export const SmartSearchBar: React.FC<Props> = ({
         recognition.continuous = false;
 
         recognition.onstart = () => {
+          if (voiceSessionIdRef.current !== sessionId) return;
           setIsListening(true);
           setVoiceError('');
         };
 
         recognition.onresult = (event) => {
+          if (voiceSessionIdRef.current !== sessionId) return;
           let combined = '';
           let hasFinal = false;
           for (let i = 0; i < event.results.length; i += 1) {
@@ -221,11 +346,15 @@ export const SmartSearchBar: React.FC<Props> = ({
         };
 
         recognition.onerror = (ev) => {
+          if (voiceSessionIdRef.current !== sessionId) return;
           setIsListening(false);
           const errCode = ev?.error || '';
           if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+            micPermissionGrantedRef.current = false;
             const msg =
-              'Microphone permission was denied. Please allow microphone access in your browser site settings and tap Try Again.';
+              lang === 'hi-IN'
+                ? 'माइक्रोफ़ोन अनुमति अस्वीकार की गई। कृपया Android App Settings या ब्राउज़र सेटिंग में माइक्रोफ़ोन अनुमति दें और फिर से प्रयास करें।'
+                : 'Microphone permission was denied. Please allow Microphone access in Android App Settings or browser site settings and tap Try Again.';
             setVoiceError(msg);
             onNotify?.('Microphone permission denied. Allow mic access to use voice search.', 'error');
           } else if (errCode === 'audio-capture') {
@@ -248,6 +377,7 @@ export const SmartSearchBar: React.FC<Props> = ({
         };
 
         recognition.onend = () => {
+          if (voiceSessionIdRef.current !== sessionId) return;
           setIsListening(false);
           if (!committedByResultRef.current && liveTranscriptRef.current.trim()) {
             const spoken = liveTranscriptRef.current.trim();
@@ -268,21 +398,21 @@ export const SmartSearchBar: React.FC<Props> = ({
         );
       }
     },
-    [stopRecognition, commitSearch, onNotify]
+    [stopRecognition, ensureMicrophonePermission, commitSearch, onNotify]
   );
 
   const handleMicButtonClick = () => {
-    if (voiceModalOpen && isListening) {
+    if (voiceModalOpen && (isListening || isRequestingPermission)) {
       closeVoiceModal();
       return;
     }
-    startVoiceSession(voiceLang);
+    void startVoiceSession(voiceLang);
   };
 
   const handleSwitchVoiceLang = (nextLang: VoiceLang) => {
     setVoiceLang(nextLang);
     if (voiceModalOpen) {
-      startVoiceSession(nextLang);
+      void startVoiceSession(nextLang);
     }
   };
 
@@ -322,13 +452,15 @@ export const SmartSearchBar: React.FC<Props> = ({
             setOpen(true);
           }}
           placeholder={
-            isListening
+            isRequestingPermission
+              ? 'Requesting microphone permission...'
+              : isListening
               ? 'Listening... speak product name'
               : 'Search for products, brands and more'
           }
           className={`w-full h-10 rounded-md bg-white text-sm text-slate-900 placeholder-slate-400 focus:outline-none shadow-xs ${
             isMobile ? 'pl-9 pr-[80px]' : 'pl-4 pr-[88px]'
-          } ${isListening ? 'ring-2 ring-[#FFE500]' : ''}`}
+          } ${isListening || isRequestingPermission ? 'ring-2 ring-[#FFE500]' : ''}`}
         />
 
         <div className="absolute right-1 z-10 flex items-center gap-0.5">
@@ -587,7 +719,7 @@ export const SmartSearchBar: React.FC<Props> = ({
 
                 {/* Animated Microphone Pulse Visual */}
                 <div className="relative flex items-center justify-center my-2">
-                  {isListening && (
+                  {(isListening || isRequestingPermission) && (
                     <>
                       <span className="absolute w-24 h-24 rounded-full bg-[#2874F0]/15 animate-ping" />
                       <span className="absolute w-20 h-20 rounded-full bg-[#2874F0]/20 animate-pulse" />
@@ -595,12 +727,21 @@ export const SmartSearchBar: React.FC<Props> = ({
                   )}
                   <button
                     type="button"
+                    disabled={isRequestingPermission}
                     onClick={() =>
-                      isListening ? stopRecognition(false) : startVoiceSession(voiceLang)
+                      isListening ? stopRecognition(false) : void startVoiceSession(voiceLang)
                     }
-                    aria-label={isListening ? 'Stop listening' : 'Start listening'}
-                    className={`relative z-10 w-16 h-16 rounded-full flex items-center justify-center shadow-lg transition active:scale-95 ${
-                      isListening
+                    aria-label={
+                      isRequestingPermission
+                        ? 'Requesting microphone permission'
+                        : isListening
+                        ? 'Stop listening'
+                        : 'Start listening'
+                    }
+                    className={`relative z-10 w-16 h-16 rounded-full flex items-center justify-center shadow-lg transition active:scale-95 disabled:opacity-80 disabled:cursor-wait ${
+                      isRequestingPermission
+                        ? 'bg-[#2874F0] text-white'
+                        : isListening
                         ? 'bg-rose-600 text-white hover:bg-rose-700'
                         : voiceError
                         ? 'bg-slate-200 text-slate-600 hover:bg-slate-300'
@@ -609,7 +750,11 @@ export const SmartSearchBar: React.FC<Props> = ({
                   >
                     <i
                       className={`fa-solid ${
-                        isListening ? 'fa-microphone-lines' : 'fa-microphone'
+                        isRequestingPermission
+                          ? 'fa-spinner fa-spin'
+                          : isListening
+                          ? 'fa-microphone-lines'
+                          : 'fa-microphone'
                       } text-2xl`}
                     ></i>
                   </button>
@@ -618,7 +763,11 @@ export const SmartSearchBar: React.FC<Props> = ({
                 {/* Status & Live Spoken Transcript */}
                 <div className="space-y-1.5 w-full">
                   <p className="text-sm font-extrabold text-slate-900">
-                    {isListening
+                    {isRequestingPermission
+                      ? voiceLang === 'hi-IN'
+                        ? 'माइक्रोफ़ोन अनुमति ली जा रही है...'
+                        : 'Requesting microphone access...'
+                      : isListening
                       ? voiceLang === 'hi-IN'
                         ? 'सुन रहे हैं... उत्पाद का नाम बोलें'
                         : 'Listening...'
@@ -627,7 +776,13 @@ export const SmartSearchBar: React.FC<Props> = ({
                       : 'Tap the mic to speak'}
                   </p>
 
-                  {liveTranscript ? (
+                  {isRequestingPermission ? (
+                    <p className="text-xs text-slate-500 leading-relaxed">
+                      {voiceLang === 'hi-IN'
+                        ? 'वॉइस सर्च शुरू करने के लिए कृपया माइक्रोफ़ोन अनुमति (Allow) दें।'
+                        : 'Please tap Allow on the microphone permission prompt to start Voice Search.'}
+                    </p>
+                  ) : liveTranscript ? (
                     <div className="mt-2 px-3.5 py-2.5 rounded-xl bg-blue-50 border border-blue-200 text-sm font-bold text-[#1e40af] break-words">
                       &ldquo;{liveTranscript}&rdquo;
                     </div>
@@ -646,7 +801,15 @@ export const SmartSearchBar: React.FC<Props> = ({
 
                 {/* Footer Controls */}
                 <div className="w-full pt-1 flex items-center gap-2">
-                  {liveTranscript.trim() ? (
+                  {isRequestingPermission ? (
+                    <button
+                      type="button"
+                      disabled
+                      className="flex-1 h-10 rounded-lg bg-slate-200 text-slate-500 text-xs font-extrabold cursor-wait"
+                    >
+                      Waiting for Permission...
+                    </button>
+                  ) : liveTranscript.trim() ? (
                     <button
                       type="button"
                       onClick={handleCommitSpokenNow}
@@ -657,7 +820,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                   ) : !isListening ? (
                     <button
                       type="button"
-                      onClick={() => startVoiceSession(voiceLang)}
+                      onClick={() => void startVoiceSession(voiceLang)}
                       className="flex-1 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition"
                     >
                       Try Again

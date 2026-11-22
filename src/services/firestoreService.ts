@@ -216,6 +216,121 @@ function mapProductDoc(id: string, data: Record<string, unknown>): Product {
   };
 }
 
+function toIsoTimestampString(value: unknown): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed) return trimmed;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const ms = value < 1e12 ? value * 1000 : value;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return value.toISOString();
+  }
+  if (value && typeof value === 'object') {
+    const ts = value as { toDate?: () => Date; seconds?: number; nanoseconds?: number };
+    if (typeof ts.toDate === 'function') {
+      try {
+        const d = ts.toDate();
+        if (d && !Number.isNaN(d.getTime())) return d.toISOString();
+      } catch {
+        // ignore invalid Timestamp
+      }
+    }
+    if (typeof ts.seconds === 'number' && Number.isFinite(ts.seconds)) {
+      const ms = ts.seconds * 1000 + Math.floor(Number(ts.nanoseconds || 0) / 1e6);
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    }
+  }
+  return new Date().toISOString();
+}
+
+export function getOrderCreatedTimeMs(order: Pick<Order, 'createdAt' | 'created_at'>): number {
+  const raw = order.createdAt || order.created_at;
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function normalizePhoneTail(phone?: string | null): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+export interface CustomerOrderMatcher {
+  uid?: string | null;
+  numericId?: number | null;
+  email?: string | null;
+  phoneNumber?: string | null;
+  phone?: string | null;
+}
+
+export function doesOrderMatchUser(order: Order, user: CustomerOrderMatcher): boolean {
+  const uid = String(user.uid || '').trim();
+  const numericId = typeof user.numericId === 'number' && Number.isFinite(user.numericId) ? user.numericId : null;
+  const userEmail = String(user.email || '').trim().toLowerCase();
+  const userPhones = Array.from(
+    new Set(
+      [user.phoneNumber, user.phone]
+        .map((p) => String(p || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const userPhoneTails = Array.from(
+    new Set(userPhones.map((p) => normalizePhoneTail(p)).filter((d) => d.length >= 10))
+  );
+
+  const orderUserId = String(order.userId || '').trim();
+  const orderRawUserId =
+    order.raw_user_id !== undefined && order.raw_user_id !== null
+      ? String(order.raw_user_id).trim()
+      : String(order.user_id ?? '').trim();
+
+  if (uid) {
+    if (orderUserId === uid || orderRawUserId === uid) {
+      return true;
+    }
+  }
+
+  if (numericId !== null) {
+    if (
+      order.user_id === numericId ||
+      orderUserId === String(numericId) ||
+      orderRawUserId === String(numericId)
+    ) {
+      return true;
+    }
+  }
+
+  if (userEmail) {
+    const orderCustomerEmail = String(order.customerEmail || '').trim().toLowerCase();
+    const orderEmail = String(order.email || '').trim().toLowerCase();
+    if (
+      (orderCustomerEmail && orderCustomerEmail === userEmail) ||
+      (orderEmail && orderEmail === userEmail)
+    ) {
+      return true;
+    }
+  }
+
+  const orderPhone = String(order.phone || '').trim();
+  if (orderPhone && userPhones.length > 0) {
+    if (userPhones.includes(orderPhone)) {
+      return true;
+    }
+    const orderPhoneTail = normalizePhoneTail(orderPhone);
+    if (orderPhoneTail.length >= 10 && userPhoneTails.includes(orderPhoneTail)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
   const rawItems = Array.isArray(data.items) ? data.items : [];
   const orderNumericId = typeof data.id === 'number' ? data.id : stableNumericId(id);
@@ -241,7 +356,7 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
   });
 
   const totalAmount = Number(data.total_amount ?? data.total ?? 0);
-  const rawStatus = String(data.status || 'Confirmed');
+  const rawStatus = String(data.status || 'Confirmed').trim();
   const validStatuses: OrderStatus[] = [
     'Placed',
     'Confirmed',
@@ -255,9 +370,12 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     'Refunded',
     'Cancelled',
   ];
-  const validStatus: OrderStatus = validStatuses.includes(rawStatus as OrderStatus)
-    ? (rawStatus as OrderStatus)
-    : 'Confirmed';
+  const lowerRawStatus = rawStatus.toLowerCase();
+  const matchedStatus =
+    lowerRawStatus === 'canceled'
+      ? 'Cancelled'
+      : validStatuses.find((s) => s.toLowerCase() === lowerRawStatus);
+  const validStatus: OrderStatus = matchedStatus || 'Confirmed';
 
   const sellerIds = Array.isArray(data.sellerIds)
     ? data.sellerIds.filter((v): v is string => typeof v === 'string')
@@ -266,14 +384,34 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     ? data.sellerEmails.filter((v): v is string => typeof v === 'string').map((e) => e.trim().toLowerCase())
     : undefined;
 
+  const rawUserIdField =
+    typeof data.user_id === 'string' || typeof data.user_id === 'number' ? data.user_id : undefined;
+  const stringUserId =
+    typeof data.userId === 'string' && data.userId.trim()
+      ? data.userId.trim()
+      : typeof data.user_id === 'string' && data.user_id.trim()
+      ? data.user_id.trim()
+      : undefined;
+  const rawCustomerEmail =
+    typeof data.customerEmail === 'string' && data.customerEmail.trim()
+      ? data.customerEmail.trim().toLowerCase()
+      : undefined;
+  const rawEmail =
+    typeof data.email === 'string' && data.email.trim()
+      ? data.email.trim().toLowerCase()
+      : rawCustomerEmail;
+  const resolvedCreatedIso = toIsoTimestampString(data.createdAt ?? data.created_at);
+
   return {
     id: orderNumericId,
     docId: id,
-    user_id: typeof data.user_id === 'number' ? data.user_id : stableNumericId(String(data.userId || '1')),
-    userId: typeof data.userId === 'string' ? data.userId : undefined,
+    user_id: typeof data.user_id === 'number' ? data.user_id : stableNumericId(String(stringUserId || '1')),
+    raw_user_id: rawUserIdField,
+    userId: stringUserId,
     name: String(data.name || data.customerName || 'Customer'),
-    phone: String(data.phone || ''),
-    email: typeof data.email === 'string' ? data.email : undefined,
+    phone: String(data.phone || data.customerPhone || data.phoneNumber || ''),
+    email: rawEmail,
+    customerEmail: rawCustomerEmail || rawEmail,
     address: String(data.address || ''),
     total_amount: totalAmount,
     total: totalAmount,
@@ -330,7 +468,8 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     cancelledAt: typeof data.cancelledAt === 'string' ? data.cancelledAt : undefined,
     packedAt: typeof data.packedAt === 'string' ? data.packedAt : undefined,
     shippedAt: typeof data.shippedAt === 'string' ? data.shippedAt : undefined,
-    created_at: String(data.created_at || data.createdAt || new Date().toISOString()),
+    created_at: resolvedCreatedIso,
+    createdAt: resolvedCreatedIso,
     items,
     sellerIds,
     sellerEmails,
@@ -1216,6 +1355,7 @@ export async function placeOrderFirestore(payload: {
       customerName: payload.name.trim(),
       phone: payload.phone.trim(),
       email: payload.email.trim().toLowerCase(),
+      customerEmail: payload.email.trim().toLowerCase(),
       address: payload.address.trim(),
       pincode,
       fulfilledWarehouseId: matchedHub.id,
@@ -1424,23 +1564,157 @@ export async function placeOrderFirestore(payload: {
 }
 
 export function subscribeCustomerOrdersFirestore(
-  userId: string,
+  userMatcher: string | CustomerOrderMatcher,
   onData: (orders: Order[]) => void,
   onError?: (message: string) => void
 ): () => void {
-  const q = query(collection(db, 'orders'), where('userId', '==', userId));
-  return onSnapshot(
-    q,
+  const matcher: CustomerOrderMatcher =
+    typeof userMatcher === 'string' ? { uid: userMatcher } : userMatcher;
+
+  const uid = String(matcher.uid || '').trim();
+  const numericId =
+    typeof matcher.numericId === 'number' && Number.isFinite(matcher.numericId)
+      ? matcher.numericId
+      : null;
+  const cleanEmail = String(matcher.email || '').trim().toLowerCase();
+  const rawPhones = Array.from(
+    new Set(
+      [matcher.phoneNumber, matcher.phone]
+        .map((p) => String(p || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const phoneVariants = Array.from(
+    new Set(
+      rawPhones.flatMap((p) => {
+        const tail = normalizePhoneTail(p);
+        return tail.length === 10 ? [p, tail, `+91${tail}`] : [p];
+      })
+    )
+  );
+
+  let disposed = false;
+  let fallbackUnsubs: Array<() => void> = [];
+
+  const emitFilteredSorted = (rawOrders: Order[]) => {
+    const deduped = new Map<string, Order>();
+    rawOrders.forEach((order) => {
+      const key = order.docId || String(order.id);
+      deduped.set(key, order);
+    });
+    const matched = Array.from(deduped.values())
+      .filter((order) => doesOrderMatchUser(order, matcher))
+      .sort((a, b) => getOrderCreatedTimeMs(b) - getOrderCreatedTimeMs(a));
+    onData(matched);
+  };
+
+  // Fallback when Firestore security rules restrict unfiltered collection scans for non-admin customers:
+  // runs single-field equality queries (all WITHOUT server-side orderBy, so zero composite indexes are needed)
+  // and merges/filters/sorts on the client side.
+  const startScopedFallbackQueries = (primaryError: unknown) => {
+    if (disposed) return;
+
+    const scopedQueries: Array<{ key: string; q: ReturnType<typeof query> }> = [];
+    if (uid) {
+      scopedQueries.push({ key: 'userId', q: query(collection(db, 'orders'), where('userId', '==', uid)) });
+      scopedQueries.push({ key: 'user_id_uid', q: query(collection(db, 'orders'), where('user_id', '==', uid)) });
+    }
+    if (numericId !== null) {
+      scopedQueries.push({
+        key: 'user_id_num',
+        q: query(collection(db, 'orders'), where('user_id', '==', numericId)),
+      });
+    }
+    if (cleanEmail) {
+      scopedQueries.push({
+        key: 'customerEmail',
+        q: query(collection(db, 'orders'), where('customerEmail', '==', cleanEmail)),
+      });
+      scopedQueries.push({
+        key: 'email',
+        q: query(collection(db, 'orders'), where('email', '==', cleanEmail)),
+      });
+    }
+    phoneVariants.forEach((ph, idx) => {
+      scopedQueries.push({
+        key: `phone_${idx}`,
+        q: query(collection(db, 'orders'), where('phone', '==', ph)),
+      });
+    });
+
+    if (scopedQueries.length === 0) {
+      onData([]);
+      onError?.(getFirestoreErrorMessage(primaryError));
+      return;
+    }
+
+    const bucketByKey = new Map<string, Order[]>();
+    let succeededCount = 0;
+    let failedCount = 0;
+    let lastError: unknown = primaryError;
+
+    const flushBuckets = () => {
+      const combined: Order[] = [];
+      bucketByKey.forEach((items) => combined.push(...items));
+      emitFilteredSorted(combined);
+    };
+
+    fallbackUnsubs = scopedQueries.map(({ key, q }) =>
+      onSnapshot(
+        q,
+        (snapshot) => {
+          if (disposed) return;
+          succeededCount += 1;
+          const mapped = snapshot.docs.map((d) =>
+            mapOrderDoc(d.id, d.data() as Record<string, unknown>)
+          );
+          bucketByKey.set(key, mapped);
+          flushBuckets();
+        },
+        (err) => {
+          if (disposed) return;
+          failedCount += 1;
+          lastError = err;
+          if (failedCount >= scopedQueries.length && succeededCount === 0) {
+            onError?.(getFirestoreErrorMessage(lastError));
+          }
+        }
+      )
+    );
+  };
+
+  // Primary query: subscribe to the Firestore `orders` collection directly without any server-side `orderBy`
+  // so it never fails due to a missing Firestore composite index, then filter & sort on the client side.
+  const unsubPrimary = onSnapshot(
+    collection(db, 'orders'),
     (snapshot) => {
-      const list = snapshot.docs
-        .map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-      onData(list);
+      if (disposed) return;
+      const list = snapshot.docs.map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>));
+      emitFilteredSorted(list);
     },
     (err) => {
+      if (disposed) return;
+      const code = (err as { code?: string } | null)?.code || '';
+      if (code === 'permission-denied' || code === 'firestore/permission-denied') {
+        startScopedFallbackQueries(err);
+        return;
+      }
       onError?.(getFirestoreErrorMessage(err));
     }
   );
+
+  return () => {
+    disposed = true;
+    unsubPrimary();
+    fallbackUnsubs.forEach((u) => {
+      try {
+        u();
+      } catch {
+        // ignore unsubscribe cleanup errors
+      }
+    });
+    fallbackUnsubs = [];
+  };
 }
 
 export function subscribeAllOrdersFirestore(
@@ -1452,7 +1726,7 @@ export function subscribeAllOrdersFirestore(
     (snapshot) => {
       const list = snapshot.docs
         .map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        .sort((a, b) => getOrderCreatedTimeMs(b) - getOrderCreatedTimeMs(a));
       cacheOrdersLocal(list);
       onData(list);
     },

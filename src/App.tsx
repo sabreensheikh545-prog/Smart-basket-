@@ -42,7 +42,9 @@ import {
   authenticateDeliveryBoyFirestore,
   cancelOrderFirestore,
   checkUserBlockedFirestore,
+  doesOrderMatchUser,
   ensureUserReferralCodeFirestore,
+  getOrderCreatedTimeMs,
   incrementPromoCodeUsageFirestore,
   placeOrderFirestore,
   recordPaymentAuditLogFirestore,
@@ -617,6 +619,11 @@ export default function App() {
   // Real-time Firestore sync for signed-in customer's cart, wishlist, saved addresses, orders, tickets & Admin RBAC role
   const activeCustomerUid = currentUser?.uid || auth.currentUser?.uid || '';
   const activeCustomerEmail = currentUser?.email || auth.currentUser?.email || '';
+  const activeCustomerPhoneNumber =
+    auth.currentUser?.phoneNumber || currentUser?.phoneNumber || currentUser?.phone || '';
+  const activeCustomerPhone = currentUser?.phone || auth.currentUser?.phoneNumber || '';
+  const activeCustomerNumericId = currentUser?.id ?? null;
+
   useEffect(() => {
     const unsubAdminRole = subscribeAdminStatusFirestore(
       activeCustomerUid || undefined,
@@ -655,28 +662,45 @@ export default function App() {
       setNotifications(notifs);
     });
 
+    const hasUserIdentity = Boolean(
+      activeCustomerUid || activeCustomerEmail || activeCustomerPhoneNumber || activeCustomerPhone
+    );
+
+    const unsubOrders = hasUserIdentity
+      ? subscribeCustomerOrdersFirestore(
+          {
+            uid: activeCustomerUid,
+            numericId: activeCustomerNumericId,
+            email: activeCustomerEmail,
+            phoneNumber: activeCustomerPhoneNumber,
+            phone: activeCustomerPhone,
+          },
+          (list) => {
+            setOrders(list);
+          },
+          (errMsg) => {
+            showModal({ title: 'Orders Sync Notice', message: errMsg, type: 'error' });
+          }
+        )
+      : (() => {
+          setOrders([]);
+          return () => {};
+        })();
+
     if (!activeCustomerUid) {
-      setOrders([]);
       setCustomerTickets([]);
       setWalletTransactions([]);
       setPriceAlerts([]);
       return () => {
         unsubAdminRole();
         unsubCart();
+        unsubOrders();
         unsubWishlist();
         unsubAddresses();
         unsubNotifications();
       };
     }
-    const unsubOrders = subscribeCustomerOrdersFirestore(
-      activeCustomerUid,
-      (list) => {
-        setOrders(list);
-      },
-      (errMsg) => {
-        showModal({ title: 'Orders Sync Notice', message: errMsg, type: 'error' });
-      }
-    );
+
     const unsubTickets = subscribeCustomerSupportTicketsFirestore(activeCustomerUid, (tickets) => {
       setCustomerTickets(tickets);
     });
@@ -697,7 +721,14 @@ export default function App() {
       unsubWishlist();
       unsubAddresses();
     };
-  }, [activeCustomerUid, activeCustomerEmail, showModal]);
+  }, [
+    activeCustomerUid,
+    activeCustomerEmail,
+    activeCustomerPhoneNumber,
+    activeCustomerPhone,
+    activeCustomerNumericId,
+    showModal,
+  ]);
 
   // Live Firestore products & Admin-controlled banner sync handle Home Screen state (no fake auto-sliding ads)
 
@@ -1636,12 +1667,18 @@ export default function App() {
   );
 
   const userOrders = useMemo(() => {
-    if (!currentUser) return [];
-    return orders.filter(
-      (o) =>
-        (o.userId && (o.userId === currentUser.uid || o.userId === String(currentUser.id))) ||
-        o.user_id === currentUser.id
-    );
+    if (!currentUser && !auth.currentUser) return [];
+    const matcher = {
+      uid: currentUser?.uid || auth.currentUser?.uid || '',
+      numericId: currentUser?.id ?? null,
+      email: currentUser?.email || auth.currentUser?.email || '',
+      phoneNumber:
+        auth.currentUser?.phoneNumber || currentUser?.phoneNumber || currentUser?.phone || '',
+      phone: currentUser?.phone || auth.currentUser?.phoneNumber || '',
+    };
+    return orders
+      .filter((o) => doesOrderMatchUser(o, matcher))
+      .sort((a, b) => getOrderCreatedTimeMs(b) - getOrderCreatedTimeMs(a));
   }, [orders, currentUser]);
 
   const findDeliveredOrderForProduct = useCallback(
@@ -1657,18 +1694,17 @@ export default function App() {
     [userOrders]
   );
 
+  const isHistoryOrderStatus = (status?: string) => {
+    const normalized = String(status || '').trim().toLowerCase();
+    return normalized === 'delivered' || normalized === 'cancelled' || normalized === 'canceled';
+  };
+
   const activeOrders = useMemo(
-    () =>
-      userOrders.filter((o) =>
-        ['Placed', 'Confirmed', 'Packed', 'Shipped', 'Dispatched', 'Out for Delivery'].includes(o.status)
-      ),
+    () => userOrders.filter((o) => !isHistoryOrderStatus(o.status)),
     [userOrders]
   );
   const historyOrders = useMemo(
-    () =>
-      userOrders.filter((o) =>
-        ['Delivered', 'Return Requested', 'Return Approved', 'Refunded', 'Cancelled'].includes(o.status)
-      ),
+    () => userOrders.filter((o) => isHistoryOrderStatus(o.status)),
     [userOrders]
   );
 
@@ -2256,7 +2292,16 @@ export default function App() {
               verificationMessage: 'Cash on Delivery order confirmed.',
             });
           }
-          setConfirmedOrder(res.order);
+          const placedOrder = res.order;
+          setOrders((prev) => {
+            const exists = prev.some(
+              (o) =>
+                (placedOrder.docId && o.docId === placedOrder.docId) ||
+                o.id === placedOrder.id
+            );
+            return exists ? prev : [placedOrder, ...prev];
+          });
+          setConfirmedOrder(placedOrder);
           setPage('order_confirmed');
           window.scrollTo({ top: 0, behavior: 'smooth' });
         } else {

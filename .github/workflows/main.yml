@@ -39,9 +39,56 @@ jobs:
             "webDir": "dist"
           }
           EOF
-          npx cap add android
-          sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />|' android/app/src/main/AndroidManifest.xml
-          
+          if [ ! -f android/gradlew ]; then
+            rm -rf android
+            npx cap add android
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifestPath, "utf8");
+
+            const requiredPermissions = [
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS"
+            ];
+
+            const missingPermLines = requiredPermissions
+              .filter((perm) => !xml.includes(perm))
+              .map((perm) => `    <uses-permission android:name="${perm}" />`);
+
+            if (missingPermLines.length > 0) {
+              const internetTag = `<uses-permission android:name="android.permission.INTERNET" />`;
+              if (xml.includes(internetTag)) {
+                xml = xml.replace(internetTag, `${internetTag}\n${missingPermLines.join("\n")}`);
+              } else {
+                xml = xml.replace("</manifest>", `${missingPermLines.join("\n")}\n</manifest>`);
+              }
+            }
+
+            if (!xml.includes("android.hardware.microphone")) {
+              xml = xml.replace(
+                "</manifest>",
+                `    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n</manifest>`
+              );
+            }
+
+            if (!xml.includes("android.speech.RecognitionService")) {
+              xml = xml.replace(
+                "</manifest>",
+                `    <queries>\n        <intent>\n            <action android:name="android.speech.RecognitionService" />\n        </intent>\n    </queries>\n</manifest>`
+              );
+            }
+
+            fs.writeFileSync(manifestPath, xml, "utf8");
+          '
+
+          grep -q 'android.permission.RECORD_AUDIO' android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.MODIFY_AUDIO_SETTINGS' android/app/src/main/AndroidManifest.xml
+
           npm install @capacitor/assets --save-dev --legacy-peer-deps
           npx capacitor-assets generate --android
           npx cap sync

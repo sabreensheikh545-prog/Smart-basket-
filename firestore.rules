@@ -115,6 +115,13 @@ service cloud.firestore {
         isApprovedRider() ||
         (isSignedIn() && (
           resource.data.userId == request.auth.uid ||
+          resource.data.user_id == request.auth.uid ||
+          (request.auth.token.email != null && (
+            resource.data.email == request.auth.token.email ||
+            resource.data.customerEmail == request.auth.token.email
+          )) ||
+          (request.auth.token.phone_number != null &&
+            resource.data.phone == request.auth.token.phone_number) ||
           (isApprovedSeller() && resource.data.sellerIds.hasAny([request.auth.uid]))
         ));
       allow create: if isSignedIn() &&

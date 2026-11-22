@@ -219,6 +219,7 @@ export interface User {
   docId?: string;
   name: string;
   phone: string;
+  phoneNumber?: string;
   email: string;
   address: string;
   status: 'active' | 'blocked';
@@ -740,10 +741,12 @@ export interface Order {
   id: number;
   docId?: string;
   user_id: number;
+  raw_user_id?: string | number;
   userId?: string;
   name: string;
   phone: string;
   email?: string;
+  customerEmail?: string;
   address: string;
   total_amount: number;
   total?: number;
@@ -782,6 +785,7 @@ export interface Order {
   packedAt?: string;
   shippedAt?: string;
   created_at: string;
+  createdAt?: string;
   items: OrderItem[];
   sellerIds?: string[];
   sellerEmails?: string[];
