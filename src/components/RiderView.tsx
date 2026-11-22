@@ -3,29 +3,38 @@ import {
   AlertCircle,
   ArrowLeft,
   BadgeCheck,
+  Banknote,
   Bike,
+  CalendarDays,
   Camera,
   CheckCircle2,
   Clock,
   CreditCard,
   FileCheck2,
+  History,
   IdCard,
   IndianRupee,
   KeyRound,
   LocateFixed,
   LogOut,
+  Mail,
   MapPin,
   Navigation,
   Package,
   Phone,
+  Power,
   RefreshCw,
   ShieldCheck,
+  TrendingUp,
   Truck,
   UserPlus,
   Wallet,
   X,
 } from 'lucide-react';
+import { signInWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
+import { auth, getFirebaseAuthErrorMessage, googleProvider } from '../firebase';
 import {
+  DEFAULT_RIDER_PER_ORDER_PAYOUT,
   DeliveryBoy,
   Order,
   extractPincodeFromAddress,
@@ -34,11 +43,13 @@ import {
 } from '../types';
 import {
   authenticateDeliveryBoyFirestore,
+  authenticateRiderWithFirebaseFirestore,
   markOrderOutForDeliveryFirestore,
   submitRiderKycApplicationFirestore,
   subscribeDeliveryBoysFirestore,
   subscribeRiderOrdersFirestore,
   updateOrderRiderLocationFirestore,
+  updateRiderDutyStatusFirestore,
   verifyAndDeliverOrderFirestore,
 } from '../services/firestoreService';
 import { setStoredCurrentRider } from '../store/localStore';
@@ -130,8 +141,14 @@ export const RiderView: React.FC<RiderViewProps> = ({
 }) => {
   // Unauthenticated view switcher ('login' | 'register')
   const [authTab, setAuthTab] = useState<'login' | 'register'>(initialView);
+  const [loginMethod, setLoginMethod] = useState<'firebase' | 'pin'>('firebase');
 
-  // Login form state
+  // Firebase Auth rider login state
+  const [fbEmail, setFbEmail] = useState(() => auth.currentUser?.email || '');
+  const [fbPassword, setFbPassword] = useState('');
+  const [fbSigningIn, setFbSigningIn] = useState(false);
+
+  // PIN / Rider ID login form state
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
@@ -167,11 +184,13 @@ export const RiderView: React.FC<RiderViewProps> = ({
   // Authenticated Rider dashboard state
   const [liveRiderProfile, setLiveRiderProfile] = useState<DeliveryBoy | null>(rider);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [activeTab, setActiveTab] = useState<'active' | 'completed'>('active');
+  const [activeTab, setActiveTab] = useState<'active' | 'history' | 'earnings'>('active');
+  const [togglingDuty, setTogglingDuty] = useState(false);
   const [busyOrderId, setBusyOrderId] = useState<number | null>(null);
   const [gpsBusyOrderId, setGpsBusyOrderId] = useState<number | null>(null);
   const [otpModalOrder, setOtpModalOrder] = useState<Order | null>(null);
   const [otpInput, setOtpInput] = useState('');
+  const [codCashConfirmed, setCodCashConfirmed] = useState(false);
   const [otpError, setOtpError] = useState('');
   const [verifyingOtp, setVerifyingOtp] = useState(false);
 
@@ -246,6 +265,46 @@ export const RiderView: React.FC<RiderViewProps> = ({
   );
 
   const effectiveRider = liveRiderProfile || rider;
+  const perOrderPayout = effectiveRider?.perOrderPayout || DEFAULT_RIDER_PER_ORDER_PAYOUT;
+
+  const earningsSummary = useMemo(() => {
+    const todayKey = new Date().toISOString().slice(0, 10);
+    let totalEarnings = 0;
+    let todayDeliveries = 0;
+    let todayEarnings = 0;
+    let totalCodOrdersDelivered = 0;
+    let totalPrepaidOrdersDelivered = 0;
+    let totalCodValueDelivered = 0;
+
+    completedDeliveries.forEach((ord) => {
+      const payout = Number(ord.riderPayoutAmount || perOrderPayout);
+      totalEarnings += payout;
+      const deliveredDateStr = (ord.deliveredAt || ord.created_at || '').slice(0, 10);
+      if (deliveredDateStr === todayKey) {
+        todayDeliveries += 1;
+        todayEarnings += payout;
+      }
+      if (isOnlinePaidOrder(ord)) {
+        totalPrepaidOrdersDelivered += 1;
+      } else {
+        totalCodOrdersDelivered += 1;
+        totalCodValueDelivered += Math.max(0, Number(ord.total_amount ?? ord.total ?? 0));
+      }
+    });
+
+    return {
+      totalDeliveries: completedDeliveries.length,
+      todayDeliveries,
+      perOrderPayout,
+      netEarnings: Math.round(totalEarnings * 100) / 100,
+      todayEarnings: Math.round(todayEarnings * 100) / 100,
+      totalCodOrdersDelivered,
+      totalPrepaidOrdersDelivered,
+      totalCodValueDelivered: Math.round(totalCodValueDelivered * 100) / 100,
+      codCashInHand: Math.max(0, Math.round(Number(effectiveRider?.codCashInHand || 0) * 100) / 100),
+      totalCodSettled: Math.max(0, Math.round(Number(effectiveRider?.totalCodSettled || 0) * 100) / 100),
+    };
+  }, [completedDeliveries, perOrderPayout, effectiveRider]);
 
   const handlePhotoUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
@@ -277,6 +336,97 @@ export const RiderView: React.FC<RiderViewProps> = ({
     setStoredCurrentRider(res.rider);
     onRiderAuthenticated(res.rider);
     showToast(res.message, 'success');
+  };
+
+  const verifyFirebaseRiderSession = async (
+    uid: string,
+    email: string,
+    displayName?: string | null
+  ) => {
+    const res = await authenticateRiderWithFirebaseFirestore({
+      uid,
+      email,
+      displayName: displayName || undefined,
+    });
+    if (!res.success || !res.rider) {
+      setLoginFeedback({ text: res.message, pendingKyc: res.pendingKyc });
+      showToast(res.message, res.pendingKyc ? 'info' : 'error');
+      return;
+    }
+    setStoredCurrentRider(res.rider);
+    onRiderAuthenticated(res.rider);
+    showToast(res.message, 'success');
+  };
+
+  const handleFirebaseEmailRiderLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginFeedback(null);
+    const cleanEmail = fbEmail.trim();
+    if (!cleanEmail || !fbPassword) {
+      setLoginFeedback({ text: 'Enter your Firebase email and password.' });
+      return;
+    }
+    setFbSigningIn(true);
+    try {
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, fbPassword);
+      await verifyFirebaseRiderSession(
+        cred.user.uid,
+        cred.user.email || cleanEmail,
+        cred.user.displayName
+      );
+    } catch (err) {
+      const msg = getFirebaseAuthErrorMessage(err);
+      setLoginFeedback({ text: msg });
+      showToast(msg, 'error');
+    } finally {
+      setFbSigningIn(false);
+    }
+  };
+
+  const handleFirebaseGoogleRiderLogin = async () => {
+    setLoginFeedback(null);
+    setFbSigningIn(true);
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      await verifyFirebaseRiderSession(
+        cred.user.uid,
+        cred.user.email || '',
+        cred.user.displayName
+      );
+    } catch (err) {
+      const msg = getFirebaseAuthErrorMessage(err);
+      setLoginFeedback({ text: msg });
+      showToast(msg, 'error');
+    } finally {
+      setFbSigningIn(false);
+    }
+  };
+
+  const handleContinueCurrentFirebaseUser = async () => {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.email) return;
+    setLoginFeedback(null);
+    setFbSigningIn(true);
+    try {
+      await verifyFirebaseRiderSession(fbUser.uid, fbUser.email, fbUser.displayName);
+    } finally {
+      setFbSigningIn(false);
+    }
+  };
+
+  const handleToggleDutyStatus = async () => {
+    if (!effectiveRider || togglingDuty) return;
+    const nextOnline = !(effectiveRider.isOnline ?? true);
+    setTogglingDuty(true);
+    const res = await updateRiderDutyStatusFirestore(effectiveRider, nextOnline);
+    setTogglingDuty(false);
+    if (res.success && res.rider) {
+      setLiveRiderProfile(res.rider);
+      onRiderAuthenticated(res.rider);
+      showToast(res.message, nextOnline ? 'success' : 'info');
+    } else {
+      showToast(res.message, 'error');
+    }
   };
 
   const cleanRegPhone = regPhone.replace(/\D/g, '').slice(0, 10);
@@ -407,15 +557,23 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const openOtpModal = (order: Order) => {
     setOtpModalOrder(order);
     setOtpInput('');
+    setCodCashConfirmed(isOnlinePaidOrder(order));
     setOtpError('');
   };
 
   const handleVerifyDeliveryOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!otpModalOrder) return;
+    const isCodOrder = !isOnlinePaidOrder(otpModalOrder);
+    if (isCodOrder && !codCashConfirmed) {
+      setOtpError('Please confirm that you have collected the COD cash from the customer.');
+      return;
+    }
     setOtpError('');
     setVerifyingOtp(true);
-    const res = await verifyAndDeliverOrderFirestore(otpModalOrder, otpInput, effectiveRider);
+    const res = await verifyAndDeliverOrderFirestore(otpModalOrder, otpInput, effectiveRider, {
+      codConfirmed: isCodOrder ? codCashConfirmed : true,
+    });
     setVerifyingOtp(false);
     if (!res.success) {
       setOtpError(res.message);
@@ -424,6 +582,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
     showToast(res.message, 'success');
     setOtpModalOrder(null);
     setOtpInput('');
+    setCodCashConfirmed(false);
   };
 
   // ===========================================================================
@@ -489,11 +648,45 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 </div>
                 <h1 className="text-xl font-extrabold tracking-tight">Delivery Partner Login</h1>
                 <p className="text-xs text-blue-100 mt-1">
-                  Sign in with your Mobile Number, Rider ID, or Email and 4-digit Login PIN.
+                  Sign in with your approved Firebase Delivery account or Phone / Rider ID &amp; 4-digit PIN.
                 </p>
               </div>
 
-              <form onSubmit={handleRiderLogin} className="p-6 space-y-4">
+              <div className="p-6 space-y-4">
+                {/* Login Method Toggle */}
+                <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginMethod('firebase');
+                      setLoginFeedback(null);
+                    }}
+                    className={`py-2 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 ${
+                      loginMethod === 'firebase'
+                        ? 'bg-white text-[#2874F0] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    Firebase Account
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginMethod('pin');
+                      setLoginFeedback(null);
+                    }}
+                    className={`py-2 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 ${
+                      loginMethod === 'pin'
+                        ? 'bg-white text-[#2874F0] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Rider ID / PIN
+                  </button>
+                </div>
+
                 {loginFeedback && (
                   <div
                     className={`rounded-xl p-3.5 border flex items-start gap-2.5 text-xs font-semibold ${
@@ -518,42 +711,124 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   </div>
                 )}
 
-                <div>
-                  <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-1.5">
-                    Phone Number / Rider ID / Email
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={identifier}
-                    onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder="e.g., 9876543210 or RDR-1024"
-                    className="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:ring-2 focus:ring-[#2874F0] focus:border-[#2874F0] outline-none"
-                  />
-                </div>
+                {loginMethod === 'firebase' ? (
+                  <div className="space-y-4">
+                    {auth.currentUser?.email && (
+                      <div className="rounded-xl bg-blue-50/90 border border-blue-200 p-3.5 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-bold text-blue-700 uppercase tracking-wide">
+                            Signed-in Firebase Account
+                          </p>
+                          <p className="text-xs font-bold text-slate-900 truncate mt-0.5">
+                            {auth.currentUser.email}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={fbSigningIn}
+                          onClick={handleContinueCurrentFirebaseUser}
+                          className="px-3 py-2 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold shrink-0 transition disabled:opacity-60"
+                        >
+                          {fbSigningIn ? 'Checking...' : 'Continue'}
+                        </button>
+                      </div>
+                    )}
 
-                <div>
-                  <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-1.5">
-                    4-Digit Login PIN / Password
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter your 4-digit PIN or password"
-                    className="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:ring-2 focus:ring-[#2874F0] focus:border-[#2874F0] outline-none"
-                  />
-                </div>
+                    <form onSubmit={handleFirebaseEmailRiderLogin} className="space-y-3.5">
+                      <div>
+                        <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-1.5">
+                          Approved Rider Email
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          value={fbEmail}
+                          onChange={(e) => setFbEmail(e.target.value)}
+                          placeholder="rider@example.com"
+                          className="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:ring-2 focus:ring-[#2874F0] focus:border-[#2874F0] outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-1.5">
+                          Firebase Password
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          value={fbPassword}
+                          onChange={(e) => setFbPassword(e.target.value)}
+                          placeholder="Enter your account password"
+                          className="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:ring-2 focus:ring-[#2874F0] focus:border-[#2874F0] outline-none"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={fbSigningIn}
+                        className="w-full py-3 rounded-lg bg-[#FB641B] hover:bg-[#e55a14] text-white font-bold text-sm shadow-sm transition disabled:opacity-60 flex items-center justify-center gap-2"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        {fbSigningIn ? 'Verifying Rider Role...' : 'Sign In as Delivery Partner'}
+                      </button>
+                    </form>
 
-                <button
-                  type="submit"
-                  disabled={loggingIn}
-                  className="w-full py-3 rounded-lg bg-[#FB641B] hover:bg-[#e55a14] text-white font-bold text-sm shadow-sm transition disabled:opacity-60 flex items-center justify-center gap-2"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                  {loggingIn ? 'Verifying Rider Account...' : 'Sign In to Rider Dashboard'}
-                </button>
+                    <div className="relative flex items-center justify-center">
+                      <div className="border-t border-gray-200 w-full" />
+                      <span className="bg-white px-3 text-[11px] font-semibold text-gray-400 uppercase">
+                        or
+                      </span>
+                      <div className="border-t border-gray-200 w-full" />
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={fbSigningIn}
+                      onClick={handleFirebaseGoogleRiderLogin}
+                      className="w-full py-2.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-gray-800 font-bold text-xs sm:text-sm transition flex items-center justify-center gap-2 disabled:opacity-60"
+                    >
+                      <i className="fa-brands fa-google text-[#2874F0]"></i>
+                      Continue with Google (Approved Rider)
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handleRiderLogin} className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-1.5">
+                        Phone Number / Rider ID / Email
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={identifier}
+                        onChange={(e) => setIdentifier(e.target.value)}
+                        placeholder="e.g., 9876543210 or RDR-1024"
+                        className="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:ring-2 focus:ring-[#2874F0] focus:border-[#2874F0] outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-1.5">
+                        4-Digit Login PIN / Password
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Enter your 4-digit PIN or password"
+                        className="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:ring-2 focus:ring-[#2874F0] focus:border-[#2874F0] outline-none"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loggingIn}
+                      className="w-full py-3 rounded-lg bg-[#FB641B] hover:bg-[#e55a14] text-white font-bold text-sm shadow-sm transition disabled:opacity-60 flex items-center justify-center gap-2"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      {loggingIn ? 'Verifying Rider Account...' : 'Sign In to Rider Dashboard'}
+                    </button>
+                  </form>
+                )}
 
                 <div className="pt-3 border-t border-gray-100 text-center">
                   <p className="text-xs text-gray-500 mb-2">New to Smart Basket Fleet?</p>
@@ -563,10 +838,10 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     className="text-xs font-bold text-[#2874F0] hover:underline inline-flex items-center gap-1"
                   >
                     <UserPlus className="w-3.5 h-3.5" />
-                    Register & Upload KYC Documents Now
+                    Register &amp; Upload KYC Documents Now
                   </button>
                 </div>
-              </form>
+              </div>
             </div>
           ) : submittedApplication ? (
             <div className="bg-white rounded-2xl shadow-lg border border-emerald-200 p-6 text-center">
@@ -984,15 +1259,20 @@ export const RiderView: React.FC<RiderViewProps> = ({
   // ===========================================================================
   // AUTHENTICATED RIDER DASHBOARD
   // ===========================================================================
+  const isOnline = effectiveRider.isOnline ?? true;
   const visibleOrders = activeTab === 'active' ? activeDeliveries : completedDeliveries;
+  const isOtpModalCod = otpModalOrder ? !isOnlinePaidOrder(otpModalOrder) : false;
+  const otpModalTotal = otpModalOrder
+    ? Number(otpModalOrder.total_amount ?? otpModalOrder.total ?? 0)
+    : 0;
 
   return (
     <div className="min-h-screen bg-[#F1F3F6] pb-12">
-      {/* Rider Sticky Header */}
+      {/* Rider Sticky Header with Online / Offline Duty Toggle */}
       <header className="bg-[#0F172A] text-white sticky top-0 z-30 shadow-md">
-        <div className="max-w-4xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
+        <div className="max-w-4xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#2874F0] flex items-center justify-center shrink-0 overflow-hidden">
+            <div className="w-10 h-10 rounded-xl bg-[#2874F0] flex items-center justify-center shrink-0 overflow-hidden relative">
               {effectiveRider.selfiePhoto ? (
                 <img
                   src={effectiveRider.selfiePhoto}
@@ -1006,24 +1286,48 @@ export const RiderView: React.FC<RiderViewProps> = ({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="font-bold text-sm sm:text-base truncate">{effectiveRider.name}</h1>
-                <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold uppercase shrink-0">
+                <span className="px-2 py-0.5 rounded bg-white/10 text-[#FFE500] text-[10px] font-bold uppercase shrink-0 font-mono">
                   {effectiveRider.riderId}
                 </span>
               </div>
               <p className="text-[11px] text-slate-300 truncate">
-                {effectiveRider.vehicleArea} • {effectiveRider.phone}
+                {effectiveRider.vehicleArea}
+                {effectiveRider.phone ? ` • ${effectiveRider.phone}` : ''}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {/* Live Online / Offline Duty Toggle */}
             <button
+              type="button"
+              disabled={togglingDuty}
+              onClick={handleToggleDutyStatus}
+              aria-pressed={isOnline}
+              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 border transition disabled:opacity-60 whitespace-nowrap ${
+                isOnline
+                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
+                  : 'bg-slate-700/80 border-slate-500/60 text-slate-300 hover:bg-slate-700'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isOnline ? 'bg-emerald-400' : 'bg-slate-400'
+                }`}
+              />
+              <Power className="w-3.5 h-3.5" />
+              <span>{togglingDuty ? 'Updating...' : isOnline ? 'Online' : 'Offline'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={onExit}
               className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-white transition"
             >
               Store
             </button>
             <button
+              type="button"
               onClick={() => {
                 setStoredCurrentRider(null);
                 onRiderLogout();
@@ -1038,73 +1342,300 @@ export const RiderView: React.FC<RiderViewProps> = ({
       </header>
 
       <main className="max-w-4xl mx-auto px-4 pt-4 space-y-4">
-        {/* Shift Summary Metrics including COD Cash in Hand */}
+        {/* Duty Status Notice when Offline */}
+        {!isOnline && (
+          <div className="rounded-xl bg-slate-800 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+            <div className="flex items-center gap-2.5 text-xs">
+              <Power className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                You are currently <strong>Offline (Off Duty)</strong>. Go Online to receive new delivery assignments.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={togglingDuty}
+              onClick={handleToggleDutyStatus}
+              className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold transition"
+            >
+              Go Online Now
+            </button>
+          </div>
+        )}
+
+        {/* Shift Summary Metrics (Tabular Numerals) */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
-          <div className="bg-white rounded-xl p-3.5 border border-gray-200/80 shadow-sm">
-            <p className="text-[11px] font-semibold text-gray-500 uppercase">Active</p>
-            <p className="text-xl sm:text-2xl font-extrabold text-[#2874F0] mt-0.5">
+          <div className="bg-white rounded-xl p-3.5 border border-gray-200/80 shadow-xs">
+            <p className="text-[11px] font-semibold text-gray-500 uppercase">Assigned Active</p>
+            <p className="text-xl sm:text-2xl font-extrabold text-[#2874F0] mt-0.5 tabular-nums">
               {activeDeliveries.length}
             </p>
+            <p className="text-[10px] text-gray-500 mt-0.5 tabular-nums">
+              COD due: {formatINR(codPendingToCollect)}
+            </p>
           </div>
-          <div className="bg-white rounded-xl p-3.5 border border-gray-200/80 shadow-sm">
+          <div className="bg-white rounded-xl p-3.5 border border-gray-200/80 shadow-xs">
             <p className="text-[11px] font-semibold text-gray-500 uppercase">Completed</p>
-            <p className="text-xl sm:text-2xl font-extrabold text-emerald-600 mt-0.5">
-              {completedDeliveries.length}
+            <p className="text-xl sm:text-2xl font-extrabold text-emerald-600 mt-0.5 tabular-nums">
+              {earningsSummary.totalDeliveries}
+            </p>
+            <p className="text-[10px] text-gray-500 mt-0.5 tabular-nums">
+              Today: {earningsSummary.todayDeliveries}
             </p>
           </div>
-          <div className="bg-white rounded-xl p-3.5 border border-amber-200/80 shadow-sm">
-            <p className="text-[11px] font-semibold text-amber-700 uppercase">COD to Collect</p>
-            <p className="text-lg sm:text-xl font-extrabold text-amber-600 mt-0.5">
-              {formatINR(codPendingToCollect)}
+          <div className="bg-white rounded-xl p-3.5 border border-blue-200/80 shadow-xs">
+            <p className="text-[11px] font-semibold text-[#2874F0] uppercase">Net Earnings</p>
+            <p className="text-lg sm:text-xl font-extrabold text-slate-900 mt-0.5 tabular-nums">
+              {formatINR(earningsSummary.netEarnings)}
+            </p>
+            <p className="text-[10px] text-gray-500 mt-0.5 tabular-nums">
+              {formatINR(perOrderPayout)} / delivery
             </p>
           </div>
-          <div className="bg-gradient-to-br from-emerald-600 to-emerald-700 rounded-xl p-3.5 text-white shadow-sm">
+          <div className="bg-gradient-to-br from-emerald-600 to-emerald-700 rounded-xl p-3.5 text-white shadow-xs">
             <p className="text-[10px] font-bold text-emerald-100 uppercase flex items-center gap-1">
               <Wallet className="w-3 h-3" /> COD Cash in Hand
             </p>
-            <p className="text-lg sm:text-xl font-extrabold mt-0.5">
-              {formatINR(effectiveRider.codCashInHand || 0)}
+            <p className="text-lg sm:text-xl font-extrabold mt-0.5 tabular-nums">
+              {formatINR(earningsSummary.codCashInHand)}
             </p>
+            <p className="text-[10px] text-emerald-100 mt-0.5">To deposit with Admin</p>
           </div>
         </div>
 
-        {/* Active vs Completed Tabs */}
-        <div className="bg-white rounded-xl p-1.5 border border-gray-200/80 shadow-sm flex gap-1.5">
+        {/* 3-Tab Navigation: Active Deliveries | Delivery History | Earnings Dashboard */}
+        <div className="bg-white rounded-xl p-1.5 border border-gray-200/80 shadow-xs grid grid-cols-3 gap-1.5">
           <button
+            type="button"
             onClick={() => setActiveTab('active')}
-            className={`flex-1 py-2.5 rounded-lg text-xs sm:text-sm font-bold transition flex items-center justify-center gap-2 ${
+            className={`py-2.5 px-2 rounded-lg text-[11px] sm:text-sm font-bold transition flex items-center justify-center gap-1.5 whitespace-nowrap ${
               activeTab === 'active'
-                ? 'bg-[#2874F0] text-white shadow-sm'
+                ? 'bg-[#2874F0] text-white shadow-xs'
                 : 'text-gray-600 hover:bg-gray-50'
             }`}
           >
-            <Truck className="w-4 h-4" />
-            Active Deliveries ({activeDeliveries.length})
+            <Truck className="w-4 h-4 shrink-0" />
+            <span>Active ({activeDeliveries.length})</span>
           </button>
           <button
-            onClick={() => setActiveTab('completed')}
-            className={`flex-1 py-2.5 rounded-lg text-xs sm:text-sm font-bold transition flex items-center justify-center gap-2 ${
-              activeTab === 'completed'
-                ? 'bg-emerald-600 text-white shadow-sm'
+            type="button"
+            onClick={() => setActiveTab('history')}
+            className={`py-2.5 px-2 rounded-lg text-[11px] sm:text-sm font-bold transition flex items-center justify-center gap-1.5 whitespace-nowrap ${
+              activeTab === 'history'
+                ? 'bg-emerald-600 text-white shadow-xs'
                 : 'text-gray-600 hover:bg-gray-50'
             }`}
           >
-            <CheckCircle2 className="w-4 h-4" />
-            Completed ({completedDeliveries.length})
+            <History className="w-4 h-4 shrink-0" />
+            <span>History ({completedDeliveries.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('earnings')}
+            className={`py-2.5 px-2 rounded-lg text-[11px] sm:text-sm font-bold transition flex items-center justify-center gap-1.5 whitespace-nowrap ${
+              activeTab === 'earnings'
+                ? 'bg-[#0F172A] text-white shadow-xs'
+                : 'text-gray-600 hover:bg-gray-50'
+            }`}
+          >
+            <TrendingUp className="w-4 h-4 shrink-0" />
+            <span>Earnings</span>
           </button>
         </div>
 
-        {/* Delivery Cards */}
-        {visibleOrders.length === 0 ? (
+        {/* EARNINGS DASHBOARD TAB */}
+        {activeTab === 'earnings' ? (
+          <div className="space-y-4">
+            {/* Earnings Hero Breakdown */}
+            <div className="bg-white rounded-2xl border border-gray-200/90 shadow-xs overflow-hidden">
+              <div className="bg-[#0F172A] px-5 py-4 text-white flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                    Rider Earnings &amp; COD Settlement Ledger
+                  </p>
+                  <h2 className="text-2xl font-extrabold mt-0.5 tabular-nums text-[#FFE500]">
+                    {formatINR(earningsSummary.netEarnings)}
+                  </h2>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    Net Delivery Earnings ({earningsSummary.totalDeliveries} deliveries ×{' '}
+                    {formatINR(earningsSummary.perOrderPayout)}/order)
+                  </p>
+                </div>
+                <div className="text-left sm:text-right bg-white/10 rounded-xl px-4 py-2.5">
+                  <p className="text-[10px] font-bold uppercase text-slate-300">Today&apos;s Payout</p>
+                  <p className="text-lg font-extrabold text-emerald-300 tabular-nums">
+                    {formatINR(earningsSummary.todayEarnings)}
+                  </p>
+                  <p className="text-[10px] text-slate-300 tabular-nums">
+                    {earningsSummary.todayDeliveries} delivered today
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+                  <div className="flex items-center justify-between text-xs text-slate-500 font-semibold">
+                    <span>Per-Order Payout</span>
+                    <IndianRupee className="w-4 h-4 text-[#2874F0]" />
+                  </div>
+                  <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
+                    {formatINR(earningsSummary.perOrderPayout)}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {earningsSummary.totalPrepaidOrdersDelivered} Prepaid ·{' '}
+                    {earningsSummary.totalCodOrdersDelivered} COD orders
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-amber-50 border border-amber-200 p-3.5">
+                  <div className="flex items-center justify-between text-xs text-amber-800 font-semibold">
+                    <span>COD Cash in Hand</span>
+                    <Banknote className="w-4 h-4 text-amber-700" />
+                  </div>
+                  <p className="text-xl font-extrabold text-amber-900 mt-1 tabular-nums">
+                    {formatINR(earningsSummary.codCashInHand)}
+                  </p>
+                  <p className="text-[11px] text-amber-700 mt-0.5">
+                    Pending cash to deposit with Admin
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5">
+                  <div className="flex items-center justify-between text-xs text-emerald-800 font-semibold">
+                    <span>Total COD Settled</span>
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                  </div>
+                  <p className="text-xl font-extrabold text-emerald-900 mt-1 tabular-nums">
+                    {formatINR(earningsSummary.totalCodSettled)}
+                  </p>
+                  <p className="text-[11px] text-emerald-700 mt-0.5">
+                    {effectiveRider.lastCashSettledAt
+                      ? `Last settled ${new Date(effectiveRider.lastCashSettledAt).toLocaleDateString('en-IN', {
+                          day: 'numeric',
+                          month: 'short',
+                        })}`
+                      : 'No Admin deposits recorded yet'}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Per-Delivery Payout Ledger */}
+            <div className="bg-white rounded-2xl border border-gray-200/90 shadow-xs overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-gray-100 flex items-center justify-between">
+                <h3 className="font-bold text-sm text-gray-900 flex items-center gap-2">
+                  <CalendarDays className="w-4 h-4 text-[#2874F0]" />
+                  Per-Delivery Payout Ledger
+                </h3>
+                <span className="text-xs font-semibold text-gray-500 tabular-nums">
+                  {completedDeliveries.length} Completed
+                </span>
+              </div>
+              {completedDeliveries.length === 0 ? (
+                <div className="p-8 text-center text-xs text-gray-500">
+                  Complete OTP-verified deliveries to see your per-order payout breakdown here.
+                </div>
+              ) : (
+                <div className="divide-y divide-gray-100">
+                  {completedDeliveries.map((ord) => {
+                    const onlinePaid = isOnlinePaidOrder(ord);
+                    const totalAmt = Number(ord.total_amount ?? ord.total ?? 0);
+                    const payout = Number(ord.riderPayoutAmount || perOrderPayout);
+                    return (
+                      <div
+                        key={`earn_${ord.docId || ord.id}`}
+                        className="px-5 py-3 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-gray-900">Order #{ord.id}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                onlinePaid
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-amber-50 text-amber-800'
+                              }`}
+                            >
+                              {onlinePaid ? 'PAID' : `COD ${formatINR(totalAmt)}`}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-gray-500 truncate mt-0.5">
+                            {ord.name} •{' '}
+                            {new Date(ord.deliveredAt || ord.created_at).toLocaleString('en-IN', {
+                              day: 'numeric',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </p>
+                        </div>
+                        <span className="font-extrabold text-emerald-600 text-sm tabular-nums shrink-0">
+                          +{formatINR(payout)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* COD Settlement History with Admin */}
+            <div className="bg-white rounded-2xl border border-gray-200/90 shadow-xs overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-gray-100 flex items-center justify-between">
+                <h3 className="font-bold text-sm text-gray-900 flex items-center gap-2">
+                  <Wallet className="w-4 h-4 text-emerald-600" />
+                  COD Cash Deposit History (with Admin)
+                </h3>
+                <span className="text-xs font-semibold text-gray-500 tabular-nums">
+                  {(effectiveRider.cashSettlementHistory || []).length} Deposits
+                </span>
+              </div>
+              {!effectiveRider.cashSettlementHistory ||
+              effectiveRider.cashSettlementHistory.length === 0 ? (
+                <div className="p-6 text-center text-xs text-gray-500">
+                  No COD cash settlements recorded with Admin yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-gray-100">
+                  {effectiveRider.cashSettlementHistory.map((item) => (
+                    <div
+                      key={item.id}
+                      className="px-5 py-3 flex items-center justify-between gap-3 text-xs"
+                    >
+                      <div>
+                        <p className="font-bold text-gray-900">
+                          {item.note || 'COD Cash Deposited with Admin'}
+                        </p>
+                        <p className="text-[11px] text-gray-500">
+                          {new Date(item.settledAt).toLocaleString('en-IN', {
+                            day: 'numeric',
+                            month: 'short',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </p>
+                      </div>
+                      <span className="font-extrabold text-emerald-700 tabular-nums">
+                        {formatINR(item.amount)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : visibleOrders.length === 0 ? (
           <div className="bg-white rounded-2xl border border-gray-200/80 p-10 text-center">
             <Package className="w-12 h-12 text-gray-300 mx-auto mb-3" />
             <h3 className="font-bold text-gray-800 text-base">
-              {activeTab === 'active' ? 'No Active Deliveries Assigned' : 'No Completed Deliveries Yet'}
+              {activeTab === 'active'
+                ? 'No Active Deliveries Assigned'
+                : 'No Completed Deliveries Yet'}
             </h3>
             <p className="text-xs text-gray-500 mt-1 max-w-sm mx-auto">
               {activeTab === 'active'
-                ? 'When Smart Basket Admin assigns an order to you, it will appear here instantly.'
-                : 'Your OTP-verified delivered orders will be listed here.'}
+                ? 'When Smart Basket Admin assigns an order to you, it will appear here in real time.'
+                : 'Your OTP-verified delivered orders will be listed in your Delivery History.'}
             </p>
           </div>
         ) : (
@@ -1118,7 +1649,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   ? `${order.address}, ${pincode}`
                   : order.address
               );
-              const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${mapsQuery}`;
+              const mapsDirUrl = `https://www.google.com/maps/dir/?api=1&destination=${mapsQuery}`;
               const cleanPhone = order.phone.replace(/[^\d+]/g, '');
               const isOutForDelivery = order.status === 'Out for Delivery';
               const isDelivered =
@@ -1128,11 +1659,12 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 order.status === 'Refunded';
               const hasLiveGps =
                 typeof order.riderLiveLat === 'number' && typeof order.riderLiveLng === 'number';
+              const orderPayout = Number(order.riderPayoutAmount || perOrderPayout);
 
               return (
                 <div
                   key={order.docId || order.id}
-                  className="bg-white rounded-2xl border border-gray-200/90 shadow-sm overflow-hidden"
+                  className="bg-white rounded-2xl border border-gray-200/90 shadow-xs overflow-hidden"
                 >
                   {/* Card Header */}
                   <div className="px-4 py-3 bg-gray-50/90 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2">
@@ -1177,10 +1709,12 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       ) : (
                         <IndianRupee className="w-4 h-4 text-amber-700 shrink-0" />
                       )}
-                      <span className="text-xs sm:text-sm font-extrabold tracking-tight">
+                      <span className="text-xs sm:text-sm font-extrabold tracking-tight tabular-nums">
                         {onlinePaid
                           ? 'PAID ONLINE (₹0 to collect)'
-                          : `COLLECT CASH (COD): ${formatINR(totalAmt)}`}
+                          : isDelivered
+                          ? `COD ${formatINR(totalAmt)} Collected`
+                          : `COD — ${formatINR(totalAmt)} to collect`}
                       </span>
                     </div>
                     <span
@@ -1188,7 +1722,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         onlinePaid ? 'bg-emerald-600 text-white' : 'bg-amber-600 text-white'
                       }`}
                     >
-                      {onlinePaid ? 'Prepaid' : 'COD'}
+                      {onlinePaid ? 'PAID' : 'COD'}
                     </span>
                   </div>
 
@@ -1198,10 +1732,10 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-gray-500 uppercase">Customer</p>
                         <p className="text-base font-bold text-gray-900">{order.name}</p>
-                        <p className="text-xs text-gray-600 mt-0.5">{order.phone}</p>
+                        <p className="text-xs text-gray-600 mt-0.5 font-medium">{order.phone}</p>
                       </div>
                       {pincode && (
-                        <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold shrink-0">
+                        <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold shrink-0 tabular-nums">
                           PIN: {pincode}
                         </span>
                       )}
@@ -1238,7 +1772,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                                 : 'GPS Coordinates Not Captured Yet'}
                             </p>
                             {hasLiveGps && (
-                              <p className="text-[10px] text-blue-700">
+                              <p className="text-[10px] text-blue-700 tabular-nums">
                                 {order.riderLiveLat?.toFixed(5)}, {order.riderLiveLng?.toFixed(5)}
                                 {order.riderLocationUpdatedAt
                                   ? ` • Updated ${new Date(order.riderLocationUpdatedAt).toLocaleTimeString('en-IN', {
@@ -1264,8 +1798,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       </div>
                     )}
 
-                    {/* Call Customer + Open in Google Maps */}
-                    <div className="grid grid-cols-2 gap-2.5 pt-1">
+                    {/* Call Customer + Navigate on Google Maps (Turn-by-Turn Directions) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                       <a
                         href={`tel:${cleanPhone}`}
                         className="py-2.5 px-3 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition"
@@ -1274,13 +1808,13 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         Call Customer
                       </a>
                       <a
-                        href={mapsUrl}
+                        href={mapsDirUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="py-2.5 px-3 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#2874F0] font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition"
                       >
                         <Navigation className="w-4 h-4" />
-                        Open in Google Maps
+                        Navigate on Google Maps
                       </a>
                     </div>
 
@@ -1294,7 +1828,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                           className={`py-2.5 px-4 rounded-xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition ${
                             isOutForDelivery
                               ? 'bg-orange-100 text-orange-700 cursor-default'
-                              : 'bg-[#2874F0] hover:bg-[#1e60d5] text-white shadow-sm'
+                              : 'bg-[#2874F0] hover:bg-[#1e60d5] text-white shadow-xs'
                           }`}
                         >
                           <LocateFixed className="w-4 h-4" />
@@ -1307,28 +1841,33 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         <button
                           type="button"
                           onClick={() => openOtpModal(order)}
-                          className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-sm transition"
+                          className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-xs transition"
                         >
                           <KeyRound className="w-4 h-4" />
-                          Mark Delivered (OTP)
+                          Mark Delivered (4-Digit OTP)
                         </button>
                       </div>
                     ) : (
-                      <div className="pt-2 border-t border-gray-100 flex items-center justify-between text-xs text-emerald-700 font-semibold">
-                        <span className="flex items-center gap-1.5">
+                      <div className="pt-2 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="flex items-center gap-1.5 text-emerald-700 font-bold">
                           <BadgeCheck className="w-4 h-4 text-emerald-600" />
-                          OTP Verified & Delivered
+                          OTP Verified &amp; Delivered
                         </span>
-                        {order.deliveredAt && (
-                          <span className="text-gray-500 font-normal">
-                            {new Date(order.deliveredAt).toLocaleDateString('en-IN', {
-                              day: 'numeric',
-                              month: 'short',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
+                        <div className="flex items-center gap-3">
+                          <span className="font-extrabold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded tabular-nums">
+                            Earned +{formatINR(orderPayout)}
                           </span>
-                        )}
+                          {order.deliveredAt && (
+                            <span className="text-gray-500">
+                              {new Date(order.deliveredAt).toLocaleDateString('en-IN', {
+                                day: 'numeric',
+                                month: 'short',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1339,16 +1878,17 @@ export const RiderView: React.FC<RiderViewProps> = ({
         )}
       </main>
 
-      {/* 4-Digit Delivery OTP Verification Modal */}
+      {/* 4-Digit Delivery OTP & COD Cash Confirmation Modal */}
       {otpModalOrder && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden">
             <div className="bg-[#0F172A] px-5 py-4 text-white flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <KeyRound className="w-5 h-5 text-[#FFE500]" />
-                <h3 className="font-bold text-sm">Verify Delivery OTP</h3>
+                <h3 className="font-bold text-sm">Verify 4-Digit Delivery OTP</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setOtpModalOrder(null)}
                 className="p-1 rounded-lg hover:bg-white/10 text-white/80"
               >
@@ -1362,17 +1902,34 @@ export const RiderView: React.FC<RiderViewProps> = ({
                   Order #{otpModalOrder.id} — {otpModalOrder.name}
                 </p>
                 <p
-                  className={`font-extrabold ${
-                    isOnlinePaidOrder(otpModalOrder) ? 'text-emerald-700' : 'text-amber-700'
+                  className={`font-extrabold tabular-nums ${
+                    isOtpModalCod ? 'text-amber-700' : 'text-emerald-700'
                   }`}
                 >
-                  {isOnlinePaidOrder(otpModalOrder)
-                    ? 'PAID ONLINE (Collect ₹0)'
-                    : `Collect COD Cash: ${formatINR(
-                        Number(otpModalOrder.total_amount ?? otpModalOrder.total ?? 0)
-                      )}`}
+                  {isOtpModalCod
+                    ? `Collect COD Cash: ${formatINR(otpModalTotal)}`
+                    : 'PAID ONLINE (Collect ₹0)'}
                 </p>
               </div>
+
+              {isOtpModalCod && (
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-amber-300 bg-amber-50 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={codCashConfirmed}
+                    onChange={(e) => {
+                      setOtpError('');
+                      setCodCashConfirmed(e.target.checked);
+                    }}
+                    className="mt-0.5 w-4 h-4 accent-amber-600 rounded shrink-0"
+                  />
+                  <span className="text-xs font-bold text-amber-950 leading-snug">
+                    I confirm I have collected{' '}
+                    <span className="underline tabular-nums">{formatINR(otpModalTotal)}</span> in
+                    cash (COD) from the customer.
+                  </span>
+                </label>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-gray-700 mb-1.5">
@@ -1390,7 +1947,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 4));
                   }}
                   placeholder="• • • •"
-                  className="w-full text-center tracking-[0.6em] font-extrabold text-2xl py-3 rounded-xl border-2 border-gray-300 focus:border-[#2874F0] outline-none"
+                  className="w-full text-center tracking-[0.6em] font-extrabold text-2xl py-3 rounded-xl border-2 border-gray-300 focus:border-[#2874F0] outline-none tabular-nums"
                 />
                 {otpError && (
                   <p className="text-xs font-semibold text-red-600 mt-2">{otpError}</p>
@@ -1407,7 +1964,9 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={verifyingOtp || otpInput.length !== 4}
+                  disabled={
+                    verifyingOtp || otpInput.length !== 4 || (isOtpModalCod && !codCashConfirmed)
+                  }
                   className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs disabled:opacity-50 transition"
                 >
                   {verifyingOtp ? 'Verifying...' : 'Confirm Delivery'}

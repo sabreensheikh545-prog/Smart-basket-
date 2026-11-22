@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import { Order, buildWhatsAppOrderShareUrl, formatINR, isOnlinePaidOrder } from '../types';
 
@@ -82,6 +83,7 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
   if (!order) return null;
 
   const couponDiscount = Math.max(0, Number(order.couponDiscount || 0));
+  const smartCoinsDiscount = Math.max(0, Number(order.smartCoinsDiscount || 0));
   const deliveryFee = Math.max(0, Number(order.deliveryFee || 0));
   const platformFee = Math.max(0, Number(order.platformFee || 0));
 
@@ -133,9 +135,9 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
 
   const isThermal = layoutMode === 'thermal';
 
-  return (
+  const modalNode = (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-[2px] flex items-center justify-center p-2.5 sm:p-4 print:static print:bg-white print:p-0"
+      className="fixed inset-0 z-[85] bg-slate-900/65 backdrop-blur-[2px] flex items-center justify-center p-2.5 sm:p-4 print:static print:bg-white print:p-0"
       onClick={onClose}
     >
       <div
@@ -191,7 +193,7 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
               className="px-3 py-1.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold inline-flex items-center gap-1.5"
             >
               <i className="fa-solid fa-print text-[11px]"></i>
-              <span>Print / PDF</span>
+              <span>Download / Print GST Invoice</span>
             </button>
             <button
               type="button"
@@ -309,6 +311,7 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
                 <thead>
                   <tr className="bg-slate-100 text-[10px] font-extrabold uppercase tracking-wider text-slate-600 border-b border-slate-200">
                     <th className="py-2 px-2.5">Item &amp; Variant</th>
+                    {!isThermal && <th className="py-2 px-1.5 text-center">HSN</th>}
                     <th className="py-2 px-1.5 text-center">Qty</th>
                     {!isThermal && <th className="py-2 px-2.5 text-right">Rate</th>}
                     <th className="py-2 px-2.5 text-right">Amount</th>
@@ -330,6 +333,11 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
                           <p className="text-[10px] text-slate-400">Seller: {it.sellerName}</p>
                         )}
                       </td>
+                      {!isThermal && (
+                        <td className="py-2 px-1.5 text-center font-mono text-[10px] text-slate-500">
+                          9961
+                        </td>
+                      )}
                       <td className="py-2 px-1.5 text-center font-mono font-bold">
                         {it.quantity}
                       </td>
@@ -407,6 +415,12 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
                     <span className="font-mono">-{formatINR(couponDiscount)}</span>
                   </div>
                 )}
+                {smartCoinsDiscount > 0 && (
+                  <div className="flex justify-between text-[#2E7D32] font-bold">
+                    <span>Smart Coins Redeemed ({order.smartCoinsUsed || smartCoinsDiscount})</span>
+                    <span className="font-mono">-{formatINR(smartCoinsDiscount)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span className="text-slate-600">Delivery Charge</span>
                   <span className="font-mono font-semibold text-slate-900">
@@ -449,5 +463,7 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, onClose }) => {
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };
 

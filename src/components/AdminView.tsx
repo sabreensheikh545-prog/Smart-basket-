@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   User as FirebaseUser,
   onAuthStateChanged,
@@ -23,6 +23,7 @@ import {
   saveCategoryFirestore,
   saveDeliveryBoyFirestore,
   saveProductFirestore,
+  saveSecuritySettingsFirestore,
   saveStoreBannerFirestore,
   saveStoreSettingsFirestore,
   settleRiderCodCashFirestore,
@@ -33,26 +34,35 @@ import {
   subscribeAllSellersFirestore,
   subscribeAllSupportTicketsFirestore,
   subscribeAllUsersFirestore,
+  subscribeBroadcastNotificationsFirestore,
   subscribeDeliveryBoysFirestore,
   subscribeDeliverySettingsFirestore,
   subscribePaymentAuditLogsFirestore,
   subscribePayoutRequestsFirestore,
   subscribeProductQuestionsFirestore,
   subscribePromoCodesFirestore,
+  subscribeSecuritySettingsFirestore,
   subscribeStoreBannerFirestore,
   subscribeStoreSettingsFirestore,
+  subscribeWarehousesFirestore,
   toggleDeliveryBoyStatusFirestore,
   toggleUserBlockFirestore,
+  updateAdminPermissionRoleFirestore,
+  updateOrderFraudReviewFirestore,
   updateOrderStatusFirestore,
   updateOrderTrackingFirestore,
   updateSellerStatusFirestore,
   verifyAdminAccessFirestore,
 } from '../services/firestoreService';
+import { AdminAnalyticsPanel } from './AdminAnalyticsPanel';
+import { AdminBroadcastPanel } from './AdminBroadcastPanel';
 import { AdminFinancePanel } from './AdminFinancePanel';
 import { AdminPromosPanel } from './AdminPromosPanel';
 import { AdminSupportPanel } from './AdminSupportPanel';
 import { AdminUsersPanel } from './AdminUsersPanel';
+import { AdminWarehouseBackupPanel } from './AdminWarehouseBackupPanel';
 import { TaxInvoiceModal } from './TaxInvoiceModal';
+import { TwoFactorModal } from './TwoFactorModal';
 import {
   ASSETS,
   IMAGE_CHOICES,
@@ -69,13 +79,19 @@ import {
   saveProductLocal,
 } from '../store/localStore';
 import {
+  AdminPermissionRole,
   AdminRecord,
+  AppNotification,
   COURIER_PARTNERS,
   Category,
   DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_SECURITY_SETTINGS,
   DEFAULT_STORE_SETTINGS,
+  DEFAULT_WAREHOUSES,
+  DEFAULT_WAREHOUSE_HUB_ID,
   DeliveryBoy,
   DeliverySettings,
+  FraudReviewStatus,
   ORDER_STATUS_OPTIONS,
   Order,
   OrderStatus,
@@ -84,11 +100,13 @@ import {
   Product,
   ProductQuestion,
   PromoCode,
+  SecuritySettings,
   SellerProfile,
   StoreBannerSettings,
   StoreSettings,
   SupportTicket,
   User,
+  WarehouseHub,
   buildWhatsAppOrderShareUrl,
   calculateSellerEarnings,
   formatINR,
@@ -99,9 +117,11 @@ import {
   getOrderStatusLabel,
   normalizeOrderStatus,
   normalizeSellerStatus,
+  normalizeWarehouseStockMap,
   parseVariantSpecString,
 } from '../types';
 import { exportOrdersToCsv } from '../utils/csvExport';
+import { FraudRiskAssessment, evaluateOrderFraudRisk } from '../utils/fraudDetection';
 
 type AdminTab =
   | 'dashboard'
@@ -232,6 +252,13 @@ export const AdminView: React.FC<Props> = ({
   );
   const [invoiceModalOrder, setInvoiceModalOrder] = useState<Order | null>(null);
 
+  // Security: Admin 2FA session (memory only, never localStorage) + Fraud Protection Settings
+  const [admin2faVerified, setAdmin2faVerified] = useState<boolean>(false);
+  const [securitySettings, setSecuritySettings] = useState<SecuritySettings>(DEFAULT_SECURITY_SETTINGS);
+  const [orderFraudFilter, setOrderFraudFilter] = useState<'all' | 'flagged'>('all');
+  const [blockedPinInput, setBlockedPinInput] = useState<string>('');
+  const [savingSecurity, setSavingSecurity] = useState<boolean>(false);
+
   // Firebase Admin Sign-In Form (no default or hardcoded password)
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPass, setLoginPass] = useState('');
@@ -255,6 +282,10 @@ export const AdminView: React.FC<Props> = ({
   const [prodPrice, setProdPrice] = useState('');
   const [prodMrp, setProdMrp] = useState('');
   const [prodStock, setProdStock] = useState('20');
+  const [prodWarehouseStock, setProdWarehouseStock] = useState<Record<string, string>>({});
+  const [prodPrimaryWarehouseId, setProdPrimaryWarehouseId] = useState<string>(DEFAULT_WAREHOUSE_HUB_ID);
+  const [warehouses, setWarehouses] = useState<WarehouseHub[]>(DEFAULT_WAREHOUSES);
+  const [broadcastNotifications, setBroadcastNotifications] = useState<AppNotification[]>([]);
   const [prodImage, setProdImage] = useState(ASSETS.smartphone);
   const [prodGalleryImages, setProdGalleryImages] = useState<string[]>([]);
   const [imageCompressing, setImageCompressing] = useState(false);
@@ -294,6 +325,7 @@ export const AdminView: React.FC<Props> = ({
   const [storeSettings, setStoreSettings] = useState<StoreSettings>(() => getStoreSettingsLocal() || DEFAULT_STORE_SETTINGS);
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [newAdminName, setNewAdminName] = useState('');
+  const [newAdminRole, setNewAdminRole] = useState<AdminPermissionRole>('full_admin');
   const [storeBanner, setStoreBanner] = useState<StoreBannerSettings | null>(() => getStoreBannerLocal());
   const [bannerTitle, setBannerTitle] = useState<string>(() => getStoreBannerLocal()?.title || '');
   const [bannerSubtitle, setBannerSubtitle] = useState<string>(() => getStoreBannerLocal()?.subtitle || '');
@@ -307,6 +339,7 @@ export const AdminView: React.FC<Props> = ({
       setAuthReady(true);
       if (!fbUser) {
         setIsAdminVerified(false);
+        setAdmin2faVerified(false);
         setVerifiedAdminRecord(null);
         setAccessDeniedReason('');
         setHasAnyAdmin(null);
@@ -315,6 +348,11 @@ export const AdminView: React.FC<Props> = ({
       }
     });
     return () => unsubAuth();
+  }, []);
+
+  useEffect(() => {
+    const unsubSec = subscribeSecuritySettingsFirestore((sec) => setSecuritySettings(sec));
+    return () => unsubSec();
   }, []);
 
   useEffect(() => {
@@ -397,6 +435,10 @@ export const AdminView: React.FC<Props> = ({
     );
     const unsubAdmins = subscribeAllAdminsFirestore((admins) => setLiveAdmins(admins));
     const unsubPaymentLogs = subscribePaymentAuditLogsFirestore((logs) => setLivePaymentLogs(logs));
+    const unsubWarehouses = subscribeWarehousesFirestore((hubs) => setWarehouses(hubs));
+    const unsubBroadcasts = subscribeBroadcastNotificationsFirestore((items) =>
+      setBroadcastNotifications(items)
+    );
     return () => {
       unsubOrders();
       unsubUsers();
@@ -411,8 +453,107 @@ export const AdminView: React.FC<Props> = ({
       unsubQuestions();
       unsubAdmins();
       unsubPaymentLogs();
+      unsubWarehouses();
+      unsubBroadcasts();
     };
   }, [isAdminVerified, showModal]);
+
+  const fraudMap = useMemo(() => {
+    const map = new Map<number, FraudRiskAssessment>();
+    liveOrders.forEach((ord) => {
+      map.set(
+        ord.id,
+        evaluateOrderFraudRisk(ord, liveOrders, liveUsers, securitySettings.blockedPincodes)
+      );
+    });
+    return map;
+  }, [liveOrders, liveUsers, securitySettings.blockedPincodes]);
+
+  const flaggedOrdersCount = useMemo(
+    () => liveOrders.filter((o) => fraudMap.get(o.id)?.flagged).length,
+    [liveOrders, fraudMap]
+  );
+
+  const handleFraudReviewAction = async (
+    order: Order,
+    decision: FraudReviewStatus,
+    note?: string
+  ) => {
+    showLoader('Updating fraud review status...');
+    const res = await updateOrderFraudReviewFirestore(order, decision, note);
+    hideLoader();
+    if (res.success) {
+      onRefresh();
+      showModal({
+        title:
+          decision === 'cleared'
+            ? 'Order Cleared as Safe'
+            : decision === 'blocked'
+            ? 'Order Cancelled & Blocked'
+            : 'Marked Under Fraud Review',
+        message: res.message,
+        type: decision === 'blocked' ? 'info' : 'success',
+      });
+    } else {
+      showModal({ title: 'Fraud Review Error', message: res.message, type: 'error' });
+    }
+  };
+
+  const handleAddBlockedPincode = async () => {
+    const cleanPin = blockedPinInput.replace(/\D/g, '').slice(0, 6);
+    if (cleanPin.length !== 6) {
+      showModal({
+        title: 'Invalid Pincode',
+        message: 'Enter a valid 6-digit Indian pincode to block.',
+        type: 'error',
+      });
+      return;
+    }
+    const next: SecuritySettings = {
+      ...securitySettings,
+      blockedPincodes: Array.from(new Set([...securitySettings.blockedPincodes, cleanPin])),
+    };
+    setSavingSecurity(true);
+    const res = await saveSecuritySettingsFirestore(next);
+    setSavingSecurity(false);
+    setSecuritySettings(res.settings);
+    setBlockedPinInput('');
+    showModal({
+      title: res.success ? 'Pincode Blocked' : 'Save Notice',
+      message: res.success ? `Pincode ${cleanPin} added to fraud blocklist.` : res.message,
+      type: res.success ? 'success' : 'error',
+    });
+  };
+
+  const handleRemoveBlockedPincode = async (pin: string) => {
+    const next: SecuritySettings = {
+      ...securitySettings,
+      blockedPincodes: securitySettings.blockedPincodes.filter((p) => p !== pin),
+    };
+    setSavingSecurity(true);
+    const res = await saveSecuritySettingsFirestore(next);
+    setSavingSecurity(false);
+    setSecuritySettings(res.settings);
+  };
+
+  const handleToggleSecurityFlag = async (
+    field: 'requireAdmin2FA' | 'requireSellerPayout2FA',
+    value: boolean
+  ) => {
+    const next: SecuritySettings = {
+      ...securitySettings,
+      [field]: value,
+    };
+    setSavingSecurity(true);
+    const res = await saveSecuritySettingsFirestore(next);
+    setSavingSecurity(false);
+    setSecuritySettings(res.settings);
+    showModal({
+      title: res.success ? '2FA Policy Updated' : 'Save Notice',
+      message: res.message,
+      type: res.success ? 'success' : 'error',
+    });
+  };
 
   const activeAdminDisplayName =
     verifiedAdminRecord?.name ||
@@ -426,6 +567,43 @@ export const AdminView: React.FC<Props> = ({
     .slice(0, 2)
     .map((p) => p[0]?.toUpperCase() || '')
     .join('') || 'SB';
+
+  const activeAdminPermissionRole: AdminPermissionRole =
+    verifiedAdminRecord?.permissionRole || 'full_admin';
+  const activeAdminRoleLabel =
+    activeAdminPermissionRole === 'orders_only'
+      ? 'Orders Staff'
+      : activeAdminPermissionRole === 'inventory_only'
+      ? 'Inventory Staff'
+      : 'Full Admin';
+
+  const canAccessAdminTab = (tab: AdminTab): boolean => {
+    if (activeAdminPermissionRole === 'full_admin') return true;
+    if (activeAdminPermissionRole === 'orders_only') {
+      return (
+        tab === 'dashboard' ||
+        tab === 'orders' ||
+        tab === 'order_detail' ||
+        tab === 'delivery_boys' ||
+        tab === 'support'
+      );
+    }
+    if (activeAdminPermissionRole === 'inventory_only') {
+      return (
+        tab === 'dashboard' ||
+        tab === 'categories' ||
+        tab === 'products' ||
+        tab === 'promos'
+      );
+    }
+    return true;
+  };
+
+  useEffect(() => {
+    if (!canAccessAdminTab(adminTab)) {
+      setAdminTab('dashboard');
+    }
+  }, [activeAdminPermissionRole, adminTab]);
 
   const handleFirebaseEmailAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -754,6 +932,34 @@ export const AdminView: React.FC<Props> = ({
     );
   }
 
+  if (securitySettings.requireAdmin2FA && !admin2faVerified) {
+    return (
+      <div className="min-h-screen bg-[#F1F3F6] flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-lg p-6 text-center space-y-3">
+          <div className="w-12 h-12 rounded-xl bg-[#2874F0] text-[#FFE500] flex items-center justify-center mx-auto">
+            <i className="fa-solid fa-shield-halved text-xl"></i>
+          </div>
+          <h1 className="text-lg font-extrabold text-slate-900">
+            Admin Two-Factor Verification Required
+          </h1>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Signed in as <strong>{activeAdminEmail}</strong>. Complete the 6-digit 2FA verification to unlock the Smart Basket Admin Dashboard.
+          </p>
+        </div>
+        <TwoFactorModal
+          open={true}
+          uid={firebaseUser?.uid || verifiedAdminRecord?.uid || ''}
+          email={activeAdminEmail}
+          purpose="admin_portal"
+          title="Admin Portal 2FA Verification"
+          subtitle="Protect store orders, payouts, and customer records with Two-Factor Authentication."
+          onVerified={() => setAdmin2faVerified(true)}
+          onCancel={onExitAdmin}
+        />
+      </div>
+    );
+  }
+
   const revenue = liveOrders.filter((o) => o.status !== 'Cancelled').reduce((acc, o) => acc + o.total_amount, 0);
   const activeProducts = products.filter((p) => p.stock > 0).length;
   const cancellations = liveOrders.filter((o) => o.status === 'Cancelled').length;
@@ -824,6 +1030,21 @@ export const AdminView: React.FC<Props> = ({
   };
 
   const openProductModal = (prod?: Product) => {
+    const defaultHubId =
+      warehouses.find((w) => w.isDefault)?.id || warehouses[0]?.id || DEFAULT_WAREHOUSE_HUB_ID;
+    const primaryHubId = prod?.primaryWarehouseId || defaultHubId;
+    const baseStock = prod ? prod.stock : 20;
+    const normalizedWh = normalizeWarehouseStockMap(prod?.warehouseStock, baseStock, primaryHubId);
+    const whDraft: Record<string, string> = {};
+    warehouses.forEach((hub) => {
+      whDraft[hub.id] = String(normalizedWh[hub.id] ?? 0);
+    });
+    Object.entries(normalizedWh).forEach(([hubId, qty]) => {
+      if (!(hubId in whDraft)) {
+        whDraft[hubId] = String(qty);
+      }
+    });
+
     setEditingProd(prod || null);
     setProdCatId(prod ? prod.cat_id : categories[0]?.id || 1);
     setProdName(prod ? prod.name : '');
@@ -832,7 +1053,9 @@ export const AdminView: React.FC<Props> = ({
     setProdHighlightsSpec(prod && Array.isArray(prod.highlights) ? prod.highlights.join('\n') : '');
     setProdPrice(prod ? String(prod.price) : '');
     setProdMrp(prod ? String(getEffectiveMrp(prod.price, prod.mrp)) : '');
-    setProdStock(prod ? String(prod.stock) : '20');
+    setProdStock(String(baseStock));
+    setProdPrimaryWarehouseId(primaryHubId);
+    setProdWarehouseStock(whDraft);
     setProdImage(prod ? prod.image : ASSETS.smartphone);
     setProdGalleryImages(
       prod && Array.isArray(prod.images)
@@ -883,7 +1106,15 @@ export const AdminView: React.FC<Props> = ({
     showLoader('Saving product...');
     const priceNum = Number(prodPrice);
     const mrpNum = Number(prodMrp);
-    const stockNum = Math.max(0, Math.floor(Number(prodStock) || 0));
+    const parsedWhStock: Record<string, number> = {};
+    Object.entries(prodWarehouseStock).forEach(([hubId, val]) => {
+      parsedWhStock[hubId] = Math.max(0, Math.floor(Number(val) || 0));
+    });
+    const hasWhEntries = Object.keys(parsedWhStock).length > 0;
+    const whSum = Object.values(parsedWhStock).reduce((sum, n) => sum + n, 0);
+    const stockNum = hasWhEntries
+      ? whSum
+      : Math.max(0, Math.floor(Number(prodStock) || 0));
     const allImages = Array.from(new Set([prodImage, ...prodGalleryImages].filter(Boolean))).slice(0, 4);
     const parsedVariants = parseVariantSpecString(prodVariantsSpec);
     const parsedHighlights = prodHighlightsSpec
@@ -901,6 +1132,8 @@ export const AdminView: React.FC<Props> = ({
       rating: editingProd?.rating,
       reviews: editingProd?.reviews,
       stock: stockNum,
+      warehouseStock: hasWhEntries ? parsedWhStock : { [prodPrimaryWarehouseId]: stockNum },
+      primaryWarehouseId: prodPrimaryWarehouseId,
       image: prodImage,
       images: allImages,
       variants: parsedVariants.length > 0 ? parsedVariants : undefined,
@@ -1436,19 +1669,35 @@ export const AdminView: React.FC<Props> = ({
 
   const handleGrantAdminRole = async (e: React.FormEvent) => {
     e.preventDefault();
-    showLoader('Authorizing admin in Firestore...');
+    showLoader('Authorizing staff / admin in Firestore...');
     const res = await grantAdminRoleFirestore({
       email: newAdminEmail,
       name: newAdminName,
+      permissionRole: newAdminRole,
       addedBy: activeAdminEmail || activeAdminDisplayName,
     });
     hideLoader();
     if (res.success) {
       setNewAdminEmail('');
       setNewAdminName('');
+      setNewAdminRole('full_admin');
     }
     showModal({
-      title: res.success ? 'Admin Access Granted' : 'Validation Error',
+      title: res.success ? 'Staff Access Granted' : 'Validation Error',
+      message: res.message,
+      type: res.success ? 'success' : 'error',
+    });
+  };
+
+  const handleUpdateStaffPermissionRole = async (
+    adminRec: AdminRecord,
+    nextRole: AdminPermissionRole
+  ) => {
+    showLoader('Updating staff permission role...');
+    const res = await updateAdminPermissionRoleFirestore(adminRec, nextRole);
+    hideLoader();
+    showModal({
+      title: res.success ? 'Permission Updated' : 'Update Notice',
       message: res.message,
       type: res.success ? 'success' : 'error',
     });
@@ -1549,7 +1798,9 @@ export const AdminView: React.FC<Props> = ({
           </div>
 
           <nav className="hidden lg:flex items-center gap-3 text-xs font-semibold text-blue-100">
-            {(['dashboard', 'finance', 'orders', 'products', 'categories', 'promos', 'support', 'delivery_boys', 'sellers', 'users', 'settings'] as AdminTab[]).map((t) => (
+            {(['dashboard', 'finance', 'orders', 'products', 'categories', 'promos', 'support', 'delivery_boys', 'sellers', 'users', 'settings'] as AdminTab[])
+              .filter((t) => canAccessAdminTab(t))
+              .map((t) => (
               <button
                 key={t}
                 type="button"
@@ -1594,7 +1845,9 @@ export const AdminView: React.FC<Props> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setAdminTab('settings')}
+              onClick={() => {
+                if (canAccessAdminTab('settings')) setAdminTab('settings');
+              }}
               className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/20 transition text-left"
             >
               <span className="w-7 h-7 rounded-full bg-[#FFE500] text-[#2874F0] text-xs font-extrabold flex items-center justify-center shrink-0">
@@ -1603,7 +1856,7 @@ export const AdminView: React.FC<Props> = ({
               <div className="leading-tight min-w-0">
                 <p className="text-[11px] sm:text-xs font-bold text-white truncate max-w-[105px] sm:max-w-none">{activeAdminDisplayName}</p>
                 <span className="inline-block text-[9px] font-extrabold uppercase tracking-wide px-1.5 py-0.2 rounded bg-[#FFE500] text-[#2874F0]">
-                  Verified Admin
+                  {activeAdminRoleLabel}
                 </span>
               </div>
             </button>
@@ -1654,7 +1907,9 @@ export const AdminView: React.FC<Props> = ({
             { id: 'sellers', label: 'Sellers Management', icon: 'fa-store', badge: sellerAttentionCount },
             { id: 'users', label: 'Users', icon: 'fa-users' },
             { id: 'settings', label: 'Settings', icon: 'fa-gear' },
-          ].map((item) => (
+          ]
+            .filter((item) => canAccessAdminTab(item.id as AdminTab))
+            .map((item) => (
             <button
               key={item.id}
               type="button"
@@ -1729,6 +1984,34 @@ export const AdminView: React.FC<Props> = ({
                 <i className="fa-solid fa-plus mr-1.5"></i>Add Product
               </button>
             </div>
+
+            {flaggedOrdersCount > 0 && (
+              <div className="rounded-xl border border-rose-300 bg-rose-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                    <i className="fa-solid fa-shield-virus text-base"></i>
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-extrabold text-rose-950">
+                      Automated Fraud Alert: {flaggedOrdersCount} Suspicious Order{flaggedOrdersCount === 1 ? '' : 's'} Flagged
+                    </h2>
+                    <p className="text-xs text-rose-800 mt-0.5">
+                      Detected high-risk signals (failed Delivery OTPs, high-value new-account COD, rapid bursts, or blocked pincodes/users).
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderFraudFilter('flagged');
+                    setAdminTab('orders');
+                  }}
+                  className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold transition shrink-0"
+                >
+                  Review Fraud Alerts
+                </button>
+              </div>
+            )}
 
             <div>
               <h1 className="text-lg font-extrabold text-slate-900">Dashboard Overview</h1>
@@ -1806,6 +2089,15 @@ export const AdminView: React.FC<Props> = ({
                 </button>
               </div>
             </div>
+
+            {/* Live Sales, Revenue, Top Categories, COD vs Razorpay & GST Reports */}
+            <AdminAnalyticsPanel
+              orders={liveOrders}
+              products={products}
+              categories={categories}
+              storeSettings={storeSettings}
+              showModal={(title, message, type) => showModal({ title, message, type })}
+            />
           </>
         )}
 
@@ -1871,6 +2163,27 @@ export const AdminView: React.FC<Props> = ({
                         <span className="font-semibold text-[#388E3C]">Stock: {prod.stock}</span>
                       )}
                     </div>
+                    {/* Warehouse Stock Allocation */}
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {Object.entries(
+                        normalizeWarehouseStockMap(
+                          prod.warehouseStock,
+                          prod.stock,
+                          prod.primaryWarehouseId || DEFAULT_WAREHOUSE_HUB_ID
+                        )
+                      ).map(([hubId, qty]) => {
+                        const hub = warehouses.find((w) => w.id === hubId);
+                        const label = hub ? hub.name.split(' - ')[0] : 'Bawana Hub';
+                        return (
+                          <span
+                            key={hubId}
+                            className="text-[10px] font-semibold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded tabular-nums"
+                          >
+                            {label}: {qty}
+                          </span>
+                        );
+                      })}
+                    </div>
                     <div className="mt-2.5 flex items-center gap-2">
                       <button type="button" onClick={() => openProductModal(prod)} className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100">
                         <i className="fa-solid fa-pen mr-1"></i>Edit
@@ -1888,12 +2201,22 @@ export const AdminView: React.FC<Props> = ({
 
         {adminTab === 'orders' && (() => {
           const returnRequestedCount = liveOrders.filter((o) => o.status === 'Return Requested').length;
+          const visibleOrders =
+            orderFraudFilter === 'flagged'
+              ? liveOrders.filter((o) => fraudMap.get(o.id)?.flagged)
+              : liveOrders;
           return (
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <h1 className="text-xl font-extrabold text-slate-900">Orders ({liveOrders.length})</h1>
+                  {flaggedOrdersCount > 0 && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-100 border border-rose-300 text-rose-900 text-xs font-extrabold">
+                      <i className="fa-solid fa-triangle-exclamation text-[11px]"></i>
+                      <span>{flaggedOrdersCount} Fraud Risk</span>
+                    </span>
+                  )}
                   {returnRequestedCount > 0 && (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold">
                       <i className="fa-solid fa-rotate-left text-[11px]"></i>
@@ -1901,37 +2224,67 @@ export const AdminView: React.FC<Props> = ({
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-500 mt-0.5">Update any order status, courier tracking, or process 7-day return/refund requests live</p>
+                <p className="text-xs text-slate-500 mt-0.5">Update any order status, review automated fraud alerts, courier tracking, or process 7-day return/refund requests live</p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const res = exportOrdersToCsv(liveOrders, 'smart-basket-admin-orders');
-                  showModal({
-                    title: 'CSV Report Exported',
-                    message: `Downloaded ${res.filename} with ${res.exportedCount} order record${res.exportedCount === 1 ? '' : 's'}.`,
-                    type: 'success',
-                  });
-                }}
-                className="px-3.5 py-2 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition shrink-0"
-              >
-                <i className="fa-solid fa-file-csv text-[#FFE500]"></i>
-                <span>Export Orders CSV</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setOrderFraudFilter('all')}
+                    className={`px-3 py-1.5 rounded-md text-xs font-bold transition ${
+                      orderFraudFilter === 'all'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    All Orders
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOrderFraudFilter('flagged')}
+                    className={`px-3 py-1.5 rounded-md text-xs font-bold transition inline-flex items-center gap-1 ${
+                      orderFraudFilter === 'flagged'
+                        ? 'bg-rose-600 text-white shadow-2xs'
+                        : 'text-rose-700 hover:bg-rose-50'
+                    }`}
+                  >
+                    <i className="fa-solid fa-shield-virus text-[11px]"></i>
+                    <span>Fraud Alerts ({flaggedOrdersCount})</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = exportOrdersToCsv(visibleOrders, 'smart-basket-admin-orders');
+                    showModal({
+                      title: 'CSV Report Exported',
+                      message: `Downloaded ${res.filename} with ${res.exportedCount} order record${res.exportedCount === 1 ? '' : 's'}.`,
+                      type: 'success',
+                    });
+                  }}
+                  className="px-3.5 py-2 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition shrink-0"
+                >
+                  <i className="fa-solid fa-file-csv text-[#FFE500]"></i>
+                  <span>Export Orders CSV</span>
+                </button>
+              </div>
             </div>
             {/* Mobile Responsive Order Cards (Zero horizontal overflow on 360px–414px) */}
             <div className="md:hidden space-y-3">
-              {liveOrders.length === 0 ? (
+              {visibleOrders.length === 0 ? (
                 <div className="bg-white rounded-xl border border-slate-200/80 p-8 text-center text-xs text-slate-500">
-                  No orders placed yet.
+                  {orderFraudFilter === 'flagged'
+                    ? 'No suspicious orders flagged by automated fraud checks.'
+                    : 'No orders placed yet.'}
                 </div>
               ) : (
-                liveOrders.map((ord) => {
+                visibleOrders.map((ord) => {
                   const normalizedValue = normalizeOrderStatus(ord.status);
                   const isReturnReq = normalizedValue === 'Return Requested';
                   const isReturnApproved = normalizedValue === 'Return Approved';
                   const isActiveDispatchable = !['Delivered', 'Cancelled', 'Refunded'].includes(normalizedValue);
                   const isCourierDispatched = ord.dispatchMode === 'courier' || (!ord.deliveryBoyId && Boolean(ord.trackingId));
+                  const fraud = fraudMap.get(ord.id);
                   return (
                     <div
                       key={`mob-${ord.docId || ord.id}`}
@@ -1941,7 +2294,9 @@ export const AdminView: React.FC<Props> = ({
                         setAdminTab('order_detail');
                       }}
                       className={`w-full max-w-full overflow-hidden rounded-xl border p-3.5 space-y-3 cursor-pointer transition ${
-                        isReturnReq
+                        fraud?.flagged
+                          ? 'bg-rose-50/70 border-rose-300'
+                          : isReturnReq
                           ? 'bg-amber-50/70 border-amber-300'
                           : 'bg-white border-slate-200/80'
                       }`}
@@ -1953,12 +2308,28 @@ export const AdminView: React.FC<Props> = ({
                             <span className="font-mono text-sm font-extrabold text-slate-900 tabular-nums">
                               #{ord.id}
                             </span>
+                            {fraud?.flagged && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-extrabold uppercase tracking-wide">
+                                Fraud Risk ({fraud.level})
+                              </span>
+                            )}
+                            {ord.fraudReviewStatus === 'cleared' && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-extrabold uppercase tracking-wide">
+                                Verified Safe
+                              </span>
+                            )}
                             {isReturnReq && (
                               <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white text-[9px] font-extrabold uppercase tracking-wide">
                                 Return Requested
                               </span>
                             )}
                           </div>
+                          {fraud?.flagged && fraud.reasons[0] && (
+                            <p className="text-[11px] font-semibold text-rose-700 mt-1">
+                              <i className="fa-solid fa-triangle-exclamation mr-1 text-[10px]"></i>
+                              {fraud.reasons[0]}
+                            </p>
+                          )}
                           <p className="text-[11px] text-slate-500 mt-0.5">
                             {new Date(ord.created_at).toLocaleDateString('en-IN', {
                               day: '2-digit',
@@ -2124,6 +2495,37 @@ export const AdminView: React.FC<Props> = ({
                               Mark Refunded
                             </button>
                           )}
+                          {ord.fraudReviewStatus !== 'cleared' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleFraudReviewAction(
+                                  ord,
+                                  'cleared',
+                                  'Verified & approved safe by Admin'
+                                )
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[11px] font-bold transition"
+                            >
+                              Verify / Approve
+                            </button>
+                          )}
+                          {ord.fraudReviewStatus !== 'under_review' &&
+                            ord.fraudReviewStatus !== 'blocked' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleFraudReviewAction(
+                                    ord,
+                                    'under_review',
+                                    'Flagged suspicious by Admin for verification'
+                                  )
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-bold transition"
+                              >
+                                Flag Suspicious
+                              </button>
+                            )}
                           <button
                             type="button"
                             onClick={() => setInvoiceModalOrder(ord)}
@@ -2163,19 +2565,22 @@ export const AdminView: React.FC<Props> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
-                    {liveOrders.length === 0 ? (
+                    {visibleOrders.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="py-8 text-center text-xs text-slate-500">
-                          No orders placed yet.
+                          {orderFraudFilter === 'flagged'
+                            ? 'No suspicious orders flagged by automated fraud checks.'
+                            : 'No orders placed yet.'}
                         </td>
                       </tr>
                     ) : (
-                      liveOrders.map((ord) => {
+                      visibleOrders.map((ord) => {
                         const normalizedValue = normalizeOrderStatus(ord.status);
                         const isReturnReq = normalizedValue === 'Return Requested';
                         const isReturnApproved = normalizedValue === 'Return Approved';
                         const isActiveDispatchable = !['Delivered', 'Cancelled', 'Refunded'].includes(normalizedValue);
                         const isCourierDispatched = ord.dispatchMode === 'courier' || (!ord.deliveryBoyId && Boolean(ord.trackingId));
+                        const fraud = fraudMap.get(ord.id);
                         return (
                           <tr
                             key={ord.docId || ord.id}
@@ -2185,12 +2590,29 @@ export const AdminView: React.FC<Props> = ({
                               setAdminTab('order_detail');
                             }}
                             className={`cursor-pointer transition ${
-                              isReturnReq ? 'bg-amber-50/70 hover:bg-amber-50' : 'hover:bg-slate-50'
+                              fraud?.flagged
+                                ? 'bg-rose-50/70 hover:bg-rose-50'
+                                : isReturnReq
+                                ? 'bg-amber-50/70 hover:bg-amber-50'
+                                : 'hover:bg-slate-50'
                             }`}
                           >
                             <td className="py-3.5 px-4 font-mono font-bold text-slate-900 tabular-nums">
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span>#{ord.id}</span>
+                                {fraud?.flagged && (
+                                  <span
+                                    title={fraud.reasons.join(' · ')}
+                                    className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-sans text-[9px] font-extrabold uppercase tracking-wide"
+                                  >
+                                    Fraud Risk ({fraud.level})
+                                  </span>
+                                )}
+                                {ord.fraudReviewStatus === 'cleared' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-sans text-[9px] font-extrabold uppercase tracking-wide">
+                                    Safe
+                                  </span>
+                                )}
                                 {isReturnReq && (
                                   <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white font-sans text-[9px] font-extrabold uppercase tracking-wide">
                                     Return Requested
@@ -2200,6 +2622,11 @@ export const AdminView: React.FC<Props> = ({
                               <div className="text-[10px] font-sans font-normal text-slate-400">
                                 {new Date(ord.created_at).toLocaleDateString('en-IN')}
                               </div>
+                              {fraud?.flagged && fraud.reasons[0] && (
+                                <p className="text-[10px] font-sans font-semibold text-rose-700 mt-1 max-w-[200px] truncate" title={fraud.reasons.join(' | ')}>
+                                  {fraud.reasons[0]}
+                                </p>
+                              )}
                             </td>
                             <td className="py-3.5 px-4">
                               <p className="font-semibold text-slate-800">{ord.name}</p>
@@ -2331,6 +2758,37 @@ export const AdminView: React.FC<Props> = ({
                                     Mark Refunded
                                   </button>
                                 )}
+                                {ord.fraudReviewStatus !== 'cleared' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleFraudReviewAction(
+                                        ord,
+                                        'cleared',
+                                        'Verified & approved safe by Admin'
+                                      )
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[11px] font-bold transition whitespace-nowrap"
+                                  >
+                                    Verify / Approve
+                                  </button>
+                                ) : null}
+                                {ord.fraudReviewStatus !== 'under_review' &&
+                                  ord.fraudReviewStatus !== 'blocked' && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleFraudReviewAction(
+                                          ord,
+                                          'under_review',
+                                          'Flagged suspicious by Admin'
+                                        )
+                                      }
+                                      className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-bold transition whitespace-nowrap"
+                                    >
+                                      Flag Suspicious
+                                    </button>
+                                  )}
                                 <button
                                   type="button"
                                   onClick={() => setInvoiceModalOrder(ord)}
@@ -2396,6 +2854,95 @@ export const AdminView: React.FC<Props> = ({
                 </a>
               </div>
             </div>
+
+            {(() => {
+              const activeFraud = fraudMap.get(activeOrder.id);
+              if (!activeFraud) return null;
+              const isFlagged = activeFraud.flagged;
+              return (
+                <div
+                  className={`rounded-xl border p-4 space-y-3 ${
+                    isFlagged
+                      ? 'border-rose-300 bg-rose-50'
+                      : activeOrder.fraudReviewStatus === 'cleared'
+                      ? 'border-emerald-200 bg-emerald-50/70'
+                      : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold uppercase tracking-wide ${
+                          activeFraud.level === 'HIGH'
+                            ? 'bg-rose-600 text-white'
+                            : activeFraud.level === 'MEDIUM'
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-emerald-600 text-white'
+                        }`}
+                      >
+                        Fraud Risk: {activeFraud.level} ({activeFraud.score}/100)
+                      </span>
+                      {typeof activeOrder.failedOtpAttempts === 'number' &&
+                        activeOrder.failedOtpAttempts > 0 && (
+                          <span className="text-[11px] font-bold text-rose-700">
+                            Failed Delivery OTPs: {activeOrder.failedOtpAttempts}
+                          </span>
+                        )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleFraudReviewAction(activeOrder, 'cleared', 'Verified safe by Admin')
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition"
+                      >
+                        Approve Safe
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleFraudReviewAction(
+                            activeOrder,
+                            'under_review',
+                            'Placed on hold for manual verification'
+                          )
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition"
+                      >
+                        Hold Review
+                      </button>
+                      {activeOrder.status !== 'Cancelled' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleFraudReviewAction(
+                              activeOrder,
+                              'blocked',
+                              'Cancelled due to automated fraud risk alert'
+                            )
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition"
+                        >
+                          Block &amp; Cancel
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {activeFraud.reasons.length > 0 ? (
+                    <ul className="text-xs text-slate-800 space-y-1 list-disc list-inside">
+                      {activeFraud.reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-xs text-slate-600">
+                      No automated fraud risk anomalies detected for this order.
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
 
             {activeOrder.status === 'Cancelled' && activeOrder.cancelReason && (
               <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-900 flex items-start gap-2.5">
@@ -3551,14 +4098,14 @@ export const AdminView: React.FC<Props> = ({
                 </button>
               </form>
 
-              {/* Authorized Firebase Admins (RBAC Management) */}
+              {/* Staff & Sub-Admin Permissions Manager (RBAC) */}
               <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
                 <div>
                   <h2 className="text-base font-extrabold text-slate-900">
-                    Authorized Firebase Admins
+                    Staff &amp; Sub-Admin Permissions
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Only accounts in Firestore <span className="font-mono">admins</span> or <span className="font-mono">users/{'{uid}'}.role = &quot;admin&quot;</span> can open Admin Panel.
+                    Assign granular Admin Panel roles in Firestore <span className="font-mono">admins</span>: Full Admin, Orders &amp; Dispatch Only, or Inventory &amp; Catalog Only.
                   </p>
                 </div>
 
@@ -3569,23 +4116,34 @@ export const AdminView: React.FC<Props> = ({
                       value={newAdminEmail}
                       onChange={(e) => setNewAdminEmail(e.target.value)}
                       required
-                      placeholder="New admin Firebase email"
+                      placeholder="Staff / Sub-Admin Firebase email"
                       className="h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:border-[#2874F0] focus:outline-none"
                     />
                     <input
                       type="text"
                       value={newAdminName}
                       onChange={(e) => setNewAdminName(e.target.value)}
-                      placeholder="Display name (optional)"
+                      placeholder="Staff name (optional)"
                       className="h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:border-[#2874F0] focus:outline-none"
                     />
                   </div>
-                  <button
-                    type="submit"
-                    className="w-full h-10 rounded-xl bg-[#2E7D32] text-white text-xs font-bold hover:bg-emerald-800 transition"
-                  >
-                    <i className="fa-solid fa-user-shield mr-1.5"></i>Grant Admin Role
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <select
+                      value={newAdminRole}
+                      onChange={(e) => setNewAdminRole(e.target.value as AdminPermissionRole)}
+                      className="h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    >
+                      <option value="full_admin">Full Admin (All Modules)</option>
+                      <option value="orders_only">Orders Only (Orders, Riders &amp; Support)</option>
+                      <option value="inventory_only">Inventory Only (Products, Categories &amp; Coupons)</option>
+                    </select>
+                    <button
+                      type="submit"
+                      className="h-10 rounded-xl bg-[#2E7D32] text-white text-xs font-bold hover:bg-emerald-800 transition"
+                    >
+                      <i className="fa-solid fa-user-shield mr-1.5"></i>Grant Staff Access
+                    </button>
+                  </div>
                 </form>
 
                 <div className="divide-y divide-slate-100">
@@ -3594,21 +4152,134 @@ export const AdminView: React.FC<Props> = ({
                       Synced with Firestore <span className="font-mono">admins</span> collection.
                     </p>
                   ) : (
-                    liveAdmins.map((adm) => (
-                      <div key={adm.docId || adm.uid} className="py-2.5 flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-slate-900 truncate">{adm.name}</p>
-                          <p className="text-[11px] text-slate-500 truncate">{adm.email}</p>
+                    liveAdmins.map((adm) => {
+                      const roleVal: AdminPermissionRole = adm.permissionRole || 'full_admin';
+                      return (
+                        <div key={adm.docId || adm.uid} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-bold text-slate-900 truncate">{adm.name}</p>
+                            <p className="text-[11px] text-slate-500 truncate">{adm.email}</p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <select
+                              aria-label={`Permission role for ${adm.email}`}
+                              value={roleVal}
+                              onChange={(e) =>
+                                handleUpdateStaffPermissionRole(
+                                  adm,
+                                  e.target.value as AdminPermissionRole
+                                )
+                              }
+                              className="h-8 px-2 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-700 focus:border-[#2874F0] focus:outline-none"
+                            >
+                              <option value="full_admin">Full Admin</option>
+                              <option value="orders_only">Orders Only</option>
+                              <option value="inventory_only">Inventory Only</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => handleRevokeAdminRole(adm)}
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-600 text-[11px] font-bold hover:bg-rose-100 shrink-0"
+                            >
+                              Revoke
+                            </button>
+                          </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleRevokeAdminRole(adm)}
-                          className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-600 text-[11px] font-bold hover:bg-rose-100 shrink-0"
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Fraud Protection & Two-Factor Auth (2FA) Security Settings (Full Width) */}
+            <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900">
+                  Fraud Protection &amp; Two-Factor Authentication (2FA)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Synced to Firestore (<span className="font-mono">settings/security</span>). Orders matching blocked pincodes or high-risk signals trigger automatic Fraud Alerts.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* 2FA Policies */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                  <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                    2FA Security Enforcement
+                  </p>
+                  <label className="flex items-center justify-between gap-3 text-xs font-semibold text-slate-800 cursor-pointer">
+                    <span>Require 2FA Verification for Admin Portal</span>
+                    <input
+                      type="checkbox"
+                      checked={securitySettings.requireAdmin2FA}
+                      disabled={savingSecurity}
+                      onChange={(e) => handleToggleSecurityFlag('requireAdmin2FA', e.target.checked)}
+                      className="w-4 h-4 accent-[#2874F0]"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3 text-xs font-semibold text-slate-800 cursor-pointer">
+                    <span>Require 2FA Verification for Seller Payouts</span>
+                    <input
+                      type="checkbox"
+                      checked={securitySettings.requireSellerPayout2FA}
+                      disabled={savingSecurity}
+                      onChange={(e) =>
+                        handleToggleSecurityFlag('requireSellerPayout2FA', e.target.checked)
+                      }
+                      className="w-4 h-4 accent-[#2874F0]"
+                    />
+                  </label>
+                </div>
+
+                {/* Blocked Pincodes */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                  <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                    Blocked High-Risk Pincodes ({securitySettings.blockedPincodes.length})
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={blockedPinInput}
+                      onChange={(e) =>
+                        setBlockedPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))
+                      }
+                      placeholder="Enter 6-digit pincode"
+                      className="flex-1 h-9 px-3 rounded-lg bg-white border border-slate-200 text-xs font-mono focus:border-[#2874F0] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingSecurity || blockedPinInput.length !== 6}
+                      onClick={handleAddBlockedPincode}
+                      className="px-3.5 h-9 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50 transition"
+                    >
+                      Block Pin
+                    </button>
+                  </div>
+                  {securitySettings.blockedPincodes.length === 0 ? (
+                    <p className="text-[11px] text-slate-500">No blocked pincodes configured.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {securitySettings.blockedPincodes.map((pin) => (
+                        <span
+                          key={pin}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-100 text-rose-800 text-xs font-mono font-bold"
                         >
-                          Revoke
-                        </button>
-                      </div>
-                    ))
+                          {pin}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveBlockedPincode(pin)}
+                            className="hover:text-rose-950 font-sans"
+                            aria-label={`Remove blocked pincode ${pin}`}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
                   )}
                 </div>
               </div>
@@ -3691,6 +4362,28 @@ export const AdminView: React.FC<Props> = ({
                 </div>
               )}
             </div>
+
+            {/* Multi-Warehouse Hub Manager & Store Data Backup / Export */}
+            <div className="lg:col-span-2">
+              <AdminWarehouseBackupPanel
+                warehouses={warehouses}
+                products={products}
+                categories={categories}
+                orders={liveOrders}
+                sellers={liveSellers}
+                users={liveUsers}
+                promos={livePromos}
+                storeSettings={storeSettings}
+                onWarehousesUpdated={(next) => setWarehouses(next)}
+                onToast={(text, type) =>
+                  showModal({
+                    title: type === 'error' ? 'Error' : type === 'info' ? 'Notice' : 'Success',
+                    message: text,
+                    type: type || 'success',
+                  })
+                }
+              />
+            </div>
           </div>
         )}
 
@@ -3709,13 +4402,25 @@ export const AdminView: React.FC<Props> = ({
         )}
 
         {adminTab === 'promos' && (
-          <AdminPromosPanel
-            deliverySettings={deliverySettings}
-            promoCodes={livePromos}
-            showLoader={showLoader}
-            hideLoader={hideLoader}
-            showModal={showModal}
-          />
+          <div className="space-y-6">
+            <AdminBroadcastPanel
+              broadcasts={broadcastNotifications}
+              onToast={(text, type) =>
+                showModal({
+                  title: type === 'error' ? 'Broadcast Error' : 'Notification Broadcast',
+                  message: text,
+                  type: type || 'success',
+                })
+              }
+            />
+            <AdminPromosPanel
+              deliverySettings={deliverySettings}
+              promoCodes={livePromos}
+              showLoader={showLoader}
+              hideLoader={hideLoader}
+              showModal={showModal}
+            />
+          </div>
         )}
 
         {adminTab === 'support' && (
@@ -3739,7 +4444,7 @@ export const AdminView: React.FC<Props> = ({
       </main>
 
       {/* Admin Mobile Bottom Nav */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 pb-[env(safe-area-inset-bottom)]">
         <div className="grid grid-cols-6 h-14 items-center">
           {[
             { id: 'dashboard', label: 'Home', icon: 'fa-chart-pie' },
@@ -3748,7 +4453,9 @@ export const AdminView: React.FC<Props> = ({
             { id: 'finance', label: 'Finance', icon: 'fa-scale-balanced' },
             { id: 'sellers', label: 'Sellers', icon: 'fa-store' },
             { id: 'users', label: 'Users', icon: 'fa-users' },
-          ].map((b) => (
+          ]
+            .filter((b) => canAccessAdminTab(b.id as AdminTab))
+            .map((b) => (
             <button
               key={b.id}
               type="button"
@@ -3836,8 +4543,74 @@ export const AdminView: React.FC<Props> = ({
                   <input type="number" min="1" value={prodMrp} onChange={(e) => setProdMrp(e.target.value)} placeholder="Optional" className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm" />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Stock Quantity</label>
-                  <input type="number" min="0" value={prodStock} onChange={(e) => setProdStock(e.target.value)} required placeholder="0" className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm" />
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Total Stock</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={prodStock}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setProdStock(val);
+                      setProdWarehouseStock((prev) => ({
+                        ...prev,
+                        [prodPrimaryWarehouseId]: val,
+                      }));
+                    }}
+                    required
+                    placeholder="0"
+                    className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+              {/* Multi-Warehouse Stock Allocation */}
+              <div className="p-3 rounded-xl bg-blue-50/50 border border-blue-100 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#2874F0]">
+                    Warehouse Stock Allocation
+                  </span>
+                  <select
+                    value={prodPrimaryWarehouseId}
+                    onChange={(e) => setProdPrimaryWarehouseId(e.target.value)}
+                    className="h-7 px-2 rounded-lg bg-white border border-blue-200 text-[11px] font-semibold text-slate-700"
+                    aria-label="Primary dispatch warehouse"
+                  >
+                    {warehouses.map((hub) => (
+                      <option key={hub.id} value={hub.id}>
+                        Primary: {hub.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {warehouses.map((hub) => (
+                    <div
+                      key={hub.id}
+                      className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-bold text-slate-800 truncate">{hub.name}</p>
+                        <p className="text-[10px] text-slate-400">PIN {hub.pincode}</p>
+                      </div>
+                      <input
+                        type="number"
+                        min="0"
+                        value={prodWarehouseStock[hub.id] ?? '0'}
+                        onChange={(e) => {
+                          const nextMap = {
+                            ...prodWarehouseStock,
+                            [hub.id]: e.target.value,
+                          };
+                          setProdWarehouseStock(nextMap);
+                          const total = Object.values(nextMap).reduce(
+                            (sum, v) => sum + Math.max(0, Math.floor(Number(v) || 0)),
+                            0
+                          );
+                          setProdStock(String(total));
+                        }}
+                        className="w-20 h-8 px-2 rounded-lg bg-slate-50 border border-slate-200 text-xs font-bold text-right tabular-nums"
+                      />
+                    </div>
+                  ))}
                 </div>
               </div>
               <div>

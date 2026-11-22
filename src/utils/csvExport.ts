@@ -1,10 +1,30 @@
 import {
+  Category,
   Order,
+  Product,
+  PromoCode,
   SELLER_PLATFORM_COMMISSION_RATE,
+  SellerProfile,
+  StoreSettings,
+  User,
+  WarehouseHub,
   extractPincodeFromAddress,
   getOrderStatusLabel,
   isOnlinePaidOrder,
+  normalizeSellerStatus,
 } from '../types';
+
+function triggerDownload(content: string, filename: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 function escapeCsvCell(value: string | number | null | undefined): string {
   const str = String(value ?? '');
@@ -109,4 +129,245 @@ export function exportOrdersToCsv(orders: Order[], filenamePrefix = 'smart-baske
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 
   return { exportedCount: orders.length, filename };
+}
+
+export function buildGstSalesCsvContent(orders: Order[]): string {
+  const headers = [
+    'Invoice Number',
+    'Order ID',
+    'Order Date',
+    'Customer Name',
+    'Delivery Pincode',
+    'Payment Mode',
+    'Razorpay Payment ID',
+    'Taxable Value (INR)',
+    'CGST 9% (INR)',
+    'SGST 9% (INR)',
+    'Total GST 18% (INR)',
+    'Grand Total (INR)',
+    'Order Status',
+  ];
+
+  const rows = orders.map((ord) => {
+    const grandTotal = roundMoney(Number(ord.total_amount ?? ord.total ?? 0));
+    const isVoided = ord.status === 'Cancelled' || ord.status === 'Refunded';
+    const taxableValue = isVoided ? 0 : roundMoney(grandTotal / 1.18);
+    const totalGst = isVoided ? 0 : roundMoney(grandTotal - taxableValue);
+    const cgst = isVoided ? 0 : roundMoney(totalGst / 2);
+    const sgst = isVoided ? 0 : roundMoney(totalGst - cgst);
+    const pincode = extractPincodeFromAddress(ord.address, ord.pincode) || '110039';
+    const paymentMode = isOnlinePaidOrder(ord) ? 'Razorpay Online' : 'COD';
+
+    const formattedDate = new Date(ord.created_at).toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+
+    return [
+      `INV-SB-${ord.id}`,
+      `#${ord.id}`,
+      formattedDate,
+      ord.name || 'Customer',
+      pincode,
+      paymentMode,
+      ord.razorpayPaymentId || '-',
+      taxableValue.toFixed(2),
+      cgst.toFixed(2),
+      sgst.toFixed(2),
+      totalGst.toFixed(2),
+      (isVoided ? 0 : grandTotal).toFixed(2),
+      getOrderStatusLabel(ord.status),
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
+
+  return '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+}
+
+export function exportGstSalesReportCsv(
+  orders: Order[],
+  filenamePrefix = 'smart-basket-gst-sales-report'
+): { exportedCount: number; filename: string } {
+  const csv = buildGstSalesCsvContent(orders);
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const filename = `${filenamePrefix}-${dateStamp}.csv`;
+
+  triggerDownload(csv, filename, 'text/csv;charset=utf-8;');
+
+  return { exportedCount: orders.length, filename };
+}
+
+export function exportProductsToCsv(
+  products: Product[],
+  categories: Category[] = [],
+  warehouses: WarehouseHub[] = []
+): { exportedCount: number; filename: string } {
+  const catMap = new Map(categories.map((c) => [c.id, c.name]));
+  const whNameMap = new Map(warehouses.map((w) => [w.id, w.name]));
+
+  const headers = [
+    'Product ID',
+    'Name',
+    'Category',
+    'Price (INR)',
+    'MRP (INR)',
+    'Total Stock',
+    'Warehouse Allocation',
+    'Seller',
+    'Rating',
+    'Reviews',
+    'Created At',
+  ];
+
+  const rows = products.map((p) => {
+    const whSummary = p.warehouseStock
+      ? Object.entries(p.warehouseStock)
+          .map(([id, qty]) => `${whNameMap.get(id) || id}: ${qty}`)
+          .join(' | ')
+      : `Bawana Main Hub - 110039: ${p.stock}`;
+    return [
+      p.id,
+      p.name,
+      catMap.get(p.cat_id) || `Cat #${p.cat_id}`,
+      roundMoney(p.price).toFixed(2),
+      p.mrp ? roundMoney(p.mrp).toFixed(2) : '',
+      p.stock,
+      whSummary,
+      p.sellerName || p.sellerEmail || 'Smart Basket Official',
+      p.rating || 0,
+      p.reviews || 0,
+      p.created_at,
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
+
+  const csv = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const filename = `smart-basket-products-${dateStamp}.csv`;
+  triggerDownload(csv, filename, 'text/csv;charset=utf-8;');
+  return { exportedCount: products.length, filename };
+}
+
+export function exportSellersToCsv(
+  sellers: SellerProfile[]
+): { exportedCount: number; filename: string } {
+  const headers = [
+    'Seller ID',
+    'Store Name',
+    'Owner Name',
+    'Email',
+    'Phone',
+    'GST / PAN',
+    'Pickup Address',
+    'Pickup Pincode',
+    'Payout Account',
+    'Status',
+    'Total Paid Out (INR)',
+    'Pending Payout (INR)',
+    'Joined On',
+  ];
+
+  const rows = sellers.map((s) =>
+    [
+      s.id,
+      s.storeName,
+      s.ownerName,
+      s.email,
+      s.phone,
+      s.gstOrPan || '',
+      s.pickupAddress,
+      s.pickupPincode || '',
+      s.payoutAccount || '',
+      normalizeSellerStatus(s.status),
+      roundMoney(s.totalPaidOut || 0).toFixed(2),
+      roundMoney(s.pendingPayoutAmount || 0).toFixed(2),
+      s.created_at,
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+
+  const csv = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const filename = `smart-basket-sellers-${dateStamp}.csv`;
+  triggerDownload(csv, filename, 'text/csv;charset=utf-8;');
+  return { exportedCount: sellers.length, filename };
+}
+
+export function exportUsersToCsv(users: User[]): { exportedCount: number; filename: string } {
+  const headers = [
+    'User ID',
+    'Name',
+    'Email',
+    'Phone',
+    'Role',
+    'Status',
+    'Smart Coins',
+    'Referral Code',
+    'Address',
+    'Joined On',
+  ];
+
+  const rows = users.map((u) =>
+    [
+      u.uid || u.id,
+      u.name,
+      u.email,
+      u.phone,
+      u.role || 'customer',
+      u.status || 'active',
+      u.smartCoinsBalance || 0,
+      u.referralCode || '',
+      u.address || '',
+      u.created_at,
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+
+  const csv = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const filename = `smart-basket-customers-${dateStamp}.csv`;
+  triggerDownload(csv, filename, 'text/csv;charset=utf-8;');
+  return { exportedCount: users.length, filename };
+}
+
+export function exportFullStoreBackupJson(payload: {
+  storeSettings?: StoreSettings;
+  warehouses: WarehouseHub[];
+  categories: Category[];
+  products: Product[];
+  orders: Order[];
+  sellers: SellerProfile[];
+  users: User[];
+  promos?: PromoCode[];
+}): { filename: string; recordCount: number } {
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const filename = `smart-basket-full-backup-${dateStamp}.json`;
+  const bundle = {
+    schemaVersion: '1.0',
+    brand: 'Smart Basket (Bawana, Delhi - 110039)',
+    exportedAt: new Date().toISOString(),
+    counts: {
+      warehouses: payload.warehouses.length,
+      categories: payload.categories.length,
+      products: payload.products.length,
+      orders: payload.orders.length,
+      sellers: payload.sellers.length,
+      customers: payload.users.length,
+      promos: payload.promos?.length || 0,
+    },
+    data: payload,
+  };
+
+  triggerDownload(JSON.stringify(bundle, null, 2), filename, 'application/json;charset=utf-8;');
+  const recordCount =
+    payload.products.length +
+    payload.orders.length +
+    payload.sellers.length +
+    payload.users.length;
+  return { filename, recordCount };
 }

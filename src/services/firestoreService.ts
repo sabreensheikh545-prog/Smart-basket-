@@ -69,6 +69,7 @@ import {
   saveStoreSettingsLocal,
   saveSupportTicketsLocal,
   saveWishlistIdsLocal,
+  setStoredCurrentRider,
   settleRiderCodCashLocal,
   shipOrderViaCourierLocal,
   submitRiderKycApplicationLocal,
@@ -77,23 +78,33 @@ import {
   updateOrderRiderLocationLocal,
   updateOrderStatusLocal,
   updateOrderTrackingLocal,
+  updateRiderDutyStatusLocal,
   updateSellerStatusLocal,
   verifyAndDeliverOrderLocal,
 } from '../store/localStore';
 import {
+  AdminPermissionRole,
   AdminRecord,
+  AppNotification,
+  AppNotificationType,
   CartEntry,
   Category,
   DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_RIDER_PER_ORDER_PAYOUT,
+  DEFAULT_SECURITY_SETTINGS,
   DEFAULT_STORE_SETTINGS,
+  DEFAULT_WAREHOUSES,
+  DEFAULT_WAREHOUSE_HUB_ID,
   DeliveryBoy,
   DeliverySettings,
+  FraudReviewStatus,
   Order,
   OrderItem,
   OrderStatus,
   PaymentAuditLog,
   PaymentStatus,
   PayoutRequest,
+  PriceDropAlert,
   Product,
   ProductQuestion,
   ProductReview,
@@ -102,16 +113,25 @@ import {
   RiderCashSettlement,
   RiderKycStatus,
   SavedAddress,
+  SecuritySettings,
   SellerPayoutRecord,
   SellerProfile,
   StoreBannerSettings,
   StoreSettings,
+  SupportChatMessage,
+  SupportChatThread,
   SupportTicket,
   SupportTicketCategory,
   SupportTicketStatus,
   User,
+  WalletTransaction,
+  WalletTransactionType,
+  WarehouseHub,
+  calculateOrderSmartCoinsReward,
   extractPincodeFromAddress,
   generateDeliveryOtp,
+  generateUserReferralCode,
+  normalizeWarehouseStockMap,
   getReturnWindowInfo,
   isOnlinePaidOrder,
   isOrderCancellable,
@@ -165,6 +185,13 @@ function mapProductDoc(id: string, data: Record<string, unknown>): Product {
     ? data.highlights.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
     : undefined;
 
+  const stockVal = Math.max(0, Math.floor(Number(data.stock ?? 0)));
+  const primaryWhId =
+    typeof data.primaryWarehouseId === 'string' && data.primaryWarehouseId.trim()
+      ? data.primaryWarehouseId.trim()
+      : DEFAULT_WAREHOUSE_HUB_ID;
+  const warehouseStock = normalizeWarehouseStockMap(data.warehouseStock, stockVal, primaryWhId);
+
   return {
     id: typeof data.id === 'number' ? data.id : stableNumericId(id),
     docId: id,
@@ -175,7 +202,7 @@ function mapProductDoc(id: string, data: Record<string, unknown>): Product {
     mrp: mrpRaw && mrpRaw > price ? mrpRaw : undefined,
     rating: data.rating !== undefined && Number(data.reviews || 0) > 0 ? Number(data.rating) : 0,
     reviews: data.reviews !== undefined ? Math.max(0, Number(data.reviews)) : 0,
-    stock: Math.max(0, Math.floor(Number(data.stock ?? 0))),
+    stock: stockVal,
     image: primaryImage,
     images: mergedImages.length > 0 ? mergedImages : [primaryImage],
     variants: resolvedVariants,
@@ -184,6 +211,8 @@ function mapProductDoc(id: string, data: Record<string, unknown>): Product {
     sellerId: typeof data.sellerId === 'string' ? data.sellerId : undefined,
     sellerEmail: typeof data.sellerEmail === 'string' ? data.sellerEmail.trim().toLowerCase() : undefined,
     sellerName: typeof data.sellerName === 'string' ? data.sellerName : undefined,
+    warehouseStock,
+    primaryWarehouseId: primaryWhId,
   };
 }
 
@@ -253,6 +282,12 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     platformFee: data.platformFee !== undefined ? Number(data.platformFee) : undefined,
     couponCode: typeof data.couponCode === 'string' ? data.couponCode : undefined,
     couponDiscount: data.couponDiscount !== undefined ? Number(data.couponDiscount) : undefined,
+    smartCoinsUsed: data.smartCoinsUsed !== undefined ? Number(data.smartCoinsUsed) : undefined,
+    smartCoinsDiscount:
+      data.smartCoinsDiscount !== undefined ? Number(data.smartCoinsDiscount) : undefined,
+    smartCoinsEarned:
+      data.smartCoinsEarned !== undefined ? Number(data.smartCoinsEarned) : undefined,
+    coinsAwarded: data.coinsAwarded === true,
     stockDeducted: data.stockDeducted === true,
     stockRestored: data.stockRestored === true,
     paymentMethod: String(data.paymentMethod || 'Cash on Delivery'),
@@ -323,14 +358,49 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     deliveredAt: typeof data.deliveredAt === 'string' ? data.deliveredAt : undefined,
     deliveryOtp: typeof data.deliveryOtp === 'string' && data.deliveryOtp.trim() ? data.deliveryOtp.trim() : undefined,
     deliveryOtpVerified: Boolean(data.deliveryOtpVerified),
+    codCashCollected: Boolean(data.codCashCollected),
+    riderPayoutAmount:
+      typeof data.riderPayoutAmount === 'number' && Number.isFinite(data.riderPayoutAmount)
+        ? data.riderPayoutAmount
+        : undefined,
+    failedOtpAttempts:
+      typeof data.failedOtpAttempts === 'number' && Number.isFinite(data.failedOtpAttempts)
+        ? Math.max(0, Math.floor(data.failedOtpAttempts))
+        : 0,
+    fraudReviewStatus:
+      data.fraudReviewStatus === 'cleared' ||
+      data.fraudReviewStatus === 'under_review' ||
+      data.fraudReviewStatus === 'blocked'
+        ? (data.fraudReviewStatus as FraudReviewStatus)
+        : undefined,
+    fraudReviewNote:
+      typeof data.fraudReviewNote === 'string' && data.fraudReviewNote.trim()
+        ? data.fraudReviewNote.trim()
+        : undefined,
+    fraudReviewedAt: typeof data.fraudReviewedAt === 'string' ? data.fraudReviewedAt : undefined,
     riderLiveLat: typeof data.riderLiveLat === 'number' && Number.isFinite(data.riderLiveLat) ? data.riderLiveLat : undefined,
     riderLiveLng: typeof data.riderLiveLng === 'number' && Number.isFinite(data.riderLiveLng) ? data.riderLiveLng : undefined,
     riderLocationUpdatedAt: typeof data.riderLocationUpdatedAt === 'string' ? data.riderLocationUpdatedAt : undefined,
+    fulfilledWarehouseId:
+      typeof data.fulfilledWarehouseId === 'string' && data.fulfilledWarehouseId.trim()
+        ? data.fulfilledWarehouseId.trim()
+        : undefined,
+    fulfilledWarehouseName:
+      typeof data.fulfilledWarehouseName === 'string' && data.fulfilledWarehouseName.trim()
+        ? data.fulfilledWarehouseName.trim()
+        : undefined,
   };
 }
 
 function mapUserDoc(id: string, data: Record<string, unknown>): User {
-  const roleVal = data.role === 'admin' || data.role === 'seller' || data.role === 'customer' ? data.role : undefined;
+  const roleVal =
+    data.role === 'admin' ||
+    data.role === 'seller' ||
+    data.role === 'customer' ||
+    data.role === 'delivery' ||
+    data.role === 'rider'
+      ? data.role
+      : undefined;
   return {
     id: typeof data.id === 'number' ? data.id : stableNumericId(id),
     uid: typeof data.uid === 'string' ? data.uid : id,
@@ -344,6 +414,27 @@ function mapUserDoc(id: string, data: Record<string, unknown>): User {
     role: roleVal,
     isSeller: Boolean(data.isSeller || roleVal === 'seller'),
     sellerStoreName: typeof data.sellerStoreName === 'string' ? data.sellerStoreName : undefined,
+    twoFactorEnabled: Boolean(data.twoFactorEnabled),
+    preferredLanguage: data.preferredLanguage === 'hi' ? 'hi' : 'en',
+    preferredTheme: data.preferredTheme === 'dark' ? 'dark' : 'light',
+    smartCoinsBalance:
+      typeof data.smartCoinsBalance === 'number' && Number.isFinite(data.smartCoinsBalance)
+        ? Math.max(0, Math.floor(data.smartCoinsBalance))
+        : 0,
+    referralCode:
+      typeof data.referralCode === 'string' && data.referralCode.trim()
+        ? data.referralCode.trim().toUpperCase()
+        : undefined,
+    referredBy:
+      typeof data.referredBy === 'string' && data.referredBy.trim()
+        ? data.referredBy.trim().toUpperCase()
+        : undefined,
+    recentlyViewedIds: Array.isArray(data.recentlyViewedIds)
+      ? data.recentlyViewedIds
+          .map((v) => Number(v))
+          .filter((v) => Number.isFinite(v) && v > 0)
+          .slice(0, 12)
+      : undefined,
   };
 }
 
@@ -523,6 +614,8 @@ export async function saveProductFirestore(payload: {
   sellerId?: string;
   sellerEmail?: string;
   sellerName?: string;
+  warehouseStock?: Record<string, number>;
+  primaryWarehouseId?: string;
 }): Promise<{ success: boolean; message: string }> {
   const cleanName = payload.name.trim();
   if (!cleanName || payload.price <= 0) {
@@ -549,6 +642,18 @@ export async function saveProductFirestore(payload: {
         ? payload.highlights.map((h) => h.trim()).filter(Boolean)
         : undefined;
 
+    const primaryWhId =
+      (payload.primaryWarehouseId || '').trim() || DEFAULT_WAREHOUSE_HUB_ID;
+    let resolvedStock = Math.max(0, Math.floor(payload.stock));
+    let normalizedWhStock: Record<string, number>;
+    if (payload.warehouseStock && Object.keys(payload.warehouseStock).length > 0) {
+      normalizedWhStock = normalizeWarehouseStockMap(payload.warehouseStock, undefined, primaryWhId);
+      const whSum = Object.values(normalizedWhStock).reduce((sum, n) => sum + n, 0);
+      resolvedStock = whSum;
+    } else {
+      normalizedWhStock = { [primaryWhId]: resolvedStock };
+    }
+
     const docPayload: Record<string, unknown> = {
       id: numericId,
       cat_id: payload.cat_id,
@@ -558,7 +663,9 @@ export async function saveProductFirestore(payload: {
       mrp: mrpValue,
       rating: payload.rating ?? 0,
       reviews: payload.reviews ?? 0,
-      stock: Math.max(0, Math.floor(payload.stock)),
+      stock: resolvedStock,
+      warehouseStock: normalizedWhStock,
+      primaryWarehouseId: primaryWhId,
       image: payload.image,
       images: galleryImages.length > 0 ? galleryImages : [payload.image],
       created_at: payload.created_at || nowIso,
@@ -572,7 +679,30 @@ export async function saveProductFirestore(payload: {
     if (payload.sellerEmail) docPayload.sellerEmail = payload.sellerEmail.trim().toLowerCase();
     if (payload.sellerName) docPayload.sellerName = payload.sellerName.trim();
 
+    let previousPrice: number | null = null;
+    if (isEdit) {
+      try {
+        const existingSnap = await getDoc(doc(db, 'products', docId));
+        if (existingSnap.exists()) {
+          const prev = Number((existingSnap.data() as Record<string, unknown>).price || 0);
+          if (Number.isFinite(prev) && prev > 0) {
+            previousPrice = prev;
+          }
+        }
+      } catch {
+        // ignore price check error
+      }
+    }
+
     await setDoc(doc(db, 'products', docId), docPayload, { merge: true });
+
+    // Notify Price Drop Alert subscribers in real time whenever price is reduced
+    if (previousPrice !== null && payload.price < previousPrice) {
+      notifyPriceDropSubscribersFirestore(numericId, cleanName, previousPrice, payload.price).catch(
+        () => {}
+      );
+    }
+
     return { success: true, message: isEdit ? 'Product updated.' : 'Product added.' };
   } catch (err) {
     return { success: false, message: getFirestoreErrorMessage(err) };
@@ -903,8 +1033,15 @@ export async function restoreOrderStockFirestore(
         if (snap.exists()) {
           const data = snap.data() as Record<string, unknown>;
           const currentStock = Math.max(0, Math.floor(Number(data.stock ?? 0)));
+          const primaryWhId =
+            (order.fulfilledWarehouseId ||
+              (typeof data.primaryWarehouseId === 'string' && data.primaryWarehouseId.trim()) ||
+              DEFAULT_WAREHOUSE_HUB_ID) as string;
+          const nextWhStock = normalizeWarehouseStockMap(data.warehouseStock, currentStock, primaryWhId);
+          nextWhStock[primaryWhId] = (nextWhStock[primaryWhId] || 0) + info.quantity;
           tx.update(prodRef, {
             stock: currentStock + info.quantity,
+            warehouseStock: nextWhStock,
             updatedAt: nowIso,
           });
         }
@@ -957,6 +1094,8 @@ export async function placeOrderFirestore(payload: {
   platformFee?: number;
   couponCode?: string;
   couponDiscount?: number;
+  smartCoinsUsed?: number;
+  smartCoinsDiscount?: number;
   items: { product: Product; quantity: number; selectedVariant?: string }[];
 }): Promise<{ success: boolean; message: string; order?: Order }> {
   if (!payload.name.trim() || !payload.phone.trim() || !payload.address.trim() || payload.items.length === 0) {
@@ -1031,7 +1170,19 @@ export async function placeOrderFirestore(payload: {
     const deliveryFee = Math.max(0, Number(payload.deliveryFee ?? 0));
     const platformFee = Math.max(0, Number(payload.platformFee ?? 10));
     const couponDiscount = Math.max(0, Math.min(subtotal, Number(payload.couponDiscount ?? 0)));
-    const total = Math.max(0, subtotal - couponDiscount + deliveryFee + platformFee);
+    const remainingAfterCoupon = Math.max(0, subtotal - couponDiscount);
+    const smartCoinsDiscount = Math.max(
+      0,
+      Math.min(
+        remainingAfterCoupon,
+        Math.floor(Number(payload.smartCoinsDiscount ?? payload.smartCoinsUsed ?? 0))
+      )
+    );
+    const smartCoinsUsed = smartCoinsDiscount;
+    const total = Math.max(
+      0,
+      subtotal - couponDiscount - smartCoinsDiscount + deliveryFee + platformFee
+    );
 
     const sellerIds = Array.from(
       new Set(orderItems.map((it) => it.sellerId).filter((v): v is string => Boolean(v)))
@@ -1050,6 +1201,13 @@ export async function placeOrderFirestore(payload: {
     const deliveryOtp = generateDeliveryOtp();
     const pincode = extractPincodeFromAddress(payload.address);
 
+    const warehouses = getCachedWarehousesLocal();
+    const matchedHub =
+      warehouses.find((w) => w.active && w.pincode === pincode) ||
+      warehouses.find((w) => w.active && w.isDefault) ||
+      warehouses[0] ||
+      DEFAULT_WAREHOUSES[0];
+
     const orderPayload = {
       id: orderNumber,
       userId: payload.userId,
@@ -1060,6 +1218,8 @@ export async function placeOrderFirestore(payload: {
       email: payload.email.trim().toLowerCase(),
       address: payload.address.trim(),
       pincode,
+      fulfilledWarehouseId: matchedHub.id,
+      fulfilledWarehouseName: matchedHub.name,
       items: orderItems,
       sellerIds,
       sellerEmails,
@@ -1068,6 +1228,9 @@ export async function placeOrderFirestore(payload: {
       platformFee,
       couponCode: (payload.couponCode || '').trim().toUpperCase(),
       couponDiscount,
+      smartCoinsUsed,
+      smartCoinsDiscount,
+      coinsAwarded: false,
       total,
       total_amount: total,
       paymentMethod,
@@ -1098,7 +1261,7 @@ export async function placeOrderFirestore(payload: {
       });
     });
 
-    // Atomic Firestore Transaction: verify live inventory, lock & deduct stock, and create order together
+    // Atomic Firestore Transaction: verify live inventory, lock & deduct stock + warehouseStock, and create order together
     await runTransaction(db, async (tx) => {
       const entries = Array.from(qtyByDocId.entries());
       const snapshots = await Promise.all(
@@ -1106,15 +1269,27 @@ export async function placeOrderFirestore(payload: {
       );
 
       // Verify exact real-time stock before performing any writes
-      const nextStocks: { ref: ReturnType<typeof doc>; exists: boolean; nextStock: number; product: Product }[] = [];
+      const nextStocks: {
+        ref: ReturnType<typeof doc>;
+        exists: boolean;
+        nextStock: number;
+        nextWhStock: Record<string, number>;
+        product: Product;
+      }[] = [];
       entries.forEach(([prodDocId, info], idx) => {
         const snap = snapshots[idx];
         const prodRef = doc(db, 'products', prodDocId);
         let liveStock = Math.max(0, Math.floor(Number(info.product.stock ?? 0)));
+        let rawWh: unknown = info.product.warehouseStock;
+        let prodPrimaryWh = info.product.primaryWarehouseId || DEFAULT_WAREHOUSE_HUB_ID;
         if (snap.exists()) {
           const d = snap.data() as Record<string, unknown>;
           if (typeof d.stock === 'number' && Number.isFinite(d.stock)) {
             liveStock = Math.max(0, Math.floor(d.stock));
+          }
+          if (d.warehouseStock) rawWh = d.warehouseStock;
+          if (typeof d.primaryWarehouseId === 'string' && d.primaryWarehouseId.trim()) {
+            prodPrimaryWh = d.primaryWarehouseId.trim();
           }
         }
         if (liveStock <= 0) {
@@ -1125,19 +1300,38 @@ export async function placeOrderFirestore(payload: {
             `INSUFFICIENT_STOCK:Only ${liveStock} unit(s) of ${info.product.name} left in stock. Please reduce quantity.`
           );
         }
+
+        // Reconcile per-warehouse stock deduction prioritizing matched hub, then primary hub, then any stocked hub
+        const nextWhStock = normalizeWarehouseStockMap(rawWh, liveStock, prodPrimaryWh);
+        let remainingToDeduct = info.quantity;
+        const hubPriority = Array.from(
+          new Set([matchedHub.id, prodPrimaryWh, DEFAULT_WAREHOUSE_HUB_ID, ...Object.keys(nextWhStock)])
+        );
+        for (const hubId of hubPriority) {
+          if (remainingToDeduct <= 0) break;
+          const avail = Math.max(0, Math.floor(Number(nextWhStock[hubId] || 0)));
+          if (avail > 0) {
+            const take = Math.min(avail, remainingToDeduct);
+            nextWhStock[hubId] = avail - take;
+            remainingToDeduct -= take;
+          }
+        }
+
         nextStocks.push({
           ref: prodRef,
           exists: snap.exists(),
           nextStock: Math.max(0, liveStock - info.quantity),
+          nextWhStock,
           product: info.product,
         });
       });
 
-      // Perform atomic stock deductions + order creation inside same transaction
-      nextStocks.forEach(({ ref, exists, nextStock, product }) => {
+      // Perform atomic stock + warehouseStock deductions + order creation inside same transaction
+      nextStocks.forEach(({ ref, exists, nextStock, nextWhStock, product }) => {
         if (exists) {
           tx.update(ref, {
             stock: nextStock,
+            warehouseStock: nextWhStock,
             updatedAt: nowIso,
           });
         } else {
@@ -1151,6 +1345,8 @@ export async function placeOrderFirestore(payload: {
               price: product.price,
               mrp: product.mrp ?? null,
               stock: nextStock,
+              warehouseStock: nextWhStock,
+              primaryWarehouseId: product.primaryWarehouseId || DEFAULT_WAREHOUSE_HUB_ID,
               image: product.image,
               created_at: product.created_at,
               updatedAt: nowIso,
@@ -1179,6 +1375,11 @@ export async function placeOrderFirestore(payload: {
       }).catch(() => {});
     }
 
+    // Deduct redeemed Smart Coins into Firestore wallet_transactions ledger
+    if (smartCoinsUsed > 0 && payload.userId) {
+      redeemSmartCoinsFirestore(payload.userId, smartCoinsUsed, orderNumber).catch(() => {});
+    }
+
     if (payload.userId) {
       await setDoc(
         doc(db, 'users', payload.userId),
@@ -1195,6 +1396,16 @@ export async function placeOrderFirestore(payload: {
       ...orderPayload,
       docId: orderDocRef.id,
     };
+
+    if (payload.userId) {
+      createNotificationFirestore({
+        userId: payload.userId,
+        type: 'order_placed',
+        title: `Order #${createdOrder.id} Placed`,
+        body: `Your Smart Basket order of ₹${createdOrder.total_amount.toLocaleString('en-IN')} is confirmed. Delivery OTP: ${createdOrder.deliveryOtp || ''}.`,
+        orderId: createdOrder.id,
+      }).catch(() => {});
+    }
 
     return {
       success: true,
@@ -1313,6 +1524,32 @@ export async function updateOrderStatusFirestore(
     if (willRestoreStock) {
       await restoreOrderStockFirestore(order);
     }
+
+    if (status === 'Delivered' && !order.coinsAwarded && order.userId) {
+      awardOrderSmartCoinsFirestore(order).catch(() => {});
+    }
+
+    if (order.userId) {
+      const notifType: AppNotificationType =
+        status === 'Out for Delivery'
+          ? 'out_for_delivery'
+          : status === 'Delivered'
+          ? 'delivered'
+          : 'order_update';
+      createNotificationFirestore({
+        userId: order.userId,
+        type: notifType,
+        title: `Order #${order.id} — ${status}`,
+        body:
+          status === 'Out for Delivery'
+            ? `Your order is Out for Delivery! Keep your 4-digit OTP (${order.deliveryOtp || ''}) ready.`
+            : status === 'Delivered'
+            ? `Your order #${order.id} has been delivered. Smart Coins have been credited to your wallet!`
+            : `Order #${order.id} status updated to ${status}.`,
+        orderId: order.id,
+      }).catch(() => {});
+    }
+
     return {
       success: true,
       message: willRestoreStock
@@ -2193,6 +2430,7 @@ function mapDeliveryBoyDoc(id: string, data: Record<string, unknown>): DeliveryB
 
   return {
     id: typeof data.id === 'string' && data.id ? data.id : id,
+    uid: typeof data.uid === 'string' && data.uid.trim() ? data.uid.trim() : undefined,
     docId: id,
     riderId: String(data.riderId || `RDR-${id.slice(-4).toUpperCase()}`).trim().toUpperCase(),
     name: String(data.name || 'Delivery Partner').trim(),
@@ -2215,6 +2453,12 @@ function mapDeliveryBoyDoc(id: string, data: Record<string, unknown>): DeliveryB
     totalCodSettled: Math.max(0, Math.round(Number(data.totalCodSettled || 0) * 100) / 100),
     lastCashSettledAt: typeof data.lastCashSettledAt === 'string' ? data.lastCashSettledAt : undefined,
     cashSettlementHistory,
+    perOrderPayout:
+      typeof data.perOrderPayout === 'number' && Number.isFinite(data.perOrderPayout) && data.perOrderPayout > 0
+        ? Math.round(data.perOrderPayout)
+        : DEFAULT_RIDER_PER_ORDER_PAYOUT,
+    isOnline: data.isOnline === undefined ? data.status !== 'inactive' : Boolean(data.isOnline),
+    dutyUpdatedAt: typeof data.dutyUpdatedAt === 'string' ? data.dutyUpdatedAt : undefined,
     status: data.status === 'inactive' ? 'inactive' : 'active',
     created_at: String(data.created_at || data.createdAt || new Date().toISOString()),
   };
@@ -2274,37 +2518,39 @@ export async function saveDeliveryBoyFirestore(payload: {
 
   const rider = localRes.rider;
   const docId = rider.docId || rider.id;
+  const riderPayload = {
+    id: rider.id,
+    uid: rider.uid || '',
+    riderId: rider.riderId,
+    name: rider.name,
+    phone: rider.phone,
+    email: rider.email,
+    password: rider.password,
+    vehicleType: rider.vehicleType || '',
+    vehicleNumber: rider.vehicleNumber || '',
+    areaPincode: rider.areaPincode || '',
+    vehicleArea: rider.vehicleArea,
+    aadhaarNumber: rider.aadhaarNumber || '',
+    aadhaarPhoto: rider.aadhaarPhoto || '',
+    drivingLicensePhoto: rider.drivingLicensePhoto || '',
+    selfiePhoto: rider.selfiePhoto || '',
+    kycStatus: rider.kycStatus,
+    kycSubmittedAt: rider.kycSubmittedAt || rider.created_at,
+    kycReviewedAt: rider.kycReviewedAt || '',
+    codCashInHand: rider.codCashInHand ?? 0,
+    totalCodSettled: rider.totalCodSettled ?? 0,
+    cashSettlementHistory: rider.cashSettlementHistory ?? [],
+    perOrderPayout: rider.perOrderPayout ?? DEFAULT_RIDER_PER_ORDER_PAYOUT,
+    isOnline: rider.isOnline ?? rider.status === 'active',
+    dutyStatus: (rider.isOnline ?? rider.status === 'active') ? 'online' : 'offline',
+    status: rider.status,
+    created_at: rider.created_at,
+    createdAt: rider.created_at,
+    updatedAt: new Date().toISOString(),
+  };
   try {
-    await setDoc(
-      doc(db, 'deliveryBoys', docId),
-      {
-        id: rider.id,
-        riderId: rider.riderId,
-        name: rider.name,
-        phone: rider.phone,
-        email: rider.email,
-        password: rider.password,
-        vehicleType: rider.vehicleType || '',
-        vehicleNumber: rider.vehicleNumber || '',
-        areaPincode: rider.areaPincode || '',
-        vehicleArea: rider.vehicleArea,
-        aadhaarNumber: rider.aadhaarNumber || '',
-        aadhaarPhoto: rider.aadhaarPhoto || '',
-        drivingLicensePhoto: rider.drivingLicensePhoto || '',
-        selfiePhoto: rider.selfiePhoto || '',
-        kycStatus: rider.kycStatus,
-        kycSubmittedAt: rider.kycSubmittedAt || rider.created_at,
-        kycReviewedAt: rider.kycReviewedAt || '',
-        codCashInHand: rider.codCashInHand ?? 0,
-        totalCodSettled: rider.totalCodSettled ?? 0,
-        cashSettlementHistory: rider.cashSettlementHistory ?? [],
-        status: rider.status,
-        created_at: rider.created_at,
-        createdAt: rider.created_at,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
+    await setDoc(doc(db, 'deliveryBoys', docId), riderPayload, { merge: true });
+    await setDoc(doc(db, 'riders', docId), riderPayload, { merge: true });
   } catch {
     // Persisted locally; keep UI seamless
   }
@@ -2384,18 +2630,23 @@ export async function reviewRiderKycFirestore(
 ): Promise<{ success: boolean; message: string; rider?: DeliveryBoy }> {
   const docId = rider.docId || rider.id;
   const localRes = reviewRiderKycLocal(docId, decision, reason);
+  const nowIso = new Date().toISOString();
+  const patch = {
+    kycStatus: decision,
+    kycReviewedAt: nowIso,
+    kycRejectionReason: decision === 'rejected' ? (reason || 'KYC documents did not pass verification.').trim() : '',
+    status: decision === 'approved' ? 'active' : 'inactive',
+    isOnline: decision === 'approved',
+    dutyStatus: decision === 'approved' ? 'online' : 'offline',
+    updatedAt: nowIso,
+  };
   try {
-    await setDoc(
-      doc(db, 'deliveryBoys', docId),
-      {
-        kycStatus: decision,
-        kycReviewedAt: new Date().toISOString(),
-        kycRejectionReason: decision === 'rejected' ? (reason || 'KYC documents did not pass verification.').trim() : '',
-        status: decision === 'approved' ? 'active' : 'inactive',
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
+    await setDoc(doc(db, 'deliveryBoys', docId), patch, { merge: true });
+    await setDoc(doc(db, 'riders', docId), { ...patch, name: rider.name, email: rider.email, phone: rider.phone, riderId: rider.riderId }, { merge: true });
+    if (decision === 'approved' && rider.uid) {
+      await setDoc(doc(db, 'riders', rider.uid), { ...patch, uid: rider.uid, name: rider.name, email: rider.email, phone: rider.phone, riderId: rider.riderId }, { merge: true });
+      await setDoc(doc(db, 'users', rider.uid), { role: 'delivery', updatedAt: nowIso }, { merge: true });
+    }
   } catch {
     // Local fallback already applied
   }
@@ -2408,19 +2659,58 @@ export async function toggleDeliveryBoyStatusFirestore(
 ): Promise<{ success: boolean; message: string }> {
   const docId = rider.docId || rider.id;
   const localRes = toggleDeliveryBoyStatusLocal(docId, status);
+  const patch = {
+    status,
+    isOnline: status === 'active' ? (rider.isOnline ?? true) : false,
+    updatedAt: new Date().toISOString(),
+  };
   try {
-    await setDoc(
-      doc(db, 'deliveryBoys', docId),
-      {
-        status,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
+    await setDoc(doc(db, 'deliveryBoys', docId), patch, { merge: true });
+    await setDoc(doc(db, 'riders', docId), patch, { merge: true });
+    if (rider.uid && rider.uid !== docId) {
+      await setDoc(doc(db, 'riders', rider.uid), patch, { merge: true });
+    }
   } catch {
     // Local fallback already applied
   }
   return localRes;
+}
+
+export async function updateRiderDutyStatusFirestore(
+  rider: DeliveryBoy,
+  isOnline: boolean
+): Promise<{ success: boolean; message: string; rider?: DeliveryBoy }> {
+  const docId = rider.docId || rider.id;
+  const localRes = updateRiderDutyStatusLocal(docId, isOnline);
+  const nowIso = new Date().toISOString();
+  const patch = {
+    isOnline,
+    dutyStatus: isOnline ? 'online' : 'offline',
+    dutyUpdatedAt: nowIso,
+    updatedAt: nowIso,
+  };
+  try {
+    await setDoc(doc(db, 'deliveryBoys', docId), patch, { merge: true });
+    await setDoc(doc(db, 'riders', docId), patch, { merge: true });
+    if (rider.uid && rider.uid !== docId) {
+      await setDoc(doc(db, 'riders', rider.uid), patch, { merge: true });
+    }
+  } catch {
+    // Local cache updated
+  }
+  const updatedRider: DeliveryBoy = localRes.rider || {
+    ...rider,
+    isOnline,
+    dutyUpdatedAt: nowIso,
+  };
+  setStoredCurrentRider(updatedRider);
+  return {
+    success: true,
+    rider: updatedRider,
+    message: isOnline
+      ? 'You are now ONLINE and visible for new deliveries.'
+      : 'You are now OFFLINE (Off Duty).',
+  };
 }
 
 export async function deleteDeliveryBoyFirestore(rider: DeliveryBoy): Promise<{ success: boolean; message: string }> {
@@ -2428,6 +2718,7 @@ export async function deleteDeliveryBoyFirestore(rider: DeliveryBoy): Promise<{ 
   deleteDeliveryBoyLocal(docId);
   try {
     await deleteDoc(doc(db, 'deliveryBoys', docId));
+    await deleteDoc(doc(db, 'riders', docId));
   } catch {
     // Local fallback already applied
   }
@@ -2450,6 +2741,199 @@ export async function authenticateDeliveryBoyFirestore(
   }
   const merged = getStoredDeliveryBoysLocal();
   return authenticateDeliveryBoyLocal(identifier, password, merged.length > 0 ? merged : remoteList);
+}
+
+export async function authenticateRiderWithFirebaseFirestore(params: {
+  uid: string;
+  email: string;
+  displayName?: string;
+}): Promise<{ success: boolean; message: string; rider?: DeliveryBoy; pendingKyc?: boolean }> {
+  const uid = params.uid.trim();
+  const cleanEmail = params.email.trim().toLowerCase();
+  if (!uid || !cleanEmail) {
+    return { success: false, message: 'Sign in with a valid Firebase account to continue.' };
+  }
+
+  let matched: DeliveryBoy | null = null;
+
+  // 1. Direct lookup in `riders/{uid}` and `deliveryBoys/{uid}`
+  try {
+    const [riderUidSnap, boyUidSnap] = await Promise.all([
+      getDoc(doc(db, 'riders', uid)),
+      getDoc(doc(db, 'deliveryBoys', uid)),
+    ]);
+    if (boyUidSnap.exists()) {
+      matched = mapDeliveryBoyDoc(boyUidSnap.id, boyUidSnap.data() as Record<string, unknown>);
+    } else if (riderUidSnap.exists()) {
+      matched = mapDeliveryBoyDoc(riderUidSnap.id, riderUidSnap.data() as Record<string, unknown>);
+    }
+  } catch {
+    // continue fallback queries
+  }
+
+  // 2. Query `deliveryBoys` and `riders` by email or uid
+  if (!matched) {
+    try {
+      const [boySnap, riderSnap] = await Promise.all([
+        getDocs(collection(db, 'deliveryBoys')),
+        getDocs(collection(db, 'riders')),
+      ]);
+      const allRemote: DeliveryBoy[] = [
+        ...boySnap.docs.map((d) => mapDeliveryBoyDoc(d.id, d.data() as Record<string, unknown>)),
+        ...riderSnap.docs.map((d) => mapDeliveryBoyDoc(d.id, d.data() as Record<string, unknown>)),
+      ];
+      if (allRemote.length > 0) {
+        cacheDeliveryBoysLocal(allRemote);
+      }
+      matched =
+        allRemote.find(
+          (r) =>
+            (r.uid && r.uid === uid) ||
+            (r.email && r.email.toLowerCase() === cleanEmail)
+        ) || null;
+    } catch {
+      // Fallback to local cache below
+    }
+  }
+
+  if (!matched) {
+    const localList = getStoredDeliveryBoysLocal();
+    matched =
+      localList.find(
+        (r) =>
+          (r.uid && r.uid === uid) ||
+          (r.email && r.email.toLowerCase() === cleanEmail)
+      ) || null;
+  }
+
+  // 3. Check `users/{uid}` for explicit role === 'delivery' | 'rider'
+  let userHasDeliveryRole = false;
+  let userDocData: Record<string, unknown> | null = null;
+  try {
+    const userSnap = await getDoc(doc(db, 'users', uid));
+    if (userSnap.exists()) {
+      userDocData = userSnap.data() as Record<string, unknown>;
+      const roleStr = String(userDocData.role || '').toLowerCase();
+      const statusStr = String(userDocData.status || 'active').toLowerCase();
+      if ((roleStr === 'delivery' || roleStr === 'rider') && statusStr !== 'blocked') {
+        userHasDeliveryRole = true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  if (matched) {
+    if (matched.kycStatus === 'pending_kyc') {
+      return {
+        success: false,
+        pendingKyc: true,
+        message: 'KYC Verification Pending from Admin. You can sign in once your documents are approved.',
+      };
+    }
+    if (matched.kycStatus === 'rejected') {
+      return {
+        success: false,
+        message: `KYC Application Rejected${matched.kycRejectionReason ? `: ${matched.kycRejectionReason}` : '. Please contact Smart Basket Admin.'}`,
+      };
+    }
+    if (matched.status !== 'active') {
+      return {
+        success: false,
+        message: 'Your Delivery Partner account is currently Inactive. Please contact Smart Basket Admin.',
+      };
+    }
+
+    const syncedRider: DeliveryBoy = {
+      ...matched,
+      uid,
+      email: matched.email || cleanEmail,
+      isOnline: matched.isOnline ?? true,
+      perOrderPayout: matched.perOrderPayout ?? DEFAULT_RIDER_PER_ORDER_PAYOUT,
+    };
+    cacheDeliveryBoysLocal([syncedRider]);
+    setStoredCurrentRider(syncedRider);
+
+    // Sync uid link back to Firestore silently
+    try {
+      const nowIso = new Date().toISOString();
+      const docId = syncedRider.docId || syncedRider.id;
+      await setDoc(doc(db, 'deliveryBoys', docId), { uid, email: syncedRider.email, updatedAt: nowIso }, { merge: true });
+      await setDoc(doc(db, 'riders', uid), {
+        id: syncedRider.id,
+        uid,
+        riderId: syncedRider.riderId,
+        name: syncedRider.name,
+        phone: syncedRider.phone,
+        email: syncedRider.email,
+        vehicleArea: syncedRider.vehicleArea,
+        kycStatus: 'approved',
+        status: 'active',
+        isOnline: syncedRider.isOnline,
+        perOrderPayout: syncedRider.perOrderPayout,
+        codCashInHand: syncedRider.codCashInHand,
+        totalCodSettled: syncedRider.totalCodSettled ?? 0,
+        updatedAt: nowIso,
+      }, { merge: true });
+    } catch {
+      // non-blocking
+    }
+
+    return {
+      success: true,
+      rider: syncedRider,
+      message: `Welcome back, ${syncedRider.name}! Verified via Firebase Auth.`,
+    };
+  }
+
+  // 4. If user has Firestore role === 'delivery' (set by Admin in users/{uid})
+  if (userHasDeliveryRole) {
+    const nowIso = new Date().toISOString();
+    const riderName =
+      (typeof userDocData?.name === 'string' && userDocData.name.trim()) ||
+      params.displayName?.trim() ||
+      cleanEmail.split('@')[0];
+    const riderPhone = typeof userDocData?.phone === 'string' ? userDocData.phone.trim() : '';
+    const autoRider: DeliveryBoy = {
+      id: uid,
+      uid,
+      docId: uid,
+      riderId: `RDR-${uid.slice(0, 5).toUpperCase()}`,
+      name: riderName,
+      phone: riderPhone,
+      email: cleanEmail,
+      password: '',
+      vehicleArea: 'Smart Basket Delivery Zone',
+      kycStatus: 'approved',
+      codCashInHand: 0,
+      totalCodSettled: 0,
+      cashSettlementHistory: [],
+      perOrderPayout: DEFAULT_RIDER_PER_ORDER_PAYOUT,
+      isOnline: true,
+      dutyUpdatedAt: nowIso,
+      status: 'active',
+      created_at: nowIso,
+    };
+    cacheDeliveryBoysLocal([autoRider]);
+    setStoredCurrentRider(autoRider);
+    try {
+      await setDoc(doc(db, 'deliveryBoys', uid), { ...autoRider, updatedAt: nowIso }, { merge: true });
+      await setDoc(doc(db, 'riders', uid), { ...autoRider, updatedAt: nowIso }, { merge: true });
+    } catch {
+      // non-blocking
+    }
+    return {
+      success: true,
+      rider: autoRider,
+      message: `Signed in as Delivery Partner ${autoRider.name}.`,
+    };
+  }
+
+  return {
+    success: false,
+    message:
+      'No approved Delivery Partner account found for this Firebase email. Apply via "Join as Delivery Partner" or ask Admin to approve your account with role "delivery".',
+  };
 }
 
 export async function settleRiderCodCashFirestore(
@@ -2588,12 +3072,20 @@ export function subscribeRiderOrdersFirestore(
   onError?: (message: string) => void
 ): () => void {
   const riderKeys = new Set(
-    [rider.docId, rider.id, rider.riderId].filter((v): v is string => Boolean(v && v.trim()))
+    [rider.docId, rider.id, rider.uid, rider.riderId].filter((v): v is string => Boolean(v && v.trim()))
   );
   const cleanPhone = rider.phone.replace(/\D/g, '').slice(-10);
+  const cleanEmail = (rider.email || '').trim().toLowerCase();
 
   const matchesRider = (ord: Order): boolean => {
     if (ord.deliveryBoyId && riderKeys.has(ord.deliveryBoyId)) return true;
+    if (
+      cleanEmail &&
+      ord.deliveryBoyEmail &&
+      ord.deliveryBoyEmail.trim().toLowerCase() === cleanEmail
+    ) {
+      return true;
+    }
     if (
       cleanPhone.length >= 10 &&
       ord.deliveryBoyPhone &&
@@ -2654,6 +3146,15 @@ export async function markOrderOutForDeliveryFirestore(
 
   try {
     await updateDoc(doc(db, 'orders', order.docId), updatePayload);
+    if (order.userId) {
+      createNotificationFirestore({
+        userId: order.userId,
+        type: 'out_for_delivery',
+        title: `Order #${order.id} Out for Delivery`,
+        body: `${order.deliveryBoyName || 'Your delivery partner'} is on the way! Share OTP ${order.deliveryOtp || ''} at delivery.`,
+        orderId: order.id,
+      }).catch(() => {});
+    }
     return {
       success: true,
       message: coords
@@ -2691,7 +3192,8 @@ export async function updateOrderRiderLocationFirestore(
 export async function verifyAndDeliverOrderFirestore(
   order: Order,
   enteredOtp: string,
-  rider?: DeliveryBoy | null
+  rider?: DeliveryBoy | null,
+  options?: { codConfirmed?: boolean }
 ): Promise<{ success: boolean; message: string; codCollected?: number }> {
   const cleanEntered = enteredOtp.replace(/\D/g, '').slice(0, 4);
   if (cleanEntered.length !== 4) {
@@ -2699,13 +3201,28 @@ export async function verifyAndDeliverOrderFirestore(
   }
   const expectedOtp = (order.deliveryOtp || '').trim();
   if (expectedOtp && cleanEntered !== expectedOtp) {
+    // Log failed Delivery OTP attempt in Firestore for automated Fraud Detection
+    if (order.docId) {
+      updateDoc(doc(db, 'orders', order.docId), {
+        failedOtpAttempts: increment(1),
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
     return { success: false, message: 'Incorrect Delivery OTP. Please verify the 4-digit code with the customer.' };
   }
 
   const wasAlreadyDelivered = order.status === 'Delivered';
   const isCod = !isOnlinePaidOrder(order);
+  if (isCod && options?.codConfirmed === false) {
+    return {
+      success: false,
+      message: 'Please confirm COD cash collection from the customer before marking Delivered.',
+    };
+  }
+
   const codAmount = !wasAlreadyDelivered && isCod ? Math.max(0, Number(order.total_amount ?? order.total ?? 0)) : 0;
   const riderDocId = rider?.docId || rider?.id || order.deliveryBoyId;
+  const payoutAmount = rider?.perOrderPayout || order.riderPayoutAmount || DEFAULT_RIDER_PER_ORDER_PAYOUT;
 
   const localRes = verifyAndDeliverOrderLocal(
     order.id,
@@ -2723,12 +3240,26 @@ export async function verifyAndDeliverOrderFirestore(
       await updateDoc(doc(db, 'orders', order.docId), {
         status: 'Delivered',
         deliveryOtpVerified: true,
+        codCashCollected: isCod,
+        riderPayoutAmount: payoutAmount,
         deliveredAt: nowIso,
         trackingNote: order.deliveryBoyName
           ? `Delivered by ${order.deliveryBoyName} (OTP Verified)`
           : 'Delivered (OTP Verified)',
         updatedAt: nowIso,
       });
+      if (!wasAlreadyDelivered && !order.coinsAwarded && order.userId) {
+        awardOrderSmartCoinsFirestore(order).catch(() => {});
+      }
+      if (order.userId) {
+        createNotificationFirestore({
+          userId: order.userId,
+          type: 'delivered',
+          title: `Order #${order.id} Delivered`,
+          body: `Your order #${order.id} was delivered and verified via 4-digit OTP. Smart Coins credited to your wallet!`,
+          orderId: order.id,
+        }).catch(() => {});
+      }
     } catch (err) {
       return { success: false, message: getFirestoreErrorMessage(err) };
     }
@@ -2751,15 +3282,15 @@ export async function verifyAndDeliverOrderFirestore(
         // use local/known balance
       }
       const nextCash = Math.round((currentCash + codAmount) * 100) / 100;
-      await setDoc(
-        riderRef,
-        {
-          codCashInHand: nextCash,
-          updatedAt: nowIso,
-        },
-        { merge: true }
-      );
-      // Ensure local cache stays aligned
+      const cashPatch = {
+        codCashInHand: nextCash,
+        updatedAt: nowIso,
+      };
+      await setDoc(riderRef, cashPatch, { merge: true });
+      await setDoc(doc(db, 'riders', riderDocId), cashPatch, { merge: true });
+      if (rider?.uid && rider.uid !== riderDocId) {
+        await setDoc(doc(db, 'riders', rider.uid), cashPatch, { merge: true });
+      }
       if (!localRes.codCollected) {
         recordRiderCodCollectionLocal(riderDocId, codAmount);
       }
@@ -2773,8 +3304,8 @@ export async function verifyAndDeliverOrderFirestore(
     codCollected: codAmount,
     message:
       codAmount > 0
-        ? `Order #${order.id} delivered! ₹${codAmount.toLocaleString('en-IN')} added to COD Cash in Hand.`
-        : `Order #${order.id} verified & marked Delivered!`,
+        ? `Order #${order.id} delivered! ₹${codAmount.toLocaleString('en-IN')} COD collected & ₹${payoutAmount} delivery payout earned.`
+        : `Order #${order.id} verified & marked Delivered! ₹${payoutAmount} delivery payout earned.`,
   };
 }
 
@@ -3839,12 +4370,17 @@ export async function updateSupportTicketFirestore(input: {
 // ==================== SECURE FIREBASE ADMIN VERIFICATION (admins & users/{uid}) ====================
 
 function mapAdminDoc(docId: string, data: Record<string, unknown>): AdminRecord {
+  const permVal: AdminPermissionRole =
+    data.permissionRole === 'orders_only' || data.permissionRole === 'inventory_only'
+      ? data.permissionRole
+      : 'full_admin';
   return {
     uid: typeof data.uid === 'string' && data.uid.trim() ? data.uid.trim() : docId,
     docId,
     email: String(data.email || '').trim().toLowerCase(),
     name: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined,
     role: 'admin',
+    permissionRole: permVal,
     active: data.active !== false,
     addedBy: typeof data.addedBy === 'string' ? data.addedBy : undefined,
     created_at:
@@ -3913,6 +4449,7 @@ export async function verifyAdminAccessFirestore(payload: {
             email: cleanEmail,
             name: payload.displayName || matched.name || 'Smart Basket Admin',
             role: 'admin',
+            permissionRole: matched.permissionRole || 'full_admin',
             active: true,
             created_at: matched.created_at || nowIso,
             updatedAt: nowIso,
@@ -4167,6 +4704,7 @@ export async function grantAdminRoleFirestore(input: {
   email: string;
   name?: string;
   addedBy?: string;
+  permissionRole?: AdminPermissionRole;
 }): Promise<{ success: boolean; message: string }> {
   const cleanEmail = input.email.trim().toLowerCase();
   if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
@@ -4174,6 +4712,10 @@ export async function grantAdminRoleFirestore(input: {
   }
   const nowIso = new Date().toISOString();
   const docId = (input.uid || '').trim() || `email_${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
+  const permRole: AdminPermissionRole =
+    input.permissionRole === 'orders_only' || input.permissionRole === 'inventory_only'
+      ? input.permissionRole
+      : 'full_admin';
 
   try {
     await setDoc(
@@ -4183,6 +4725,7 @@ export async function grantAdminRoleFirestore(input: {
         email: cleanEmail,
         name: (input.name || cleanEmail.split('@')[0] || 'Admin').trim(),
         role: 'admin',
+        permissionRole: permRole,
         active: true,
         addedBy: input.addedBy || 'admin',
         created_at: nowIso,
@@ -4197,7 +4740,39 @@ export async function grantAdminRoleFirestore(input: {
         { merge: true }
       ).catch(() => {});
     }
-    return { success: true, message: `Admin access granted to ${cleanEmail}.` };
+    const roleLabel =
+      permRole === 'orders_only'
+        ? 'Orders & Dispatch Only'
+        : permRole === 'inventory_only'
+        ? 'Inventory & Catalog Only'
+        : 'Full Admin';
+    return { success: true, message: `${roleLabel} access granted to ${cleanEmail}.` };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+export async function updateAdminPermissionRoleFirestore(
+  admin: AdminRecord,
+  permissionRole: AdminPermissionRole
+): Promise<{ success: boolean; message: string }> {
+  if (admin.email.trim().toLowerCase() === PRIMARY_STORE_OWNER_EMAIL && permissionRole !== 'full_admin') {
+    return {
+      success: false,
+      message: 'Primary store owner always retains Full Admin permissions.',
+    };
+  }
+  const docId = admin.docId || admin.uid;
+  try {
+    await setDoc(
+      doc(db, 'admins', docId),
+      {
+        permissionRole,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+    return { success: true, message: `Updated permission role for ${admin.email}.` };
   } catch (err) {
     return { success: false, message: getFirestoreErrorMessage(err) };
   }
@@ -4532,6 +5107,976 @@ export function subscribePaymentAuditLogsFirestore(
     }
   );
 }
+
+// ==================== NOTIFICATIONS (notifications) ====================
+
+function mapNotificationDoc(id: string, data: Record<string, unknown>): AppNotification {
+  const rawType = String(data.type || 'order_update');
+  const validTypes: AppNotificationType[] = [
+    'order_placed',
+    'out_for_delivery',
+    'delivered',
+    'order_update',
+    'promo',
+    'security',
+    'chat',
+  ];
+  return {
+    id: typeof data.id === 'string' && data.id ? data.id : id,
+    docId: id,
+    userId: String(data.userId || 'broadcast'),
+    title: String(data.title || 'Smart Basket Update'),
+    body: String(data.body || ''),
+    type: validTypes.includes(rawType as AppNotificationType)
+      ? (rawType as AppNotificationType)
+      : 'order_update',
+    orderId: typeof data.orderId === 'number' ? data.orderId : undefined,
+    read: Boolean(data.read),
+    created_at: String(data.created_at || data.createdAt || new Date().toISOString()),
+  };
+}
+
+export async function createNotificationFirestore(input: {
+  userId: string;
+  title: string;
+  body: string;
+  type: AppNotificationType;
+  orderId?: number;
+}): Promise<{ success: boolean; notification?: AppNotification }> {
+  const nowIso = new Date().toISOString();
+  const docId = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const record: AppNotification = {
+    id: docId,
+    docId,
+    userId: input.userId,
+    title: input.title.trim(),
+    body: input.body.trim(),
+    type: input.type,
+    orderId: input.orderId,
+    read: false,
+    created_at: nowIso,
+  };
+  try {
+    const clean: Record<string, unknown> = {
+      id: record.id,
+      userId: record.userId,
+      title: record.title,
+      body: record.body,
+      type: record.type,
+      read: false,
+      created_at: nowIso,
+      createdAt: nowIso,
+    };
+    if (record.orderId !== undefined) clean.orderId = record.orderId;
+    await setDoc(doc(db, 'notifications', docId), clean);
+    return { success: true, notification: record };
+  } catch {
+    return { success: false, notification: record };
+  }
+}
+
+export function subscribeUserNotificationsFirestore(
+  userId: string,
+  onData: (items: AppNotification[]) => void
+): () => void {
+  const q = userId
+    ? query(collection(db, 'notifications'), where('userId', 'in', [userId, 'broadcast']))
+    : query(collection(db, 'notifications'), where('userId', '==', 'broadcast'));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapNotificationDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+        .slice(0, 40);
+      onData(list);
+    },
+    () => {
+      onData([]);
+    }
+  );
+}
+
+export function subscribeBroadcastNotificationsFirestore(
+  onData: (items: AppNotification[]) => void
+): () => void {
+  const q = query(collection(db, 'notifications'), where('userId', '==', 'broadcast'));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapNotificationDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+        .slice(0, 40);
+      onData(list);
+    },
+    () => {
+      onData([]);
+    }
+  );
+}
+
+export async function sendBroadcastNotificationFirestore(input: {
+  title: string;
+  body: string;
+  type?: AppNotificationType;
+}): Promise<{ success: boolean; message: string; notification?: AppNotification }> {
+  if (!input.title.trim() || !input.body.trim()) {
+    return { success: false, message: 'Title and message are required to send a broadcast.' };
+  }
+  const res = await createNotificationFirestore({
+    userId: 'broadcast',
+    title: input.title.trim(),
+    body: input.body.trim(),
+    type: input.type || 'promo',
+  });
+  return {
+    success: res.success,
+    message: res.success
+      ? 'Offer broadcast pushed live to all Smart Basket shoppers!'
+      : 'Unable to publish broadcast. Check Admin permissions.',
+    notification: res.notification,
+  };
+}
+
+export async function deleteNotificationFirestore(docId: string): Promise<{ success: boolean }> {
+  if (!docId) return { success: false };
+  try {
+    await deleteDoc(doc(db, 'notifications', docId));
+    return { success: true };
+  } catch {
+    return { success: false };
+  }
+}
+
+export async function markNotificationReadFirestore(docId: string): Promise<void> {
+  if (!docId) return;
+  try {
+    await updateDoc(doc(db, 'notifications', docId), {
+      read: true,
+      readAt: new Date().toISOString(),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function markAllNotificationsReadFirestore(items: AppNotification[]): Promise<void> {
+  const unread = items.filter((n) => !n.read && n.docId && n.userId !== 'broadcast');
+  if (unread.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    const nowIso = new Date().toISOString();
+    unread.slice(0, 40).forEach((n) => {
+      if (n.docId) {
+        batch.update(doc(db, 'notifications', n.docId), { read: true, readAt: nowIso });
+      }
+    });
+    await batch.commit();
+  } catch {
+    // ignore
+  }
+}
+
+// ==================== LIVE CUSTOMER-ADMIN SUPPORT CHAT (support_chats) ====================
+
+function mapSupportChatThreadDoc(id: string, data: Record<string, unknown>): SupportChatThread {
+  const rawMsgs = Array.isArray(data.messages) ? data.messages : [];
+  const messages: SupportChatMessage[] = rawMsgs
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+    .map((m, idx) => ({
+      id: typeof m.id === 'string' ? m.id : `msg_${idx}`,
+      senderRole: m.senderRole === 'admin' ? 'admin' : 'customer',
+      senderName: String(m.senderName || (m.senderRole === 'admin' ? 'Smart Basket Support' : 'Customer')),
+      text: String(m.text || ''),
+      created_at: String(m.created_at || new Date().toISOString()),
+    }));
+
+  return {
+    id: typeof data.id === 'string' && data.id ? data.id : id,
+    docId: id,
+    userId: String(data.userId || id),
+    customerName: String(data.customerName || 'Customer'),
+    customerEmail: typeof data.customerEmail === 'string' ? data.customerEmail : undefined,
+    customerPhone: typeof data.customerPhone === 'string' ? data.customerPhone : undefined,
+    orderId: typeof data.orderId === 'number' ? data.orderId : undefined,
+    lastMessage: String(data.lastMessage || messages[messages.length - 1]?.text || ''),
+    lastSenderRole: data.lastSenderRole === 'admin' ? 'admin' : 'customer',
+    unreadByAdmin: Math.max(0, Number(data.unreadByAdmin || 0)),
+    unreadByCustomer: Math.max(0, Number(data.unreadByCustomer || 0)),
+    messages,
+    updatedAt: String(data.updatedAt || data.created_at || new Date().toISOString()),
+    created_at: String(data.created_at || new Date().toISOString()),
+  };
+}
+
+export function subscribeCustomerSupportChatFirestore(
+  userId: string,
+  onData: (thread: SupportChatThread | null) => void
+): () => void {
+  if (!userId) {
+    onData(null);
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'support_chats', userId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(mapSupportChatThreadDoc(snap.id, snap.data() as Record<string, unknown>));
+    },
+    () => onData(null)
+  );
+}
+
+export function subscribeAllSupportChatsFirestore(
+  onData: (threads: SupportChatThread[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  return onSnapshot(
+    collection(db, 'support_chats'),
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapSupportChatThreadDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+      onData(list);
+    },
+    (err) => {
+      onError?.(getFirestoreErrorMessage(err));
+    }
+  );
+}
+
+export async function sendSupportChatMessageFirestore(params: {
+  threadUserId: string;
+  customerName: string;
+  customerEmail?: string;
+  customerPhone?: string;
+  orderId?: number;
+  senderRole: 'customer' | 'admin';
+  senderName: string;
+  text: string;
+}): Promise<{ success: boolean; message: string }> {
+  const cleanText = params.text.trim().slice(0, 1000);
+  if (!params.threadUserId || !cleanText) {
+    return { success: false, message: 'Message cannot be empty.' };
+  }
+  const nowIso = new Date().toISOString();
+  const threadRef = doc(db, 'support_chats', params.threadUserId);
+  try {
+    const snap = await getDoc(threadRef);
+    const existing = snap.exists()
+      ? mapSupportChatThreadDoc(snap.id, snap.data() as Record<string, unknown>)
+      : null;
+    const newMsg: SupportChatMessage = {
+      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      senderRole: params.senderRole,
+      senderName: params.senderName.trim() || (params.senderRole === 'admin' ? 'Smart Basket Support' : 'Customer'),
+      text: cleanText,
+      created_at: nowIso,
+    };
+    const nextMessages = [...(existing?.messages || []), newMsg].slice(-80);
+    const payload: Record<string, unknown> = {
+      id: params.threadUserId,
+      userId: params.threadUserId,
+      customerName: params.customerName || existing?.customerName || 'Customer',
+      customerEmail: params.customerEmail || existing?.customerEmail || '',
+      customerPhone: params.customerPhone || existing?.customerPhone || '',
+      lastMessage: cleanText,
+      lastSenderRole: params.senderRole,
+      unreadByAdmin: params.senderRole === 'customer' ? (existing?.unreadByAdmin || 0) + 1 : 0,
+      unreadByCustomer: params.senderRole === 'admin' ? (existing?.unreadByCustomer || 0) + 1 : 0,
+      messages: nextMessages,
+      updatedAt: nowIso,
+      created_at: existing?.created_at || nowIso,
+    };
+    if (params.orderId !== undefined) {
+      payload.orderId = params.orderId;
+    } else if (existing?.orderId !== undefined) {
+      payload.orderId = existing.orderId;
+    }
+    await setDoc(threadRef, payload, { merge: true });
+
+    if (params.senderRole === 'admin') {
+      createNotificationFirestore({
+        userId: params.threadUserId,
+        type: 'chat',
+        title: 'New reply from Smart Basket Support',
+        body: cleanText.slice(0, 120),
+        orderId: params.orderId ?? existing?.orderId,
+      }).catch(() => {});
+    }
+
+    return { success: true, message: 'Sent' };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+export async function markSupportChatReadFirestore(
+  threadUserId: string,
+  readerRole: 'customer' | 'admin'
+): Promise<void> {
+  if (!threadUserId) return;
+  try {
+    await updateDoc(doc(db, 'support_chats', threadUserId), {
+      ...(readerRole === 'admin' ? { unreadByAdmin: 0 } : { unreadByCustomer: 0 }),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+// ==================== SECURITY SETTINGS & FRAUD REVIEW ====================
+
+function mapSecuritySettingsDoc(data?: Record<string, unknown> | null): SecuritySettings {
+  if (!data) return DEFAULT_SECURITY_SETTINGS;
+  const blockedPincodes = Array.isArray(data.blockedPincodes)
+    ? data.blockedPincodes
+        .map((p) => String(p || '').replace(/\D/g, '').slice(0, 6))
+        .filter((p) => p.length === 6)
+    : [];
+  return {
+    blockedPincodes: Array.from(new Set(blockedPincodes)),
+    requireAdmin2FA: data.requireAdmin2FA !== false,
+    requireSellerPayout2FA: data.requireSellerPayout2FA !== false,
+    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+  };
+}
+
+export function subscribeSecuritySettingsFirestore(
+  onData: (settings: SecuritySettings) => void
+): () => void {
+  return onSnapshot(
+    doc(db, 'settings', 'security'),
+    (snap) => {
+      onData(mapSecuritySettingsDoc(snap.exists() ? (snap.data() as Record<string, unknown>) : null));
+    },
+    () => onData(DEFAULT_SECURITY_SETTINGS)
+  );
+}
+
+export async function saveSecuritySettingsFirestore(
+  settings: SecuritySettings
+): Promise<{ success: boolean; message: string; settings: SecuritySettings }> {
+  const clean: SecuritySettings = {
+    blockedPincodes: Array.from(
+      new Set(
+        settings.blockedPincodes
+          .map((p) => p.replace(/\D/g, '').slice(0, 6))
+          .filter((p) => p.length === 6)
+      )
+    ),
+    requireAdmin2FA: settings.requireAdmin2FA !== false,
+    requireSellerPayout2FA: settings.requireSellerPayout2FA !== false,
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    await setDoc(doc(db, 'settings', 'security'), clean, { merge: true });
+    return { success: true, message: 'Security & fraud protection settings saved.', settings: clean };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err), settings: clean };
+  }
+}
+
+export async function updateOrderFraudReviewFirestore(
+  order: Order,
+  decision: FraudReviewStatus,
+  note?: string
+): Promise<{ success: boolean; message: string }> {
+  const nowIso = new Date().toISOString();
+  const cleanNote = (note || '').trim();
+  if (!order.docId) {
+    return { success: true, message: `Order #${order.id} marked ${decision}.` };
+  }
+  try {
+    const patch: Record<string, unknown> = {
+      fraudReviewStatus: decision,
+      fraudReviewNote: cleanNote,
+      fraudReviewedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    if (decision === 'blocked') {
+      patch.status = 'Cancelled';
+      patch.cancelReason = cleanNote || 'Cancelled by Admin Fraud Protection';
+      patch.cancelledAt = nowIso;
+    }
+    await updateDoc(doc(db, 'orders', order.docId), patch);
+    if (decision === 'blocked') {
+      await restoreOrderStockFirestore(order).catch(() => {});
+    }
+    return {
+      success: true,
+      message:
+        decision === 'cleared'
+          ? `Order #${order.id} approved and cleared as Safe.`
+          : decision === 'blocked'
+          ? `Order #${order.id} cancelled and flagged as Blocked Fraud.`
+          : `Order #${order.id} placed Under Fraud Review.`,
+    };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+export async function updateUserSecurityPreferencesFirestore(
+  uid: string,
+  prefs: {
+    twoFactorEnabled?: boolean;
+    preferredLanguage?: 'en' | 'hi';
+    preferredTheme?: 'light' | 'dark';
+  }
+): Promise<{ success: boolean; message: string }> {
+  if (!uid) return { success: false, message: 'Sign in required.' };
+  const patch: Record<string, unknown> = {
+    updatedAt: new Date().toISOString(),
+  };
+  if (prefs.twoFactorEnabled !== undefined) patch.twoFactorEnabled = prefs.twoFactorEnabled;
+  if (prefs.preferredLanguage !== undefined) patch.preferredLanguage = prefs.preferredLanguage;
+  if (prefs.preferredTheme !== undefined) patch.preferredTheme = prefs.preferredTheme;
+  try {
+    await setDoc(doc(db, 'users', uid), patch, { merge: true });
+    return { success: true, message: 'Preferences updated.' };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+// ==================== RECENTLY VIEWED SYNC (users/{uid}.recentlyViewedIds) ====================
+
+export async function recordUserRecentlyViewedFirestore(
+  uid: string,
+  productId: number,
+  currentIds: number[] = []
+): Promise<number[]> {
+  const next = [productId, ...currentIds.filter((id) => id !== productId)].slice(0, 12);
+  if (!uid) return next;
+  try {
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        recentlyViewedIds: next,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+  } catch {
+    // Non-blocking sync
+  }
+  return next;
+}
+
+// ==================== SMART COINS WALLET & REFERRAL PROGRAM ====================
+
+function mapWalletTransactionDoc(
+  docId: string,
+  data: Record<string, unknown>
+): WalletTransaction {
+  const typeVal: WalletTransactionType =
+    data.type === 'referral_bonus' ||
+    data.type === 'checkout_redemption' ||
+    data.type === 'refund_credit'
+      ? data.type
+      : 'order_reward';
+  return {
+    id: typeof data.id === 'string' ? data.id : docId,
+    docId,
+    userId: String(data.userId || ''),
+    type: typeVal,
+    coins: Math.round(Number(data.coins || 0)),
+    orderId: typeof data.orderId === 'number' ? data.orderId : undefined,
+    description: String(data.description || 'Smart Coins Activity'),
+    created_at: String(data.created_at || data.createdAt || new Date().toISOString()),
+  };
+}
+
+export async function ensureUserReferralCodeFirestore(user: User): Promise<string> {
+  const uid = (user.uid || '').trim();
+  const code = (user.referralCode || generateUserReferralCode(user)).trim().toUpperCase();
+  if (!uid) return code;
+  try {
+    const nowIso = new Date().toISOString();
+    if (!user.referralCode) {
+      await setDoc(
+        doc(db, 'users', uid),
+        { referralCode: code, updatedAt: nowIso },
+        { merge: true }
+      ).catch(() => {});
+    }
+    await setDoc(
+      doc(db, 'referral_codes', code),
+      {
+        code,
+        userId: uid,
+        ownerName: user.name || 'Smart Basket Member',
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    ).catch(() => {});
+  } catch {
+    // fallback silently
+  }
+  return code;
+}
+
+export function subscribeUserWalletTransactionsFirestore(
+  uid: string | undefined,
+  onData: (txs: WalletTransaction[]) => void
+): () => void {
+  const cleanUid = (uid || '').trim();
+  if (!cleanUid) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'wallet_transactions'), where('userId', '==', cleanUid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapWalletTransactionDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      onData(list);
+    },
+    () => {
+      onData([]);
+    }
+  );
+}
+
+export async function redeemSmartCoinsFirestore(
+  uid: string,
+  coins: number,
+  orderId: number
+): Promise<{ success: boolean; message: string }> {
+  const cleanCoins = Math.max(0, Math.floor(Number(coins) || 0));
+  if (!uid || cleanCoins <= 0) {
+    return { success: false, message: 'No Smart Coins to redeem.' };
+  }
+  const nowIso = new Date().toISOString();
+  try {
+    const userRef = doc(db, 'users', uid);
+    const snap = await getDoc(userRef);
+    const currentBal = snap.exists()
+      ? Math.max(0, Math.floor(Number((snap.data() as Record<string, unknown>).smartCoinsBalance || 0)))
+      : 0;
+    const deducted = Math.min(currentBal, cleanCoins);
+    if (deducted <= 0) return { success: false, message: 'Insufficient Smart Coins.' };
+
+    await setDoc(
+      userRef,
+      {
+        smartCoinsBalance: Math.max(0, currentBal - deducted),
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    const txRef = doc(collection(db, 'wallet_transactions'));
+    await setDoc(txRef, {
+      id: txRef.id,
+      userId: uid,
+      type: 'checkout_redemption',
+      coins: -deducted,
+      orderId,
+      description: `Redeemed ${deducted} Smart Coins on Order #${orderId}`,
+      created_at: nowIso,
+    });
+
+    return { success: true, message: `Redeemed ${deducted} Smart Coins.` };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+export async function awardOrderSmartCoinsFirestore(
+  order: Order
+): Promise<{ success: boolean; coinsAwarded: number }> {
+  const uid = (order.userId || '').trim();
+  const orderDocId = order.docId;
+  if (!uid || !orderDocId || order.coinsAwarded) {
+    return { success: false, coinsAwarded: 0 };
+  }
+  const coins = calculateOrderSmartCoinsReward(Number(order.total_amount ?? order.total ?? 0));
+  if (coins <= 0) return { success: false, coinsAwarded: 0 };
+
+  const nowIso = new Date().toISOString();
+  try {
+    // Check live order doc so we never double-award
+    const orderRef = doc(db, 'orders', orderDocId);
+    const orderSnap = await getDoc(orderRef);
+    if (orderSnap.exists() && (orderSnap.data() as Record<string, unknown>).coinsAwarded === true) {
+      return { success: false, coinsAwarded: 0 };
+    }
+
+    await updateDoc(orderRef, {
+      coinsAwarded: true,
+      smartCoinsEarned: coins,
+      updatedAt: nowIso,
+    });
+
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        smartCoinsBalance: increment(coins),
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    const txRef = doc(collection(db, 'wallet_transactions'));
+    await setDoc(txRef, {
+      id: txRef.id,
+      userId: uid,
+      type: 'order_reward',
+      coins,
+      orderId: order.id,
+      description: `Earned ${coins} Smart Coins for delivered Order #${order.id}`,
+      created_at: nowIso,
+    });
+
+    return { success: true, coinsAwarded: coins };
+  } catch {
+    return { success: false, coinsAwarded: 0 };
+  }
+}
+
+export async function applyReferralCodeFirestore(
+  currentUser: User,
+  rawCode: string
+): Promise<{ success: boolean; message: string; bonusCoins?: number }> {
+  const uid = (currentUser.uid || '').trim();
+  const cleanCode = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!uid) {
+    return { success: false, message: 'Please sign in to apply a referral code.' };
+  }
+  if (!cleanCode || cleanCode.length < 4) {
+    return { success: false, message: 'Please enter a valid Smart Basket referral code.' };
+  }
+  const ownCode = (currentUser.referralCode || generateUserReferralCode(currentUser)).toUpperCase();
+  if (cleanCode === ownCode) {
+    return { success: false, message: 'You cannot apply your own referral code.' };
+  }
+  if (currentUser.referredBy) {
+    return {
+      success: false,
+      message: `Referral code ${currentUser.referredBy} has already been applied to your account.`,
+    };
+  }
+
+  try {
+    const codeSnap = await getDoc(doc(db, 'referral_codes', cleanCode));
+    if (!codeSnap.exists()) {
+      return {
+        success: false,
+        message: 'Referral code not found. Please check the code with your friend.',
+      };
+    }
+    const refData = codeSnap.data() as Record<string, unknown>;
+    const referrerUid = String(refData.userId || '').trim();
+    const referrerName = String(refData.ownerName || 'Friend').trim();
+    if (!referrerUid || referrerUid === uid) {
+      return { success: false, message: 'You cannot apply your own referral code.' };
+    }
+
+    const bonusCoins = 50;
+    const nowIso = new Date().toISOString();
+
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        referredBy: cleanCode,
+        smartCoinsBalance: increment(bonusCoins),
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    const claimTxRef = doc(collection(db, 'wallet_transactions'));
+    await setDoc(claimTxRef, {
+      id: claimTxRef.id,
+      userId: uid,
+      type: 'referral_bonus',
+      coins: bonusCoins,
+      description: `Referral welcome bonus using ${referrerName}'s code (${cleanCode})`,
+      created_at: nowIso,
+    });
+
+    // Credit referrer bonus
+    setDoc(
+      doc(db, 'users', referrerUid),
+      {
+        smartCoinsBalance: increment(bonusCoins),
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    ).catch(() => {});
+
+    const refTxRef = doc(collection(db, 'wallet_transactions'));
+    setDoc(refTxRef, {
+      id: refTxRef.id,
+      userId: referrerUid,
+      type: 'referral_bonus',
+      coins: bonusCoins,
+      description: `Referral bonus — ${currentUser.name} joined using your code (${cleanCode})`,
+      created_at: nowIso,
+    }).catch(() => {});
+
+    createNotificationFirestore({
+      userId: referrerUid,
+      type: 'promo',
+      title: `+${bonusCoins} Smart Coins Referral Bonus!`,
+      body: `${currentUser.name} applied your referral code ${cleanCode}. You earned ${bonusCoins} Smart Coins!`,
+    }).catch(() => {});
+
+    return {
+      success: true,
+      bonusCoins,
+      message: `Applied ${cleanCode}! +${bonusCoins} Smart Coins credited to your wallet and ${referrerName}'s wallet.`,
+    };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+// ==================== PRICE DROP ALERTS (price_alerts) ====================
+
+function mapPriceDropAlertDoc(docId: string, data: Record<string, unknown>): PriceDropAlert {
+  return {
+    id: typeof data.id === 'string' ? data.id : docId,
+    docId,
+    userId: String(data.userId || ''),
+    productId: Number(data.productId || 0),
+    productDocId: typeof data.productDocId === 'string' ? data.productDocId : undefined,
+    productName: String(data.productName || 'Product'),
+    subscribedPrice: Number(data.subscribedPrice || 0),
+    lastNotifiedPrice:
+      typeof data.lastNotifiedPrice === 'number' ? data.lastNotifiedPrice : undefined,
+    active: data.active !== false,
+    created_at: String(data.created_at || new Date().toISOString()),
+    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+  };
+}
+
+export function subscribeUserPriceAlertsFirestore(
+  uid: string | undefined,
+  onData: (alerts: PriceDropAlert[]) => void
+): () => void {
+  const cleanUid = (uid || '').trim();
+  if (!cleanUid) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'price_alerts'), where('userId', '==', cleanUid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapPriceDropAlertDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((a) => a.active);
+      onData(list);
+    },
+    () => {
+      onData([]);
+    }
+  );
+}
+
+export async function togglePriceDropAlertFirestore(
+  uid: string,
+  product: Product
+): Promise<{ success: boolean; subscribed: boolean; message: string }> {
+  const cleanUid = (uid || '').trim();
+  if (!cleanUid) {
+    return {
+      success: false,
+      subscribed: false,
+      message: 'Please sign in to enable Price Drop Alerts.',
+    };
+  }
+  const alertId = `${cleanUid}_${product.id}`;
+  const alertRef = doc(db, 'price_alerts', alertId);
+  try {
+    const existing = await getDoc(alertRef);
+    if (existing.exists() && (existing.data() as Record<string, unknown>).active !== false) {
+      await deleteDoc(alertRef);
+      return {
+        success: true,
+        subscribed: false,
+        message: `Price Drop Alert removed for ${product.name}.`,
+      };
+    }
+    const nowIso = new Date().toISOString();
+    await setDoc(alertRef, {
+      id: alertId,
+      userId: cleanUid,
+      productId: product.id,
+      productDocId: product.docId || String(product.id),
+      productName: product.name,
+      subscribedPrice: product.price,
+      active: true,
+      created_at: nowIso,
+      updatedAt: nowIso,
+    });
+    return {
+      success: true,
+      subscribed: true,
+      message: `Price Drop Alert active! We'll notify you if ${product.name} drops below ₹${product.price.toLocaleString('en-IN')}.`,
+    };
+  } catch (err) {
+    return { success: false, subscribed: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+async function notifyPriceDropSubscribersFirestore(
+  productId: number,
+  productName: string,
+  oldPrice: number,
+  newPrice: number
+): Promise<void> {
+  if (newPrice >= oldPrice) return;
+  const q = query(collection(db, 'price_alerts'), where('productId', '==', productId));
+  const snap = await getDocs(q);
+  const nowIso = new Date().toISOString();
+  const savings = Math.round(oldPrice - newPrice);
+
+  await Promise.all(
+    snap.docs.map(async (d) => {
+      const alert = mapPriceDropAlertDoc(d.id, d.data() as Record<string, unknown>);
+      if (!alert.active || !alert.userId) return;
+      if (alert.subscribedPrice <= newPrice) return;
+      if (alert.lastNotifiedPrice === newPrice) return;
+
+      await createNotificationFirestore({
+        userId: alert.userId,
+        type: 'promo',
+        title: `Price Drop Alert: Save ₹${savings.toLocaleString('en-IN')}!`,
+        body: `${productName} dropped from ₹${oldPrice.toLocaleString('en-IN')} to ₹${newPrice.toLocaleString('en-IN')}. Grab it now on Smart Basket!`,
+      }).catch(() => {});
+
+      await setDoc(
+        doc(db, 'price_alerts', d.id),
+        {
+          lastNotifiedPrice: newPrice,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      ).catch(() => {});
+    })
+  );
+}
+
+// ==================== MULTI-WAREHOUSE HUBS (settings/warehouses) ====================
+
+const WAREHOUSES_CACHE_KEY = 'sb_warehouses_cache_v1';
+
+function getCachedWarehousesLocal(): WarehouseHub[] {
+  try {
+    const raw = localStorage.getItem(WAREHOUSES_CACHE_KEY);
+    if (!raw) return DEFAULT_WAREHOUSES;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_WAREHOUSES;
+}
+
+function saveCachedWarehousesLocal(hubs: WarehouseHub[]) {
+  try {
+    localStorage.setItem(WAREHOUSES_CACHE_KEY, JSON.stringify(hubs));
+  } catch {
+    // ignore
+  }
+}
+
+function normalizeWarehouseHubList(raw: unknown): WarehouseHub[] {
+  if (!Array.isArray(raw) || raw.length === 0) return DEFAULT_WAREHOUSES;
+  const cleaned: WarehouseHub[] = [];
+  raw.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const obj = item as Record<string, unknown>;
+    const name = String(obj.name || '').trim();
+    if (!name) return;
+    const pincode = String(obj.pincode || '110039').replace(/\D/g, '').slice(0, 6) || '110039';
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim()
+        : `wh_${pincode}_${idx}`;
+    cleaned.push({
+      id,
+      name,
+      pincode,
+      city: String(obj.city || 'New Delhi').trim() || 'New Delhi',
+      address: String(obj.address || `${name}, ${pincode}`).trim(),
+      isDefault: Boolean(obj.isDefault),
+      active: obj.active !== false,
+      created_at: String(obj.created_at || new Date().toISOString()),
+    });
+  });
+  if (cleaned.length === 0) return DEFAULT_WAREHOUSES;
+  if (!cleaned.some((w) => w.isDefault)) {
+    cleaned[0].isDefault = true;
+  }
+  return cleaned;
+}
+
+export function subscribeWarehousesFirestore(
+  onData: (warehouses: WarehouseHub[]) => void
+): () => void {
+  onData(getCachedWarehousesLocal());
+  const ref = doc(db, 'settings', 'warehouses');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as Record<string, unknown>;
+        const list = normalizeWarehouseHubList(data.hubs);
+        saveCachedWarehousesLocal(list);
+        onData(list);
+      } else {
+        saveCachedWarehousesLocal(DEFAULT_WAREHOUSES);
+        onData(DEFAULT_WAREHOUSES);
+      }
+    },
+    () => {
+      onData(getCachedWarehousesLocal());
+    }
+  );
+}
+
+export async function saveWarehousesFirestore(
+  warehouses: WarehouseHub[]
+): Promise<{ success: boolean; message: string; warehouses: WarehouseHub[] }> {
+  const normalized = normalizeWarehouseHubList(warehouses);
+  saveCachedWarehousesLocal(normalized);
+  try {
+    await setDoc(
+      doc(db, 'settings', 'warehouses'),
+      {
+        hubs: normalized,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+    return {
+      success: true,
+      message: 'Warehouse hubs updated in Firestore!',
+      warehouses: normalized,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      message: getFirestoreErrorMessage(err),
+      warehouses: normalized,
+    };
+  }
+}
+
+
 
 
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { submitSupportTicketFirestore } from '../services/firestoreService';
 import {
   Order,
@@ -39,6 +39,17 @@ export const HelpCenterModal: React.FC<Props> = ({
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setFeedback(null);
+    if (initialOrderId) {
+      setSelectedOrderId(String(initialOrderId));
+      setActiveTab('raise');
+    } else if (orders[0]?.id && !selectedOrderId) {
+      setSelectedOrderId(String(orders[0].id));
+    }
+  }, [open, initialOrderId, orders]);
 
   if (!open) return null;
 

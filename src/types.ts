@@ -29,6 +29,55 @@ export interface Product {
   sellerId?: string;
   sellerEmail?: string;
   sellerName?: string;
+  warehouseStock?: Record<string, number>;
+  primaryWarehouseId?: string;
+}
+
+export interface WarehouseHub {
+  id: string;
+  name: string;
+  pincode: string;
+  city: string;
+  address: string;
+  isDefault: boolean;
+  active: boolean;
+  created_at: string;
+}
+
+export const DEFAULT_WAREHOUSE_HUB_ID = 'wh_bawana_110039';
+
+export const DEFAULT_WAREHOUSES: WarehouseHub[] = [
+  {
+    id: DEFAULT_WAREHOUSE_HUB_ID,
+    name: 'Bawana Main Hub - 110039',
+    pincode: '110039',
+    city: 'New Delhi',
+    address: 'JJ Colony, Bawana, New Delhi - 110039',
+    isDefault: true,
+    active: true,
+    created_at: '2025-01-01T00:00:00.000Z',
+  },
+];
+
+export function normalizeWarehouseStockMap(
+  raw: unknown,
+  fallbackTotalStock?: number,
+  primaryWarehouseId?: string
+): Record<string, number> {
+  const result: Record<string, number> = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    Object.entries(raw as Record<string, unknown>).forEach(([hubId, val]) => {
+      const cleanId = hubId.trim();
+      if (!cleanId) return;
+      const n = Math.max(0, Math.floor(Number(val) || 0));
+      result[cleanId] = n;
+    });
+  }
+  if (Object.keys(result).length === 0 && typeof fallbackTotalStock === 'number') {
+    const hubKey = (primaryWarehouseId || DEFAULT_WAREHOUSE_HUB_ID).trim() || DEFAULT_WAREHOUSE_HUB_ID;
+    result[hubKey] = Math.max(0, Math.floor(fallbackTotalStock));
+  }
+  return result;
 }
 
 export function normalizeProductVariants(raw: unknown): ProductVariantGroup[] {
@@ -174,12 +223,21 @@ export interface User {
   address: string;
   status: 'active' | 'blocked';
   created_at: string;
-  role?: 'customer' | 'seller' | 'admin' | 'rider';
+  role?: 'customer' | 'seller' | 'admin' | 'rider' | 'delivery';
   isSeller?: boolean;
   sellerStoreName?: string;
+  twoFactorEnabled?: boolean;
+  preferredLanguage?: 'en' | 'hi';
+  preferredTheme?: 'light' | 'dark';
+  smartCoinsBalance?: number;
+  referralCode?: string;
+  referredBy?: string;
+  recentlyViewedIds?: number[];
 }
 
 export type RiderKycStatus = 'pending_kyc' | 'approved' | 'rejected';
+
+export const DEFAULT_RIDER_PER_ORDER_PAYOUT = 40;
 
 export interface RiderCashSettlement {
   id: string;
@@ -190,6 +248,7 @@ export interface RiderCashSettlement {
 
 export interface DeliveryBoy {
   id: string;
+  uid?: string;
   docId?: string;
   riderId: string;
   name: string;
@@ -212,6 +271,9 @@ export interface DeliveryBoy {
   totalCodSettled?: number;
   lastCashSettledAt?: string;
   cashSettlementHistory?: RiderCashSettlement[];
+  perOrderPayout?: number;
+  isOnline?: boolean;
+  dutyUpdatedAt?: string;
   status: 'active' | 'inactive';
   created_at: string;
 }
@@ -269,12 +331,124 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   businessAddress: 'JJ Colony, Bawana, New Delhi - 110039, India',
 };
 
+export interface SecuritySettings {
+  blockedPincodes: string[];
+  requireAdmin2FA: boolean;
+  requireSellerPayout2FA: boolean;
+  updatedAt?: string;
+}
+
+export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
+  blockedPincodes: [],
+  requireAdmin2FA: true,
+  requireSellerPayout2FA: true,
+};
+
+export type AppNotificationType =
+  | 'order_placed'
+  | 'out_for_delivery'
+  | 'delivered'
+  | 'order_update'
+  | 'promo'
+  | 'security'
+  | 'chat';
+
+export interface AppNotification {
+  id: string;
+  docId?: string;
+  userId: string; // uid or 'broadcast'
+  title: string;
+  body: string;
+  type: AppNotificationType;
+  orderId?: number;
+  read: boolean;
+  created_at: string;
+}
+
+export interface SupportChatMessage {
+  id: string;
+  senderRole: 'customer' | 'admin';
+  senderName: string;
+  text: string;
+  created_at: string;
+}
+
+export interface SupportChatThread {
+  id: string;
+  docId?: string;
+  userId: string;
+  customerName: string;
+  customerEmail?: string;
+  customerPhone?: string;
+  orderId?: number;
+  lastMessage: string;
+  lastSenderRole: 'customer' | 'admin';
+  unreadByAdmin: number;
+  unreadByCustomer: number;
+  messages: SupportChatMessage[];
+  updatedAt: string;
+  created_at: string;
+}
+
+export type FraudReviewStatus = 'cleared' | 'under_review' | 'blocked';
+
+export type AdminPermissionRole = 'full_admin' | 'orders_only' | 'inventory_only';
+
+export type WalletTransactionType =
+  | 'order_reward'
+  | 'referral_bonus'
+  | 'checkout_redemption'
+  | 'refund_credit';
+
+export interface WalletTransaction {
+  id: string;
+  docId?: string;
+  userId: string;
+  type: WalletTransactionType;
+  coins: number; // positive = earned, negative = redeemed
+  orderId?: number;
+  description: string;
+  created_at: string;
+}
+
+export interface PriceDropAlert {
+  id: string;
+  docId?: string;
+  userId: string;
+  productId: number;
+  productDocId?: string;
+  productName: string;
+  subscribedPrice: number;
+  lastNotifiedPrice?: number;
+  active: boolean;
+  created_at: string;
+  updatedAt?: string;
+}
+
+export function generateUserReferralCode(user?: Pick<User, 'uid' | 'id' | 'name'> | null): string {
+  const seed = (user?.uid || String(user?.id || 'SB')).replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  const prefix = (user?.name || 'SB')
+    .replace(/[^a-zA-Z]/g, '')
+    .toUpperCase()
+    .slice(0, 3)
+    .padEnd(2, 'S');
+  const suffix = (seed.slice(-4) || '1001').padStart(4, '7');
+  return `SB${prefix}${suffix}`;
+}
+
+export function calculateOrderSmartCoinsReward(orderTotal: number): number {
+  const clean = Math.max(0, Number(orderTotal) || 0);
+  if (clean < 100) return 2;
+  return Math.min(250, Math.max(5, Math.floor(clean * 0.02)));
+}
+
 export interface AdminRecord {
   uid: string;
   docId?: string;
   email: string;
   name?: string;
   role: 'admin';
+  permissionRole?: AdminPermissionRole;
   active: boolean;
   addedBy?: string;
   created_at: string;
@@ -578,6 +752,10 @@ export interface Order {
   platformFee?: number;
   couponCode?: string;
   couponDiscount?: number;
+  smartCoinsUsed?: number;
+  smartCoinsDiscount?: number;
+  smartCoinsEarned?: number;
+  coinsAwarded?: boolean;
   stockDeducted?: boolean;
   stockRestored?: boolean;
   paymentMethod?: string;
@@ -619,9 +797,17 @@ export interface Order {
   deliveredAt?: string;
   deliveryOtp?: string;
   deliveryOtpVerified?: boolean;
+  codCashCollected?: boolean;
+  riderPayoutAmount?: number;
+  failedOtpAttempts?: number;
+  fraudReviewStatus?: FraudReviewStatus;
+  fraudReviewNote?: string;
+  fraudReviewedAt?: string;
   riderLiveLat?: number;
   riderLiveLng?: number;
   riderLocationUpdatedAt?: string;
+  fulfilledWarehouseId?: string;
+  fulfilledWarehouseName?: string;
 }
 
 export interface CartEntry {
@@ -864,6 +1050,10 @@ export function buildWhatsAppOrderShareUrl(order: Order, recipientPhone?: string
     lines.push(
       `Promo (${order.couponCode || 'DISCOUNT'}): -${formatINR(couponDiscount)}`
     );
+  }
+  const smartCoinsDiscount = Math.max(0, Number(order.smartCoinsDiscount || 0));
+  if (smartCoinsDiscount > 0) {
+    lines.push(`Smart Coins Redeemed: -${formatINR(smartCoinsDiscount)}`);
   }
   lines.push(`Delivery Charge: ${deliveryFee > 0 ? formatINR(deliveryFee) : 'FREE'}`);
   if (platformFee > 0) {

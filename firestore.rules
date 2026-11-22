@@ -29,6 +29,21 @@ service cloud.firestore {
         get(/databases/$(database)/documents/sellers/$(request.auth.uid)).data.status == 'approved';
     }
 
+    function isApprovedRider() {
+      return isSignedIn() && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'delivery' ||
+           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'rider') &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'blocked') ||
+        (exists(/databases/$(database)/documents/riders/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.kycStatus == 'approved' &&
+          get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.status == 'active') ||
+        (exists(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)).data.kycStatus == 'approved' &&
+          get(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)).data.status == 'active')
+      );
+    }
+
     // ==================== ADMIN RBAC COLLECTION ====================
     match /admins/{adminId} {
       allow read: if isSignedIn();
@@ -84,9 +99,9 @@ service cloud.firestore {
         isApprovedSeller() &&
         resource.data.sellerId == request.auth.uid
       ) || (
-        // Allow authenticated buyers to adjust stock during order placement / cancel / return
+        // Allow authenticated buyers to adjust stock & warehouseStock during order placement / cancel / return
         isSignedIn() &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'updatedAt'])
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'warehouseStock', 'updatedAt'])
       );
       allow delete: if isVerifiedAdmin() || (
         isApprovedSeller() &&
@@ -97,6 +112,7 @@ service cloud.firestore {
     // ==================== ORDERS & RETURN REQUESTS ====================
     match /orders/{orderId} {
       allow read: if isVerifiedAdmin() ||
+        isApprovedRider() ||
         (isSignedIn() && (
           resource.data.userId == request.auth.uid ||
           (isApprovedSeller() && resource.data.sellerIds.hasAny([request.auth.uid]))
@@ -114,6 +130,7 @@ service cloud.firestore {
           )
         );
       allow update: if isVerifiedAdmin() ||
+        isApprovedRider() ||
         (isSignedIn() && resource.data.userId == request.auth.uid) ||
         (isApprovedSeller() && resource.data.sellerIds.hasAny([request.auth.uid]));
       allow delete: if isVerifiedAdmin();
@@ -184,10 +201,57 @@ service cloud.firestore {
       allow delete: if isVerifiedAdmin();
     }
 
+    match /deliveryBoys/{riderId} {
+      allow read: if isSignedIn();
+      allow create, update: if isVerifiedAdmin() || isSignedIn();
+      allow delete: if isVerifiedAdmin();
+    }
+
+    match /riders/{riderId} {
+      allow read: if isSignedIn();
+      allow create, update: if isVerifiedAdmin() || isOwner(riderId) || isApprovedRider();
+      allow delete: if isVerifiedAdmin();
+    }
+
     match /delivery_boys/{riderId} {
       allow read: if isSignedIn();
       allow create, update: if isSignedIn();
       allow delete: if isVerifiedAdmin();
+    }
+
+    // ==================== NOTIFICATIONS & LIVE SUPPORT CHAT ====================
+    match /notifications/{notifId} {
+      allow read: if isVerifiedAdmin() ||
+        resource.data.userId == 'broadcast' ||
+        (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn();
+      allow update: if isVerifiedAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow delete: if isVerifiedAdmin();
+    }
+
+    match /support_chats/{chatUserId} {
+      allow read, create, update: if isVerifiedAdmin() || isOwner(chatUserId);
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // ==================== SMART COINS WALLET, REFERRALS & PRICE ALERTS ====================
+    match /wallet_transactions/{txId} {
+      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn();
+      allow update, delete: if isVerifiedAdmin();
+    }
+
+    match /referral_codes/{code} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow delete: if isVerifiedAdmin();
+    }
+
+    match /price_alerts/{alertId} {
+      allow read: if isVerifiedAdmin() || isApprovedSeller() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create, delete: if isSignedIn() && (isVerifiedAdmin() || request.resource.data.userId == request.auth.uid || resource.data.userId == request.auth.uid);
+      allow update: if isVerifiedAdmin() || isApprovedSeller() || (isSignedIn() && resource.data.userId == request.auth.uid);
     }
   }
 }

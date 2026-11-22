@@ -44,6 +44,46 @@ interface Props {
   onOpenReviewModal: (opts: { product: Product; order: Order; existing?: ProductReview | null }) => void;
   onSubmitQuestion: (questionText: string) => Promise<void>;
   onAnswerQuestion: (question: ProductQuestion, answerText: string) => Promise<void>;
+  isCompared?: boolean;
+  onToggleCompare?: (product: Product) => void;
+  hasPriceDropAlert?: boolean;
+  onTogglePriceDropAlert?: (product: Product) => void;
+  recentlyViewedProducts?: Product[];
+}
+
+function getSwatchColorHex(option: string): string | null {
+  const key = option.trim().toLowerCase();
+  const map: Record<string, string> = {
+    black: '#111827',
+    white: '#F8FAFC',
+    red: '#DC2626',
+    crimson: '#B91C1C',
+    maroon: '#7F1D1D',
+    blue: '#2563EB',
+    navy: '#1E3A8A',
+    sky: '#38BDF8',
+    green: '#16A34A',
+    olive: '#65A30D',
+    teal: '#0D9488',
+    yellow: '#EAB308',
+    gold: '#D97706',
+    orange: '#EA580C',
+    pink: '#EC4899',
+    rose: '#E11D48',
+    purple: '#7C3AED',
+    violet: '#6D28D9',
+    brown: '#78350F',
+    beige: '#D6C7B2',
+    cream: '#FEF3C7',
+    grey: '#6B7280',
+    gray: '#6B7280',
+    silver: '#CBD5E1',
+    cyan: '#06B6D4',
+  };
+  for (const [name, hex] of Object.entries(map)) {
+    if (key === name || key.includes(name)) return hex;
+  }
+  return null;
 }
 
 export const ProductDetailsView: React.FC<Props> = ({
@@ -75,6 +115,11 @@ export const ProductDetailsView: React.FC<Props> = ({
   onOpenReviewModal,
   onSubmitQuestion,
   onAnswerQuestion,
+  isCompared = false,
+  onToggleCompare,
+  hasPriceDropAlert = false,
+  onTogglePriceDropAlert,
+  recentlyViewedProducts = [],
 }) => {
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [qty, setQty] = useState(1);
@@ -119,16 +164,10 @@ export const ProductDetailsView: React.FC<Props> = ({
     ? isSelectedVariantInCart(selectedVariantSummary)
     : isInCart;
 
-  // Build up to 4 gallery images: product.image + product.images + same-category fallback angles if < 3
+  // Gallery images strictly from this real product's own uploaded image(s)
   const galleryImages = useMemo(() => {
-    const sameCategoryImages = allProducts
-      .filter((p) => p.id !== product.id && p.cat_id === product.cat_id)
-      .map((p) => p.image);
-    const otherImages = allProducts
-      .filter((p) => p.id !== product.id && p.cat_id !== product.cat_id)
-      .map((p) => p.image);
-    return getProductGalleryImages(product, [...sameCategoryImages, ...otherImages]);
-  }, [product, allProducts]);
+    return getProductGalleryImages(product, []);
+  }, [product]);
 
   const safeSlideIdx = activeSlideIdx >= galleryImages.length ? 0 : activeSlideIdx;
 
@@ -213,14 +252,17 @@ export const ProductDetailsView: React.FC<Props> = ({
     return rows;
   }, [detailCategory, sellerDisplayName, product.stock, variantGroups]);
 
-  // Similar / Recommended products prioritized from the same category
+  // Similar products strictly from the same category
   const similarProducts = useMemo(() => {
-    const sameCat = allProducts.filter((p) => p.id !== product.id && p.cat_id === product.cat_id);
-    if (sameCat.length >= 6) return sameCat.slice(0, 8);
-    const sameIds = new Set(sameCat.map((p) => p.id));
-    const others = allProducts.filter((p) => p.id !== product.id && !sameIds.has(p.id));
-    return [...sameCat, ...others].slice(0, 8);
+    return allProducts
+      .filter((p) => p.id !== product.id && p.cat_id === product.cat_id)
+      .slice(0, 8);
   }, [allProducts, product.id, product.cat_id]);
+
+  // Recently viewed shelf excluding current product
+  const otherRecentlyViewed = useMemo(() => {
+    return recentlyViewedProducts.filter((p) => p.id !== product.id).slice(0, 10);
+  }, [recentlyViewedProducts, product.id]);
 
   const handleTouchStart = (e: React.TouchEvent) => {
     touchStartXRef.current = e.touches[0]?.clientX ?? null;
@@ -492,6 +534,45 @@ export const ProductDetailsView: React.FC<Props> = ({
                   )}
                 </div>
                 <p className="text-[11px] text-slate-500">Inclusive of all taxes</p>
+
+                {/* Quick Utility Row: Price Drop Alert & Compare Toggle */}
+                {(onTogglePriceDropAlert || onToggleCompare) && (
+                  <div className="pt-2 flex flex-wrap items-center gap-2">
+                    {onTogglePriceDropAlert && (
+                      <button
+                        type="button"
+                        onClick={() => onTogglePriceDropAlert(product)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold transition ${
+                          hasPriceDropAlert
+                            ? 'border-amber-400 bg-amber-50 text-amber-800'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-[#2874F0] hover:text-[#2874F0]'
+                        }`}
+                      >
+                        <i
+                          className={`${
+                            hasPriceDropAlert ? 'fa-solid fa-bell text-amber-600' : 'fa-regular fa-bell'
+                          } text-xs`}
+                        ></i>
+                        <span>{hasPriceDropAlert ? 'Price Alert Active' : 'Price Drop Alert'}</span>
+                      </button>
+                    )}
+
+                    {onToggleCompare && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleCompare(product)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold transition ${
+                          isCompared
+                            ? 'border-[#2874F0] bg-blue-50 text-[#2874F0]'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-[#2874F0] hover:text-[#2874F0]'
+                        }`}
+                      >
+                        <i className="fa-solid fa-code-compare text-xs"></i>
+                        <span>{isCompared ? 'Added to Compare' : 'Compare'}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Interactive Product Variants Selector (Size / Weight / Color) */}
@@ -499,6 +580,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                 <div className="pt-3 border-t border-slate-100 space-y-3">
                   {variantGroups.map((group) => {
                     const activeOpt = selectedVariantMap[group.label] || group.options[0] || '';
+                    const isColorGroup = /colou?r/i.test(group.label);
                     return (
                       <div key={group.label} className="space-y-1.5">
                         <div className="flex items-center justify-between gap-2 text-xs">
@@ -510,6 +592,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                         <div className="flex flex-wrap gap-2">
                           {group.options.map((opt) => {
                             const selected = activeOpt === opt;
+                            const swatchHex = isColorGroup ? getSwatchColorHex(opt) : null;
                             return (
                               <button
                                 key={`${group.label}-${opt}`}
@@ -520,13 +603,20 @@ export const ProductDetailsView: React.FC<Props> = ({
                                     [group.label]: opt,
                                   }))
                                 }
-                                className={`min-w-[48px] px-3 py-1.5 rounded-md text-xs font-bold border transition ${
+                                className={`min-w-[48px] px-3 py-1.5 rounded-md text-xs font-bold border transition inline-flex items-center justify-center gap-1.5 ${
                                   selected
                                     ? 'border-[#2874F0] bg-blue-50 text-[#2874F0] ring-1 ring-[#2874F0]'
                                     : 'border-slate-300 bg-white text-slate-800 hover:border-slate-400'
                                 }`}
                               >
-                                {opt}
+                                {swatchHex && (
+                                  <span
+                                    className="w-3 h-3 rounded-full border border-slate-300 shrink-0"
+                                    style={{ backgroundColor: swatchHex }}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span>{opt}</span>
                               </button>
                             );
                           })}
@@ -985,7 +1075,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                           {q.question}
                         </p>
                         {q.answer ? (
-                          <div className="pl-3 border-l-2 border-emerald-200 space-y-1">
+                          <div className="rounded-lg bg-emerald-50/50 border border-emerald-100 px-3 py-2 space-y-1">
                             <p className="text-xs text-slate-700 leading-relaxed">
                               <span className="font-extrabold text-[#2E7D32] mr-1.5">A:</span>
                               {q.answer}
@@ -1072,7 +1162,7 @@ export const ProductDetailsView: React.FC<Props> = ({
             <div className="flex items-center justify-between mb-3">
               <div>
                 <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                  Similar &amp; Recommended Products
+                  Similar Products
                 </h2>
                 <p className="text-[11px] text-slate-500">More from {detailCategory}</p>
               </div>
@@ -1141,10 +1231,66 @@ export const ProductDetailsView: React.FC<Props> = ({
             </div>
           </section>
         )}
+
+        {/* Horizontal Recently Viewed Products Shelf */}
+        {otherRecentlyViewed.length > 0 && (
+          <section className="bg-white sm:rounded-xl border-y sm:border border-slate-200/80 p-4">
+            <div className="flex items-center justify-between mb-3">
+              <div>
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                  Recently Viewed Products
+                </h2>
+                <p className="text-[11px] text-slate-500">Pick up where you left off</p>
+              </div>
+              <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                {otherRecentlyViewed.length} items
+              </span>
+            </div>
+
+            <div className="flex items-stretch gap-2.5 sm:gap-3 overflow-x-auto no-scrollbar pb-1">
+              {otherRecentlyViewed.map((rv) => {
+                const rvMrp = getEffectiveMrp(rv.price, rv.mrp);
+                const rvDiscount = getDiscountPercent(rv.price, rvMrp);
+                return (
+                  <button
+                    key={`rv-${rv.docId || rv.id}`}
+                    type="button"
+                    onClick={() => onOpenProduct(rv)}
+                    className="w-36 sm:w-44 shrink-0 rounded-lg border border-slate-200/80 bg-white hover:border-[#2874F0]/50 overflow-hidden text-left flex flex-col transition group"
+                  >
+                    <div className="relative aspect-square bg-slate-50 p-2 overflow-hidden">
+                      <img
+                        src={rv.image}
+                        alt={rv.name}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover rounded-md group-hover:scale-105 transition duration-200"
+                      />
+                    </div>
+                    <div className="p-2.5 flex-1 flex flex-col">
+                      <p className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug group-hover:text-[#2874F0]">
+                        {rv.name}
+                      </p>
+                      <div className="mt-auto pt-1.5 flex flex-wrap items-baseline gap-x-1.5">
+                        <span className="text-xs sm:text-sm font-extrabold text-slate-900 font-mono tabular-nums">
+                          {formatINR(rv.price)}
+                        </span>
+                        {rvDiscount > 0 && (
+                          <span className="text-[10px] font-bold text-[#2E7D32] tabular-nums">
+                            {rvDiscount}% off
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
       </main>
 
       {/* Authentic Flipkart Fixed Full-Width Bottom Action Bar (Flush Two-Button Split) */}
-      <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-[0_-2px_10px_rgba(15,23,42,0.08)]">
+      <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-[0_-2px_10px_rgba(15,23,42,0.08)] pb-[env(safe-area-inset-bottom)]">
         <div className="grid grid-cols-2 h-13">
           <button
             type="button"

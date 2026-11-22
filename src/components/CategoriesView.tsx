@@ -14,6 +14,7 @@ import {
   ShopSortFilterBar,
   applyCatalogFiltersAndSort,
 } from './ShopSortFilterBar';
+import { SmartSearchBar } from './SmartSearchBar';
 
 interface Props {
   categories: Category[];
@@ -232,30 +233,28 @@ export const CategoriesView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Optional Inline Search Input */}
+        {/* Optional Inline Smart Search Bar with Voice Mic & Autocomplete */}
         {localSearchOpen && (
           <div className="max-w-7xl mx-auto px-3 sm:px-4 pb-2.5">
-            <div className="relative">
-              <i className="fa-solid fa-magnifying-glass text-slate-400 text-xs absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-              <input
-                type="text"
-                autoFocus
-                value={searchQuery}
-                onChange={(e) => onSearchChange(e.target.value)}
-                placeholder={`Search in ${activeSidebarItem.label}...`}
-                className="w-full h-9 pl-9 pr-8 rounded-md bg-white text-sm text-slate-900 placeholder-slate-400 focus:outline-none shadow-xs"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => onSearchChange('')}
-                  aria-label="Clear search"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded flex items-center justify-center text-slate-400 hover:text-slate-700"
-                >
-                  <i className="fa-solid fa-xmark text-xs"></i>
-                </button>
-              )}
-            </div>
+            <SmartSearchBar
+              value={searchQuery}
+              variant="mobile"
+              products={products}
+              categories={categories}
+              onChange={(val) => onSearchChange(val)}
+              onSubmitSearch={(term) => onSearchChange(term)}
+              onSelectProduct={onOpenProduct}
+              onSelectCategory={(cat) => {
+                const matched = sidebarItems.find((s) => s.catId === cat.id);
+                if (matched) {
+                  handleSelectSidebarCategory(matched.key);
+                } else {
+                  setSelectedKey('all');
+                }
+                onSearchChange('');
+                setLocalSearchOpen(false);
+              }}
+            />
           </div>
         )}
       </div>

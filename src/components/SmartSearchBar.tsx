@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   addRecentSearchLocal,
   clearRecentSearchesLocal,
@@ -325,12 +326,12 @@ export const SmartSearchBar: React.FC<Props> = ({
               ? 'Listening... speak product name'
               : 'Search for products, brands and more'
           }
-          className={`w-full h-9 rounded-md bg-white text-sm text-slate-900 placeholder-slate-400 focus:outline-none shadow-xs ${
-            isMobile ? 'pl-9 pr-[72px]' : 'pl-4 pr-[76px]'
+          className={`w-full h-10 rounded-md bg-white text-sm text-slate-900 placeholder-slate-400 focus:outline-none shadow-xs ${
+            isMobile ? 'pl-9 pr-[80px]' : 'pl-4 pr-[88px]'
           } ${isListening ? 'ring-2 ring-[#FFE500]' : ''}`}
         />
 
-        <div className="absolute right-1.5 flex items-center gap-0.5">
+        <div className="absolute right-1 z-10 flex items-center gap-0.5">
           {value && (
             <button
               type="button"
@@ -339,7 +340,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                 setOpen(true);
               }}
               aria-label="Clear search"
-              className="w-7 h-7 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
+              className="w-8 h-8 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
             >
               <i className="fa-solid fa-xmark text-xs"></i>
             </button>
@@ -349,21 +350,21 @@ export const SmartSearchBar: React.FC<Props> = ({
             onClick={handleMicButtonClick}
             aria-label={isListening ? 'Stop voice search' : 'Voice search'}
             title={isListening ? 'Listening... tap to stop' : 'Voice Search (English / Hindi)'}
-            className={`w-7 h-7 rounded-md flex items-center justify-center transition ${
+            className={`w-8 h-8 rounded-md flex items-center justify-center transition ${
               isListening
                 ? 'bg-rose-600 text-white'
-                : 'text-[#2874F0] hover:bg-blue-50'
+                : 'text-[#2874F0] hover:bg-blue-50 active:bg-blue-100'
             }`}
           >
-            <i className={`fa-solid ${isListening ? 'fa-microphone-lines' : 'fa-microphone'} text-xs`}></i>
+            <i className={`fa-solid ${isListening ? 'fa-microphone-lines' : 'fa-microphone'} text-sm`}></i>
           </button>
           {!isMobile && (
             <button
               type="submit"
               aria-label="Search products"
-              className="w-7 h-7 rounded-md flex items-center justify-center text-[#2874F0] hover:bg-blue-50 transition"
+              className="w-8 h-8 rounded-md flex items-center justify-center text-[#2874F0] hover:bg-blue-50 transition"
             >
-              <i className="fa-solid fa-magnifying-glass text-xs"></i>
+              <i className="fa-solid fa-magnifying-glass text-sm"></i>
             </button>
           )}
         </div>
@@ -525,162 +526,165 @@ export const SmartSearchBar: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Active Voice Search "Listening..." Overlay Modal */}
-      {voiceModalOpen && (
-        <div
-          className="fixed inset-0 z-[70] bg-slate-900/65 backdrop-blur-[2px] flex items-center justify-center p-4"
-          onClick={closeVoiceModal}
-        >
+      {/* Active Voice Search "Listening..." Overlay Modal (Portaled to body so sticky headers never clip it) */}
+      {voiceModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Voice Search"
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden text-slate-900"
+            className="fixed inset-0 z-[90] bg-slate-900/65 backdrop-blur-[2px] flex items-center justify-center p-4"
+            onClick={closeVoiceModal}
           >
-            {/* Header */}
-            <div className="px-4 py-3 bg-[#2874F0] text-white flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <i className="fa-solid fa-microphone-lines text-[#FFE500] text-sm"></i>
-                <h2 className="text-sm font-extrabold">Smart Basket Voice Search</h2>
-              </div>
-              <button
-                type="button"
-                onClick={closeVoiceModal}
-                aria-label="Close voice search"
-                className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center"
-              >
-                <i className="fa-solid fa-xmark text-sm"></i>
-              </button>
-            </div>
-
-            {/* Body */}
-            <div className="p-5 flex flex-col items-center text-center space-y-4">
-              {/* Language Switcher: English (India) / Hindi */}
-              <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-bold">
-                <button
-                  type="button"
-                  onClick={() => handleSwitchVoiceLang('en-IN')}
-                  className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${
-                    voiceLang === 'en-IN'
-                      ? 'bg-[#2874F0] text-white shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  English (IN)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchVoiceLang('hi-IN')}
-                  className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${
-                    voiceLang === 'hi-IN'
-                      ? 'bg-[#2874F0] text-white shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  हिन्दी (HI)
-                </button>
-              </div>
-
-              {/* Animated Microphone Pulse Visual */}
-              <div className="relative flex items-center justify-center my-2">
-                {isListening && (
-                  <>
-                    <span className="absolute w-24 h-24 rounded-full bg-[#2874F0]/15 animate-ping" />
-                    <span className="absolute w-20 h-20 rounded-full bg-[#2874F0]/20 animate-pulse" />
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    isListening ? stopRecognition(false) : startVoiceSession(voiceLang)
-                  }
-                  aria-label={isListening ? 'Stop listening' : 'Start listening'}
-                  className={`relative z-10 w-16 h-16 rounded-full flex items-center justify-center shadow-lg transition active:scale-95 ${
-                    isListening
-                      ? 'bg-rose-600 text-white hover:bg-rose-700'
-                      : voiceError
-                      ? 'bg-slate-200 text-slate-600 hover:bg-slate-300'
-                      : 'bg-[#2874F0] text-white hover:bg-[#1e60d5]'
-                  }`}
-                >
-                  <i
-                    className={`fa-solid ${
-                      isListening ? 'fa-microphone-lines' : 'fa-microphone'
-                    } text-2xl`}
-                  ></i>
-                </button>
-              </div>
-
-              {/* Status & Live Spoken Transcript */}
-              <div className="space-y-1.5 w-full">
-                <p className="text-sm font-extrabold text-slate-900">
-                  {isListening
-                    ? voiceLang === 'hi-IN'
-                      ? 'सुन रहे हैं... उत्पाद का नाम बोलें'
-                      : 'Listening...'
-                    : voiceError
-                    ? 'Microphone Unavailable'
-                    : 'Tap the mic to speak'}
-                </p>
-
-                {liveTranscript ? (
-                  <div className="mt-2 px-3.5 py-2.5 rounded-xl bg-blue-50 border border-blue-200 text-sm font-bold text-[#1e40af] break-words">
-                    &ldquo;{liveTranscript}&rdquo;
-                  </div>
-                ) : voiceError ? (
-                  <div className="mt-2 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700 leading-relaxed">
-                    {voiceError}
-                  </div>
-                ) : (
-                  <p className="text-xs text-slate-500 leading-relaxed">
-                    {voiceLang === 'hi-IN'
-                      ? 'उदाहरण: "चावल", "मोबाइल फोन", "कपड़े", "हेडफोन"'
-                      : 'Try saying a product or category name like "Mobiles", "Grocery", or "Headphones"'}
-                  </p>
-                )}
-              </div>
-
-              {/* Footer Controls */}
-              <div className="w-full pt-1 flex items-center gap-2">
-                {liveTranscript.trim() ? (
-                  <button
-                    type="button"
-                    onClick={handleCommitSpokenNow}
-                    className="flex-1 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition"
-                  >
-                    Search Now
-                  </button>
-                ) : !isListening ? (
-                  <button
-                    type="button"
-                    onClick={() => startVoiceSession(voiceLang)}
-                    className="flex-1 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition"
-                  >
-                    Try Again
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => stopRecognition(false)}
-                    className="flex-1 h-10 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold transition"
-                  >
-                    Stop Listening
-                  </button>
-                )}
-
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Voice Search"
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden text-slate-900"
+            >
+              {/* Header */}
+              <div className="px-4 py-3 bg-[#2874F0] text-white flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <i className="fa-solid fa-microphone-lines text-[#FFE500] text-sm"></i>
+                  <h2 className="text-sm font-extrabold">Smart Basket Voice Search</h2>
+                </div>
                 <button
                   type="button"
                   onClick={closeVoiceModal}
-                  className="px-4 h-10 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition"
+                  aria-label="Close voice search"
+                  className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center"
                 >
-                  Cancel
+                  <i className="fa-solid fa-xmark text-sm"></i>
                 </button>
               </div>
+
+              {/* Body */}
+              <div className="p-5 flex flex-col items-center text-center space-y-4">
+                {/* Language Switcher: English (India) / Hindi */}
+                <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-bold">
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchVoiceLang('en-IN')}
+                    className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${
+                      voiceLang === 'en-IN'
+                        ? 'bg-[#2874F0] text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    English (IN)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchVoiceLang('hi-IN')}
+                    className={`px-3 py-1.5 rounded-md transition whitespace-nowrap ${
+                      voiceLang === 'hi-IN'
+                        ? 'bg-[#2874F0] text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    हिन्दी (HI)
+                  </button>
+                </div>
+
+                {/* Animated Microphone Pulse Visual */}
+                <div className="relative flex items-center justify-center my-2">
+                  {isListening && (
+                    <>
+                      <span className="absolute w-24 h-24 rounded-full bg-[#2874F0]/15 animate-ping" />
+                      <span className="absolute w-20 h-20 rounded-full bg-[#2874F0]/20 animate-pulse" />
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      isListening ? stopRecognition(false) : startVoiceSession(voiceLang)
+                    }
+                    aria-label={isListening ? 'Stop listening' : 'Start listening'}
+                    className={`relative z-10 w-16 h-16 rounded-full flex items-center justify-center shadow-lg transition active:scale-95 ${
+                      isListening
+                        ? 'bg-rose-600 text-white hover:bg-rose-700'
+                        : voiceError
+                        ? 'bg-slate-200 text-slate-600 hover:bg-slate-300'
+                        : 'bg-[#2874F0] text-white hover:bg-[#1e60d5]'
+                    }`}
+                  >
+                    <i
+                      className={`fa-solid ${
+                        isListening ? 'fa-microphone-lines' : 'fa-microphone'
+                      } text-2xl`}
+                    ></i>
+                  </button>
+                </div>
+
+                {/* Status & Live Spoken Transcript */}
+                <div className="space-y-1.5 w-full">
+                  <p className="text-sm font-extrabold text-slate-900">
+                    {isListening
+                      ? voiceLang === 'hi-IN'
+                        ? 'सुन रहे हैं... उत्पाद का नाम बोलें'
+                        : 'Listening...'
+                      : voiceError
+                      ? 'Microphone Unavailable'
+                      : 'Tap the mic to speak'}
+                  </p>
+
+                  {liveTranscript ? (
+                    <div className="mt-2 px-3.5 py-2.5 rounded-xl bg-blue-50 border border-blue-200 text-sm font-bold text-[#1e40af] break-words">
+                      &ldquo;{liveTranscript}&rdquo;
+                    </div>
+                  ) : voiceError ? (
+                    <div className="mt-2 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700 leading-relaxed">
+                      {voiceError}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500 leading-relaxed">
+                      {voiceLang === 'hi-IN'
+                        ? 'उदाहरण: "चावल", "मोबाइल फोन", "कपड़े", "हेडफोन"'
+                        : 'Try saying a product or category name like "Mobiles", "Grocery", or "Headphones"'}
+                    </p>
+                  )}
+                </div>
+
+                {/* Footer Controls */}
+                <div className="w-full pt-1 flex items-center gap-2">
+                  {liveTranscript.trim() ? (
+                    <button
+                      type="button"
+                      onClick={handleCommitSpokenNow}
+                      className="flex-1 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition"
+                    >
+                      Search Now
+                    </button>
+                  ) : !isListening ? (
+                    <button
+                      type="button"
+                      onClick={() => startVoiceSession(voiceLang)}
+                      className="flex-1 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition"
+                    >
+                      Try Again
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => stopRecognition(false)}
+                      className="flex-1 h-10 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold transition"
+                    >
+                      Stop Listening
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={closeVoiceModal}
+                    className="px-4 h-10 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

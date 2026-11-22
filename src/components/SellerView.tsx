@@ -14,6 +14,7 @@ import {
   registerOrUpdateSellerFirestore,
   requestSellerPayoutFirestore,
   saveProductFirestore,
+  subscribeSecuritySettingsFirestore,
   subscribeSellerOrdersFirestore,
   subscribeSellerProfileFirestore,
   syncUserProfileFirestore,
@@ -57,6 +58,7 @@ import {
   MobileAvailabilityState,
 } from './IndianVerificationFields';
 import { TaxInvoiceModal } from './TaxInvoiceModal';
+import { TwoFactorModal } from './TwoFactorModal';
 import {
   PincodeLookupResult,
   isValidIndianMobile,
@@ -567,6 +569,41 @@ export const SellerView: React.FC<Props> = ({
     }
   };
 
+  const [requireSellerPayout2FA, setRequireSellerPayout2FA] = useState(true);
+  const [pendingPayout2FA, setPendingPayout2FA] = useState<{
+    amount: number;
+    destination: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const unsub = subscribeSecuritySettingsFirestore((sec) => {
+      setRequireSellerPayout2FA(sec.requireSellerPayout2FA !== false);
+    });
+    return () => unsub();
+  }, []);
+
+  const executeSellerPayoutRequest = async (withdrawableBalance: number, savedDestination: string) => {
+    if (!sellerProfile) return;
+    showLoader('Recording payout request...');
+    const res = await requestSellerPayoutFirestore(sellerProfile, withdrawableBalance, savedDestination);
+    hideLoader();
+    if (res.success && res.seller) {
+      setSellerProfile({ ...res.seller, status: normalizeSellerStatus(res.seller.status) });
+      onRefresh();
+      showModal({
+        title: 'Payout Requested',
+        message: res.message,
+        type: 'success',
+      });
+    } else {
+      showModal({
+        title: 'Payout Error',
+        message: res.message,
+        type: 'error',
+      });
+    }
+  };
+
   const handleRequestSellerPayout = (withdrawableBalance: number) => {
     if (!sellerProfile) return;
     const savedDestination = (sellerProfile.payoutAccount || payoutAccount || '').trim();
@@ -589,30 +626,18 @@ export const SellerView: React.FC<Props> = ({
       return;
     }
 
+    if (requireSellerPayout2FA) {
+      setPendingPayout2FA({ amount: withdrawableBalance, destination: savedDestination });
+      return;
+    }
+
     showModal({
       title: 'Confirm Payout Request',
       message: `Request withdrawal of ${formatINR(withdrawableBalance)} to "${savedDestination}"? Smart Basket Admin will review and transfer your payout.`,
       type: 'info',
       confirmText: 'Request Payout',
-      onConfirm: async () => {
-        showLoader('Recording payout request...');
-        const res = await requestSellerPayoutFirestore(sellerProfile, withdrawableBalance, savedDestination);
-        hideLoader();
-        if (res.success && res.seller) {
-          setSellerProfile({ ...res.seller, status: normalizeSellerStatus(res.seller.status) });
-          onRefresh();
-          showModal({
-            title: 'Payout Requested',
-            message: res.message,
-            type: 'success',
-          });
-        } else {
-          showModal({
-            title: 'Payout Error',
-            message: res.message,
-            type: 'error',
-          });
-        }
+      onConfirm: () => {
+        void executeSellerPayoutRequest(withdrawableBalance, savedDestination);
       },
     });
   };
@@ -2558,6 +2583,28 @@ export const SellerView: React.FC<Props> = ({
       <TaxInvoiceModal
         order={invoiceModalOrder}
         onClose={() => setInvoiceModalOrder(null)}
+      />
+
+      {/* Two-Factor Authentication (2FA) Gate for Seller Payout Withdrawals */}
+      <TwoFactorModal
+        open={Boolean(pendingPayout2FA)}
+        uid={auth.currentUser?.uid || sellerProfile?.uid || sellerProfile?.id || ''}
+        email={auth.currentUser?.email || sellerProfile?.email || ''}
+        purpose="seller_payout"
+        title="Verify Seller Payout (2FA)"
+        subtitle={
+          pendingPayout2FA
+            ? `Verify your identity to withdraw ${formatINR(pendingPayout2FA.amount)} to "${pendingPayout2FA.destination}".`
+            : undefined
+        }
+        onVerified={() => {
+          const req = pendingPayout2FA;
+          setPendingPayout2FA(null);
+          if (req) {
+            void executeSellerPayoutRequest(req.amount, req.destination);
+          }
+        }}
+        onCancel={() => setPendingPayout2FA(null)}
       />
     </div>
   );

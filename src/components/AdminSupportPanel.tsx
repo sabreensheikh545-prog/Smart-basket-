@@ -1,10 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   answerProductQuestionFirestore,
+  markSupportChatReadFirestore,
+  sendSupportChatMessageFirestore,
+  subscribeAllSupportChatsFirestore,
   updateSupportTicketFirestore,
 } from '../services/firestoreService';
 import {
   ProductQuestion,
+  SupportChatThread,
   SupportTicket,
   SupportTicketStatus,
 } from '../types';
@@ -30,11 +34,51 @@ export const AdminSupportPanel: React.FC<Props> = ({
   onQuestionAnswered,
   showModal,
 }) => {
-  const [section, setSection] = useState<'tickets' | 'qa'>('tickets');
+  const [section, setSection] = useState<'chat' | 'tickets' | 'qa'>('chat');
   const [statusFilter, setStatusFilter] = useState<'All' | SupportTicketStatus>('All');
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [qaReplyDrafts, setQaReplyDrafts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string>('');
+
+  // Real-time Customer Live Chat Threads (Firestore support_chats)
+  const [chatThreads, setChatThreads] = useState<SupportChatThread[]>([]);
+  const [selectedChatUserId, setSelectedChatUserId] = useState<string>('');
+  const [chatReplyText, setChatReplyText] = useState<string>('');
+  const [chatSending, setChatSending] = useState<boolean>(false);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const unsub = subscribeAllSupportChatsFirestore((threads) => {
+      setChatThreads(threads);
+      setSelectedChatUserId((prev) => {
+        if (prev && threads.some((t) => t.userId === prev)) return prev;
+        return threads[0]?.userId || '';
+      });
+    });
+    return () => unsub();
+  }, []);
+
+  const activeChatThread = useMemo(
+    () => chatThreads.find((t) => t.userId === selectedChatUserId) || null,
+    [chatThreads, selectedChatUserId]
+  );
+
+  const unreadChatCount = useMemo(
+    () => chatThreads.reduce((sum, t) => sum + (t.unreadByAdmin || 0), 0),
+    [chatThreads]
+  );
+
+  useEffect(() => {
+    if (section === 'chat' && activeChatThread && activeChatThread.unreadByAdmin > 0) {
+      void markSupportChatReadFirestore(activeChatThread.userId, 'admin');
+    }
+  }, [section, activeChatThread]);
+
+  useEffect(() => {
+    if (section === 'chat' && chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [section, activeChatThread?.messages.length]);
 
   const openTicketCount = useMemo(
     () => tickets.filter((t) => t.status !== 'Resolved').length,
@@ -49,6 +93,28 @@ export const AdminSupportPanel: React.FC<Props> = ({
     if (statusFilter === 'All') return tickets;
     return tickets.filter((t) => t.status === statusFilter);
   }, [tickets, statusFilter]);
+
+  const handleSendChatReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeChatThread || !chatReplyText.trim() || chatSending) return;
+    setChatSending(true);
+    const res = await sendSupportChatMessageFirestore({
+      threadUserId: activeChatThread.userId,
+      customerName: activeChatThread.customerName,
+      customerEmail: activeChatThread.customerEmail,
+      customerPhone: activeChatThread.customerPhone,
+      orderId: activeChatThread.orderId,
+      senderRole: 'admin',
+      senderName: adminName || 'Smart Basket Support',
+      text: chatReplyText.trim(),
+    });
+    setChatSending(false);
+    if (res.success) {
+      setChatReplyText('');
+    } else {
+      showModal({ title: 'Chat Error', message: res.message, type: 'error' });
+    }
+  };
 
   const handleUpdateTicket = async (
     ticket: SupportTicket,
@@ -103,13 +169,30 @@ export const AdminSupportPanel: React.FC<Props> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-extrabold text-slate-900">
-            Customer Help Desk &amp; Product Q&amp;A
+            Customer Live Chat, Help Desk &amp; Q&amp;A
           </h1>
           <p className="text-xs text-slate-500">
-            Resolve buyer support tickets from Firestore (`support_tickets`) and answer product questions
+            Reply to customers in real time via Firestore Live Chat, resolve support tickets, and answer product Q&amp;A
           </p>
         </div>
-        <div className="inline-flex items-center p-1 rounded-lg bg-slate-200/80">
+        <div className="inline-flex flex-wrap items-center p-1 rounded-lg bg-slate-200/80 gap-1">
+          <button
+            type="button"
+            onClick={() => setSection('chat')}
+            className={`px-3 py-1.5 rounded-md text-xs font-bold transition whitespace-nowrap inline-flex items-center gap-1.5 ${
+              section === 'chat'
+                ? 'bg-white text-[#2874F0] shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <i className="fa-solid fa-comments text-[11px]"></i>
+            <span>Live Chat ({chatThreads.length})</span>
+            {unreadChatCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold tabular-nums">
+                {unreadChatCount}
+              </span>
+            )}
+          </button>
           <button
             type="button"
             onClick={() => setSection('tickets')}
@@ -135,7 +218,165 @@ export const AdminSupportPanel: React.FC<Props> = ({
         </div>
       </div>
 
-      {section === 'tickets' ? (
+      {section === 'chat' ? (
+        chatThreads.length === 0 ? (
+          <div className="bg-white rounded-xl border border-slate-200 p-10 text-center space-y-2">
+            <i className="fa-solid fa-comments text-3xl text-slate-300"></i>
+            <p className="text-sm font-bold text-slate-700">No live customer chats yet</p>
+            <p className="text-xs text-slate-500">
+              When customers message Smart Basket Live Support from the storefront or Account page, conversations appear here in real time.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+            {/* Thread List */}
+            <div className="lg:col-span-4 bg-white rounded-xl border border-slate-200 overflow-hidden flex flex-col max-h-[540px]">
+              <div className="px-4 py-3 border-b border-slate-100 bg-slate-50">
+                <p className="text-xs font-extrabold text-slate-800">
+                  Customer Conversations ({chatThreads.length})
+                </p>
+              </div>
+              <div className="divide-y divide-slate-100 overflow-y-auto flex-1">
+                {chatThreads.map((thread) => {
+                  const isSelected = thread.userId === activeChatThread?.userId;
+                  return (
+                    <button
+                      key={thread.userId}
+                      type="button"
+                      onClick={() => setSelectedChatUserId(thread.userId)}
+                      className={`w-full text-left px-4 py-3 transition flex items-start justify-between gap-2 ${
+                        isSelected ? 'bg-blue-50 border-l-4 border-l-[#2874F0]' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-xs font-extrabold text-slate-900 truncate">
+                            {thread.customerName}
+                          </p>
+                          {thread.orderId && (
+                            <span className="text-[10px] font-mono font-bold text-[#2874F0]">
+                              #{thread.orderId}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                          {thread.lastSenderRole === 'admin' ? 'You: ' : ''}
+                          {thread.lastMessage || 'Started conversation'}
+                        </p>
+                        <p className="text-[10px] text-slate-400 mt-1">
+                          {new Date(thread.updatedAt).toLocaleString('en-IN', {
+                            day: '2-digit',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </p>
+                      </div>
+                      {thread.unreadByAdmin > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold tabular-nums shrink-0">
+                          {thread.unreadByAdmin}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Active Chat Pane */}
+            <div className="lg:col-span-8 bg-white rounded-xl border border-slate-200 overflow-hidden flex flex-col h-[540px]">
+              {activeChatThread ? (
+                <>
+                  <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-extrabold text-slate-900 truncate">
+                        {activeChatThread.customerName}
+                      </h3>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        {[
+                          activeChatThread.customerEmail,
+                          activeChatThread.customerPhone ? `+91 ${activeChatThread.customerPhone}` : '',
+                          activeChatThread.orderId ? `Order #${activeChatThread.orderId}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'Smart Basket Customer'}
+                      </p>
+                    </div>
+                    <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-extrabold uppercase tracking-wide">
+                      Firestore Live Sync
+                    </span>
+                  </div>
+
+                  <div
+                    ref={chatScrollRef}
+                    className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-slate-50/70"
+                  >
+                    {activeChatThread.messages.length === 0 ? (
+                      <p className="text-xs text-slate-400 text-center py-8">
+                        No messages yet in this thread.
+                      </p>
+                    ) : (
+                      activeChatThread.messages.map((msg) => {
+                        const isAdminMsg = msg.senderRole === 'admin';
+                        return (
+                          <div
+                            key={msg.id}
+                            className={`flex ${isAdminMsg ? 'justify-end' : 'justify-start'}`}
+                          >
+                            <div
+                              className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-xs shadow-2xs ${
+                                isAdminMsg
+                                  ? 'bg-[#2874F0] text-white rounded-br-sm'
+                                  : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm'
+                              }`}
+                            >
+                              <p className="text-[10px] font-bold opacity-80 mb-0.5">
+                                {msg.senderName}
+                              </p>
+                              <p className="whitespace-pre-wrap leading-relaxed">{msg.text}</p>
+                              <p className="text-[9px] opacity-70 mt-1 text-right">
+                                {new Date(msg.created_at).toLocaleTimeString('en-IN', {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <form
+                    onSubmit={handleSendChatReply}
+                    className="p-3 border-t border-slate-200 bg-white flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={chatReplyText}
+                      onChange={(e) => setChatReplyText(e.target.value)}
+                      placeholder="Reply to customer in real time..."
+                      className="flex-1 h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={chatSending || !chatReplyText.trim()}
+                      className="h-10 px-4 rounded-xl bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold disabled:opacity-50 transition inline-flex items-center gap-1.5"
+                    >
+                      <i className="fa-solid fa-paper-plane text-[11px]"></i>
+                      <span>{chatSending ? 'Sending...' : 'Send Reply'}</span>
+                    </button>
+                  </form>
+                </>
+              ) : (
+                <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
+                  Select a customer chat thread to view and reply.
+                </div>
+              )}
+            </div>
+          </div>
+        )
+      ) : section === 'tickets' ? (
         <div className="space-y-4">
           {/* Filter Bar */}
           <div className="flex flex-wrap items-center gap-2">
@@ -325,3 +566,4 @@ export const AdminSupportPanel: React.FC<Props> = ({
     </div>
   );
 };
+

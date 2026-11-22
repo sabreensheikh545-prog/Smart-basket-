@@ -13,6 +13,7 @@ import {
   CartEntry,
   Category,
   DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_RIDER_PER_ORDER_PAYOUT,
   DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
   DeliverySettings,
@@ -60,17 +61,17 @@ export const ASSETS = {
 };
 
 export const IMAGE_CHOICES = [
-  { label: '5G Smartphone', url: smartphoneImg },
-  { label: 'Fashion Denim & Shirt', url: fashionImg },
-  { label: 'Wireless Earbuds', url: earbudsImg },
-  { label: 'AMOLED Smartwatch', url: smartwatchImg },
-  { label: 'Running Sneakers', url: sneakersImg },
-  { label: 'Laptop Backpack', url: backpackImg },
-  { label: 'Electric Kettle', url: homeApplianceImg },
-  { label: 'Thermosteel Flask', url: flaskImg },
-  { label: 'Vitamin C Skincare', url: beautyImg },
-  { label: 'Almonds, Honey & Tea', url: groceryImg },
-  { label: 'Over-Ear Headphones', url: heroImg },
+  { label: 'Mobiles & Smartphones', url: smartphoneImg },
+  { label: 'Fashion & Apparel', url: fashionImg },
+  { label: 'Audio & Electronics', url: earbudsImg },
+  { label: 'Smart Wearables', url: smartwatchImg },
+  { label: 'Footwear', url: sneakersImg },
+  { label: 'Bags & Carry', url: backpackImg },
+  { label: 'Home & Kitchen', url: homeApplianceImg },
+  { label: 'Drinkware & Bottles', url: flaskImg },
+  { label: 'Beauty & Personal Care', url: beautyImg },
+  { label: 'Grocery & Daily Staples', url: groceryImg },
+  { label: 'Headphones & Tech', url: heroImg },
 ];
 
 interface StoredUser extends User {
@@ -78,9 +79,9 @@ interface StoredUser extends User {
 }
 
 const KEYS = {
-  seeded: 'sb_seeded_live_v4',
+  seeded: 'sb_seeded_live_v5',
   categories: 'sb_categories_cache_v3',
-  products: 'sb_products_cache_v4',
+  products: 'sb_products_cache_v5',
   users: 'sb_users_cache_v4',
   orders: 'sb_orders_cache_v4',
   cart: 'sb_cart_cache_v3',
@@ -166,10 +167,18 @@ const LEGACY_DUMMY_STORAGE_KEYS = [
   'qk_banners_v2',
   'qk_admin_creds_v3',
   'qk_admin_logged_in_v3',
+  'sb_products_cache_v1',
+  'sb_products_cache_v2',
+  'sb_products_cache_v3',
+  'sb_products_cache_v4',
+  'sb_seeded_live_v1',
+  'sb_seeded_live_v2',
+  'sb_seeded_live_v3',
+  'sb_seeded_live_v4',
 ];
 
 const LEGACY_DUMMY_TITLE_PATTERN =
-  /\b(boat airdopes|u\.s\. polo|happilo|wildcraft|campus north|redmi note|samsung galaxy m35|prestige electric|milton thermosteel|minimalist 10%|sony wh-1000xm|noise colorfit)\b/i;
+  /\b(boat airdopes|u\.s\. polo|happilo|wildcraft|campus north|redmi note|samsung galaxy m35|prestige electric|milton thermosteel|minimalist 10%|sony wh-1000xm|noise colorfit|organic honey|vitamin c serum|denim jacket)\b/i;
 
 export function ensureSeeded(): void {
   try {
@@ -182,7 +191,7 @@ export function ensureSeeded(): void {
       }
     });
 
-    // Strip any leftover dummy items that may have been cached in offline products cache
+    // Strip any leftover dummy items that may have been cached in offline products, cart, or savedForLater caches
     const cachedProducts = readJSON<Product[]>(KEYS.products, []);
     if (
       Array.isArray(cachedProducts) &&
@@ -192,6 +201,36 @@ export function ensureSeeded(): void {
         (p) => Boolean(p.docId) || !LEGACY_DUMMY_TITLE_PATTERN.test(p.name || '')
       );
       writeJSON(KEYS.products, cleaned);
+    }
+
+    const cachedCart = readJSON<CartEntry[]>(KEYS.cart, []);
+    if (
+      Array.isArray(cachedCart) &&
+      cachedCart.some(
+        (c) => c?.product && !c.product.docId && LEGACY_DUMMY_TITLE_PATTERN.test(c.product.name || '')
+      )
+    ) {
+      writeJSON(
+        KEYS.cart,
+        cachedCart.filter(
+          (c) => c?.product && (Boolean(c.product.docId) || !LEGACY_DUMMY_TITLE_PATTERN.test(c.product.name || ''))
+        )
+      );
+    }
+
+    const cachedSaved = readJSON<CartEntry[]>(KEYS.savedForLater, []);
+    if (
+      Array.isArray(cachedSaved) &&
+      cachedSaved.some(
+        (c) => c?.product && !c.product.docId && LEGACY_DUMMY_TITLE_PATTERN.test(c.product.name || '')
+      )
+    ) {
+      writeJSON(
+        KEYS.savedForLater,
+        cachedSaved.filter(
+          (c) => c?.product && (Boolean(c.product.docId) || !LEGACY_DUMMY_TITLE_PATTERN.test(c.product.name || ''))
+        )
+      );
     }
 
     if (!window.localStorage.getItem(KEYS.seeded)) {
@@ -1464,6 +1503,7 @@ function normalizeDeliveryBoyRecord(raw: Partial<DeliveryBoy>): DeliveryBoy {
 
   return {
     id: raw.id || raw.docId || `rider_${Date.now()}`,
+    uid: raw.uid?.trim() || undefined,
     docId: raw.docId || raw.id,
     riderId: (raw.riderId || 'RDR-101').trim().toUpperCase(),
     name: (raw.name || 'Delivery Partner').trim(),
@@ -1486,6 +1526,12 @@ function normalizeDeliveryBoyRecord(raw: Partial<DeliveryBoy>): DeliveryBoy {
     totalCodSettled: Math.max(0, Math.round(Number(raw.totalCodSettled || 0) * 100) / 100),
     lastCashSettledAt: raw.lastCashSettledAt,
     cashSettlementHistory: Array.isArray(raw.cashSettlementHistory) ? raw.cashSettlementHistory : [],
+    perOrderPayout:
+      typeof raw.perOrderPayout === 'number' && Number.isFinite(raw.perOrderPayout) && raw.perOrderPayout > 0
+        ? Math.round(raw.perOrderPayout)
+        : DEFAULT_RIDER_PER_ORDER_PAYOUT,
+    isOnline: raw.isOnline === undefined ? raw.status !== 'inactive' : Boolean(raw.isOnline),
+    dutyUpdatedAt: raw.dutyUpdatedAt,
     status: raw.status === 'inactive' ? 'inactive' : 'active',
     created_at: raw.created_at || new Date().toISOString(),
   };
@@ -1845,6 +1891,39 @@ export function toggleDeliveryBoyStatusLocal(
   };
 }
 
+export function updateRiderDutyStatusLocal(
+  id: string,
+  isOnline: boolean
+): { success: boolean; message: string; rider?: DeliveryBoy } {
+  const nowIso = new Date().toISOString();
+  const list = getStoredDeliveryBoysLocal();
+  const idx = list.findIndex((r) => r.id === id || r.docId === id || r.uid === id || r.riderId === id);
+  if (idx !== -1) {
+    list[idx] = { ...list[idx], isOnline, dutyUpdatedAt: nowIso };
+    writeJSON(KEYS.deliveryBoys, list);
+    const cur = getStoredCurrentRider();
+    if (cur && (cur.id === list[idx].id || cur.docId === list[idx].docId || cur.riderId === list[idx].riderId)) {
+      setStoredCurrentRider(list[idx]);
+    }
+    return {
+      success: true,
+      message: isOnline ? 'You are now ONLINE and ready for deliveries.' : 'You are now OFFLINE (Off Duty).',
+      rider: list[idx],
+    };
+  }
+  const cur = getStoredCurrentRider();
+  if (cur && (cur.id === id || cur.docId === id || cur.uid === id || cur.riderId === id)) {
+    const updated: DeliveryBoy = { ...cur, isOnline, dutyUpdatedAt: nowIso };
+    setStoredCurrentRider(updated);
+    return {
+      success: true,
+      message: isOnline ? 'You are now ONLINE and ready for deliveries.' : 'You are now OFFLINE (Off Duty).',
+      rider: updated,
+    };
+  }
+  return { success: false, message: 'Delivery partner not found.' };
+}
+
 export function deleteDeliveryBoyLocal(id: string): void {
   const list = getStoredDeliveryBoysLocal().filter((r) => r.id !== id && r.docId !== id);
   writeJSON(KEYS.deliveryBoys, list);
@@ -2133,6 +2212,8 @@ export function verifyAndDeliverOrderLocal(
       ...ord,
       status: 'Delivered',
       deliveryOtpVerified: true,
+      codCashCollected: isCod,
+      riderPayoutAmount: ord.riderPayoutAmount || DEFAULT_RIDER_PER_ORDER_PAYOUT,
       deliveredAt: nowIso,
       trackingNote: ord.deliveryBoyName
         ? `Delivered by ${ord.deliveryBoyName} (OTP Verified)`

@@ -14,10 +14,14 @@ import {
 } from 'firebase/auth';
 import { AddressBookModal } from './components/AddressBookModal';
 import { AdminView } from './components/AdminView';
+import { AiShoppingAssistant } from './components/AiShoppingAssistant';
 import { CancelOrderModal } from './components/CancelOrderModal';
 import { CategoriesView } from './components/CategoriesView';
+import { CompareProductsModal } from './components/CompareProductsModal';
 import { FirstLaunchAuthScreen } from './components/FirstLaunchAuthScreen';
 import { HelpCenterModal } from './components/HelpCenterModal';
+import { LiveSupportChatModal, buildSupportWhatsAppUrl } from './components/LiveSupportChatModal';
+import { NotificationBell } from './components/NotificationBell';
 import { OrderConfirmedView } from './components/OrderConfirmedView';
 import { OrderDetailsView } from './components/OrderDetailsView';
 import { ProductDetailsView } from './components/ProductDetailsView';
@@ -25,19 +29,24 @@ import { ReturnRequestModal } from './components/ReturnRequestModal';
 import { RiderView } from './components/RiderView';
 import { SellerView } from './components/SellerView';
 import { ShopSortFilterBar, applyCatalogFiltersAndSort } from './components/ShopSortFilterBar';
+import { SmartCoinsWalletCard } from './components/SmartCoinsWalletCard';
 import { SmartSearchBar } from './components/SmartSearchBar';
 import { TaxInvoiceModal } from './components/TaxInvoiceModal';
+import { TwoFactorModal } from './components/TwoFactorModal';
 import { VerifiedReviewModal } from './components/VerifiedReviewModal';
 import { auth, getFirebaseAuthErrorMessage, googleProvider } from './firebase';
 import {
   PRIMARY_STORE_OWNER_EMAIL,
   answerProductQuestionFirestore,
+  applyReferralCodeFirestore,
   authenticateDeliveryBoyFirestore,
   cancelOrderFirestore,
   checkUserBlockedFirestore,
+  ensureUserReferralCodeFirestore,
   incrementPromoCodeUsageFirestore,
   placeOrderFirestore,
   recordPaymentAuditLogFirestore,
+  recordUserRecentlyViewedFirestore,
   requestOrderReturnFirestore,
   saveUserAddressesFirestore,
   saveUserCartFirestore,
@@ -58,10 +67,15 @@ import {
   subscribeStoreSettingsFirestore,
   subscribeUserAddressesFirestore,
   subscribeUserCartFirestore,
+  subscribeUserNotificationsFirestore,
+  subscribeUserPriceAlertsFirestore,
+  subscribeUserWalletTransactionsFirestore,
   subscribeUserWishlistFirestore,
   syncUserProfileFirestore,
+  togglePriceDropAlertFirestore,
   toggleWishlistItemFirestore,
   updateUserProfileFirestore,
+  updateUserSecurityPreferencesFirestore,
 } from './services/firestoreService';
 import {
   clearRecentlyViewedLocal,
@@ -90,6 +104,7 @@ import {
 } from './store/localStore';
 import {
   AdminRecord,
+  AppNotification,
   CartEntry,
   CatalogFilterState,
   CatalogSortOption,
@@ -101,6 +116,7 @@ import {
   EMPTY_CATALOG_FILTERS,
   Order,
   PaymentStatus,
+  PriceDropAlert,
   Product,
   ProductQuestion,
   ProductReview,
@@ -111,6 +127,7 @@ import {
   StoreSettings,
   SupportTicket,
   User,
+  WalletTransaction,
   buildWhatsAppOrderShareUrl,
   calculatePromoDiscount,
   formatINR,
@@ -126,6 +143,16 @@ import {
   isOrderCancellable,
   normalizeSellerStatus,
 } from './types';
+import {
+  AppLanguage,
+  AppTheme,
+  getLocalizedOrderStatus,
+  getStoredLanguage,
+  getStoredTheme,
+  saveStoredLanguage,
+  saveStoredTheme,
+  t,
+} from './utils/i18n';
 
 type LegalPolicyKey = 'privacy' | 'terms' | 'refund' | 'contact';
 
@@ -248,6 +275,85 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [storeSettings, setStoreSettings] = useState<StoreSettings>(() => getStoreSettingsLocal() || DEFAULT_STORE_SETTINGS);
 
+  // Bilingual Language (EN/HI), Dark/Light Theme, Live Notifications, Live Chat, AI Assistant & Account 2FA
+  const [lang, setLang] = useState<AppLanguage>(() => getStoredLanguage());
+  const [theme, setTheme] = useState<AppTheme>(() => getStoredTheme());
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [liveChatOpen, setLiveChatOpen] = useState<boolean>(false);
+  const [aiAssistantOpen, setAiAssistantOpen] = useState<boolean>(false);
+  const [twoFactorPrompt, setTwoFactorPrompt] = useState<{
+    title: string;
+    subtitle?: string;
+    onVerified: () => void;
+  } | null>(null);
+
+  // Apply Dark/Light theme class on document root
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', theme === 'dark');
+    }
+  }, [theme]);
+
+  // Sync per-user persisted language & theme preferences when signed-in user changes
+  useEffect(() => {
+    const userKey = currentUser?.uid || currentUser?.docId || (currentUser ? String(currentUser.id) : undefined);
+    const resolvedLang = currentUser?.preferredLanguage || getStoredLanguage(userKey);
+    const resolvedTheme = currentUser?.preferredTheme || getStoredTheme(userKey);
+    setLang(resolvedLang);
+    setTheme(resolvedTheme);
+    saveStoredLanguage(resolvedLang, userKey);
+    saveStoredTheme(resolvedTheme, userKey);
+  }, [currentUser?.uid, currentUser?.preferredLanguage, currentUser?.preferredTheme]);
+
+  const handleChangeLanguage = (nextLang: AppLanguage) => {
+    const userKey = currentUser?.uid || currentUser?.docId || (currentUser ? String(currentUser.id) : undefined);
+    setLang(nextLang);
+    saveStoredLanguage(nextLang, userKey);
+    if (currentUser?.uid) {
+      void updateUserSecurityPreferencesFirestore(currentUser.uid, { preferredLanguage: nextLang });
+    }
+  };
+
+  const handleChangeTheme = (nextTheme: AppTheme) => {
+    const userKey = currentUser?.uid || currentUser?.docId || (currentUser ? String(currentUser.id) : undefined);
+    setTheme(nextTheme);
+    saveStoredTheme(nextTheme, userKey);
+    if (currentUser?.uid) {
+      void updateUserSecurityPreferencesFirestore(currentUser.uid, { preferredTheme: nextTheme });
+    }
+  };
+
+  const handleToggleAccount2FA = () => {
+    if (!currentUser) return;
+    const uid = currentUser.uid || auth.currentUser?.uid || '';
+    const email = currentUser.email || auth.currentUser?.email || '';
+    if (!uid || !email) {
+      showRiderToast('Sign in with a verified Firebase account to manage 2FA.', 'info');
+      return;
+    }
+    const nextEnabled = !Boolean(currentUser.twoFactorEnabled);
+    setTwoFactorPrompt({
+      title: nextEnabled ? 'Enable Two-Factor Auth (2FA)' : 'Disable Two-Factor Auth (2FA)',
+      subtitle: nextEnabled
+        ? 'Verify your 6-digit code to protect password changes and sensitive account actions.'
+        : 'Confirm your 6-digit code before turning off Two-Factor Authentication.',
+      onVerified: async () => {
+        const res = await updateUserSecurityPreferencesFirestore(uid, {
+          twoFactorEnabled: nextEnabled,
+        });
+        if (res.success) {
+          setCurrentUser((prev) => (prev ? { ...prev, twoFactorEnabled: nextEnabled } : prev));
+          showRiderToast(
+            nextEnabled ? 'Two-Factor Authentication (2FA) enabled.' : 'Two-Factor Authentication (2FA) turned off.',
+            'success'
+          );
+        } else {
+          showRiderToast(res.message, 'error');
+        }
+      },
+    });
+  };
+
   // Admin-Controlled Store Banner (Firestore settings/banner) & Home Category Filter
   const [storeBanner, setStoreBanner] = useState<StoreBannerSettings | null>(() => getStoreBannerLocal());
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
@@ -265,6 +371,11 @@ export default function App() {
   const [selectedProductId, setSelectedProductId] = useState<number | null>(null);
   const [wishlistIds, setWishlistIds] = useState<number[]>(() => getWishlistIdsLocal());
   const [recentlyViewedIds, setRecentlyViewedIds] = useState<number[]>(() => getRecentlyViewedIdsLocal());
+  const [compareIds, setCompareIds] = useState<number[]>([]);
+  const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const [walletTransactions, setWalletTransactions] = useState<WalletTransaction[]>([]);
+  const [priceAlerts, setPriceAlerts] = useState<PriceDropAlert[]>([]);
+  const [useSmartCoins, setUseSmartCoins] = useState(false);
   const [deliveryPincode, setDeliveryPincode] = useState<string>(() => {
     const saved = getSavedAddressLocal();
     return saved?.pincode || DEFAULT_DELIVERY_PINCODE;
@@ -540,14 +651,21 @@ export default function App() {
       }
     });
 
+    const unsubNotifications = subscribeUserNotificationsFirestore(activeCustomerUid, (notifs) => {
+      setNotifications(notifs);
+    });
+
     if (!activeCustomerUid) {
       setOrders([]);
       setCustomerTickets([]);
+      setWalletTransactions([]);
+      setPriceAlerts([]);
       return () => {
         unsubAdminRole();
         unsubCart();
         unsubWishlist();
         unsubAddresses();
+        unsubNotifications();
       };
     }
     const unsubOrders = subscribeCustomerOrdersFirestore(
@@ -562,11 +680,20 @@ export default function App() {
     const unsubTickets = subscribeCustomerSupportTicketsFirestore(activeCustomerUid, (tickets) => {
       setCustomerTickets(tickets);
     });
+    const unsubWallet = subscribeUserWalletTransactionsFirestore(activeCustomerUid, (txs) => {
+      setWalletTransactions(txs);
+    });
+    const unsubPriceAlerts = subscribeUserPriceAlertsFirestore(activeCustomerUid, (alerts) => {
+      setPriceAlerts(alerts);
+    });
     return () => {
       unsubAdminRole();
       unsubCart();
       unsubOrders();
       unsubTickets();
+      unsubNotifications();
+      unsubWallet();
+      unsubPriceAlerts();
       unsubWishlist();
       unsubAddresses();
     };
@@ -722,22 +849,51 @@ export default function App() {
     }
   }, [currentUser, savedAddress]);
 
-  // Live listener on current customer's Firestore profile so Admin Active/Blocked toggles reflect immediately
+  // Live listener on current customer's Firestore profile (status, Smart Coins, referral & recently viewed)
   useEffect(() => {
     const uid = currentUser?.uid || currentUser?.docId;
     if (!uid) return;
     const unsub = subscribeSingleUserFirestore(uid, (liveDoc) => {
       if (!liveDoc) return;
+      if (Array.isArray(liveDoc.recentlyViewedIds) && liveDoc.recentlyViewedIds.length > 0) {
+        setRecentlyViewedIds((prev) => {
+          const merged = Array.from(new Set([...liveDoc.recentlyViewedIds!, ...prev])).slice(0, 12);
+          return merged;
+        });
+      }
       setCurrentUser((prev) => {
         if (!prev) return prev;
-        if (prev.status === liveDoc.status) return prev;
-        const updated = { ...prev, status: liveDoc.status };
+        const nextCoins = liveDoc.smartCoinsBalance ?? prev.smartCoinsBalance ?? 0;
+        const nextReferralCode = liveDoc.referralCode || prev.referralCode;
+        const nextReferredBy = liveDoc.referredBy || prev.referredBy;
+        if (
+          prev.status === liveDoc.status &&
+          prev.smartCoinsBalance === nextCoins &&
+          prev.referralCode === nextReferralCode &&
+          prev.referredBy === nextReferredBy
+        ) {
+          return prev;
+        }
+        const updated: User = {
+          ...prev,
+          status: liveDoc.status,
+          smartCoinsBalance: nextCoins,
+          referralCode: nextReferralCode,
+          referredBy: nextReferredBy,
+          recentlyViewedIds: liveDoc.recentlyViewedIds || prev.recentlyViewedIds,
+        };
         setStoredCurrentUser(updated);
         return updated;
       });
     });
     return () => unsub();
   }, [currentUser?.uid, currentUser?.docId]);
+
+  useEffect(() => {
+    if (currentUser?.uid) {
+      ensureUserReferralCodeFirestore(currentUser).catch(() => {});
+    }
+  }, [currentUser?.uid, currentUser?.referralCode]);
 
   // Storefront visibility rule: show Admin/platform products + ONLY products from Approved sellers
   const publicProducts = useMemo(() => {
@@ -957,6 +1113,15 @@ export default function App() {
     () => calculatePromoDiscount(cartTotal, appliedPromoObj),
     [cartTotal, appliedPromoObj]
   );
+  const availableSmartCoins = Math.max(0, Math.floor(Number(currentUser?.smartCoinsBalance || 0)));
+  const maxRedeemableSmartCoins = useMemo(() => {
+    const afterCoupon = Math.max(0, cartTotal - checkoutCouponDiscount);
+    return Math.min(availableSmartCoins, Math.floor(afterCoupon * 0.2));
+  }, [availableSmartCoins, cartTotal, checkoutCouponDiscount]);
+  const checkoutSmartCoinsDiscount = useMemo(
+    () => (useSmartCoins && normalizedCart.length > 0 ? maxRedeemableSmartCoins : 0),
+    [useSmartCoins, normalizedCart.length, maxRedeemableSmartCoins]
+  );
   const checkoutDeliveryFee = useMemo(() => {
     if (normalizedCart.length === 0) return 0;
     if (freeDeliveryThreshold === 0 || cartTotal >= freeDeliveryThreshold) return 0;
@@ -966,9 +1131,23 @@ export default function App() {
   const checkoutPayableTotal = useMemo(
     () =>
       normalizedCart.length > 0
-        ? Math.max(0, cartTotal - checkoutCouponDiscount + checkoutDeliveryFee + checkoutPlatformFee)
+        ? Math.max(
+            0,
+            cartTotal -
+              checkoutCouponDiscount -
+              checkoutSmartCoinsDiscount +
+              checkoutDeliveryFee +
+              checkoutPlatformFee
+          )
         : 0,
-    [normalizedCart.length, cartTotal, checkoutCouponDiscount, checkoutDeliveryFee, checkoutPlatformFee]
+    [
+      normalizedCart.length,
+      cartTotal,
+      checkoutCouponDiscount,
+      checkoutSmartCoinsDiscount,
+      checkoutDeliveryFee,
+      checkoutPlatformFee,
+    ]
   );
 
   const displayAddressSummary = useMemo(() => {
@@ -1509,6 +1688,43 @@ export default function App() {
     [recentlyViewedIds, publicProducts]
   );
 
+  const compareProducts = useMemo(
+    () =>
+      compareIds
+        .map((id) => publicProducts.find((p) => p.id === id))
+        .filter((p): p is Product => Boolean(p)),
+    [compareIds, publicProducts]
+  );
+
+  const toggleCompareProduct = (prod: Product) => {
+    setCompareIds((prev) => {
+      if (prev.includes(prod.id)) {
+        return prev.filter((id) => id !== prod.id);
+      }
+      if (prev.length >= 4) {
+        showRiderToast('You can compare up to 4 products side by side.', 'info');
+        return prev;
+      }
+      showRiderToast(`${prod.name} added to Compare.`, 'success');
+      return [...prev, prod.id];
+    });
+  };
+
+  const handleTogglePriceDropAlert = async (prod: Product) => {
+    if (!activeCustomerUid) {
+      showModal({
+        title: 'Sign In Required',
+        message: 'Please sign in to activate real-time Price Drop Alerts for this product.',
+        type: 'info',
+        confirmText: 'Go to Login',
+        onConfirm: () => setPage('login'),
+      });
+      return;
+    }
+    const res = await togglePriceDropAlertFirestore(activeCustomerUid, prod);
+    showRiderToast(res.message, res.success ? 'success' : 'info');
+  };
+
   const openOrderDetail = (ord: Order) => {
     setSelectedOrderId(ord.id);
     setPage('order_detail');
@@ -1517,7 +1733,11 @@ export default function App() {
 
   const openProductDetail = (prod: Product) => {
     setSelectedProductId(prod.id);
-    setRecentlyViewedIds(recordRecentlyViewedLocal(prod.id));
+    const nextViewed = recordRecentlyViewedLocal(prod.id);
+    setRecentlyViewedIds(nextViewed);
+    if (activeCustomerUid) {
+      recordUserRecentlyViewedFirestore(activeCustomerUid, prod.id, nextViewed).catch(() => {});
+    }
     setPage('detail');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -1976,6 +2196,8 @@ export default function App() {
         platformFee: checkoutPlatformFee,
         couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : '',
         couponDiscount: checkoutCouponDiscount,
+        smartCoinsUsed: checkoutSmartCoinsDiscount,
+        smartCoinsDiscount: checkoutSmartCoinsDiscount,
         items: normalizedCart.map((c) => ({
           product: c.product,
           quantity: c.quantity,
@@ -2001,6 +2223,7 @@ export default function App() {
         void saveUserCartFirestore(activeCustomerUid || undefined, []);
         setCart([]);
         setAppliedCouponCode('');
+        setUseSmartCoins(false);
         setOrderTab('active');
         if (res.order) {
           if (paymentMeta.paymentVerified && paymentMeta.razorpayPaymentId) {
@@ -2401,8 +2624,7 @@ export default function App() {
     });
   };
 
-  const handlePasswordChange = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executePasswordChange = async () => {
     if (!currentUser) return;
     showLoader('Updating password...');
 
@@ -2433,6 +2655,22 @@ export default function App() {
     showModal({ title: res.success ? 'Updated' : 'Error', message: res.message, type: res.success ? 'success' : 'error' });
   };
 
+  const handlePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+    if (currentUser.twoFactorEnabled && (currentUser.uid || auth.currentUser?.uid)) {
+      setTwoFactorPrompt({
+        title: 'Verify Password Change (2FA)',
+        subtitle: 'Complete 6-digit Two-Factor Authentication before updating your account password.',
+        onVerified: () => {
+          void executePasswordChange();
+        },
+      });
+      return;
+    }
+    await executePasswordChange();
+  };
+
   const renderFlipkartProductCard = (prod: Product) => {
     const mrp = getEffectiveMrp(prod.price, prod.mrp);
     const discount = getDiscountPercent(prod.price, mrp);
@@ -2442,6 +2680,7 @@ export default function App() {
     const isOutOfStock = prod.stock <= 0;
     const isLowStock = prod.stock > 0 && prod.stock <= 5;
     const isWishlisted = wishlistIds.includes(prod.id);
+    const isCompared = compareIds.includes(prod.id);
     const isFreeDelivery = freeDeliveryThreshold === 0 || prod.price >= freeDeliveryThreshold;
 
     return (
@@ -2480,19 +2719,37 @@ export default function App() {
               Out of Stock
             </span>
           )}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleWishlist(prod.id);
-            }}
-            aria-label={isWishlisted ? 'Remove from Wishlist' : 'Save to Wishlist'}
-            className={`absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-white/95 border border-slate-200/80 shadow-xs flex items-center justify-center transition active:scale-90 ${
-              isWishlisted ? 'text-[#E53935]' : 'text-slate-400 hover:text-[#E53935]'
-            }`}
-          >
-            <i className={`${isWishlisted ? 'fa-solid' : 'fa-regular'} fa-heart text-xs`}></i>
-          </button>
+          <div className="absolute top-2.5 right-2.5 flex flex-col gap-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleWishlist(prod.id);
+              }}
+              aria-label={isWishlisted ? 'Remove from Wishlist' : 'Save to Wishlist'}
+              className={`w-8 h-8 rounded-full bg-white/95 border border-slate-200/80 shadow-xs flex items-center justify-center transition active:scale-90 ${
+                isWishlisted ? 'text-[#E53935]' : 'text-slate-400 hover:text-[#E53935]'
+              }`}
+            >
+              <i className={`${isWishlisted ? 'fa-solid' : 'fa-regular'} fa-heart text-xs`}></i>
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleCompareProduct(prod);
+              }}
+              aria-label={isCompared ? 'Remove from Compare' : 'Compare product'}
+              title={isCompared ? 'Remove from Compare' : 'Compare'}
+              className={`w-8 h-8 rounded-full border shadow-xs flex items-center justify-center transition active:scale-90 ${
+                isCompared
+                  ? 'bg-[#2874F0] border-[#2874F0] text-white'
+                  : 'bg-white/95 border-slate-200/80 text-slate-500 hover:text-[#2874F0]'
+              }`}
+            >
+              <i className="fa-solid fa-code-compare text-[11px]"></i>
+            </button>
+          </div>
         </div>
 
         <div className="p-2.5 sm:p-3 flex-1 flex flex-col">
@@ -2711,7 +2968,7 @@ export default function App() {
                       : 'fa-circle-check'
                   }`}
                 ></i>
-                <span>{getOrderStatusLabel(ord.status)}</span>
+                <span>{getLocalizedOrderStatus(ord.status, lang)}</span>
               </span>
             </div>
             <h3 className="mt-0.5 text-sm font-bold text-slate-900 truncate group-hover:text-[#2874F0] transition">
@@ -3023,8 +3280,8 @@ export default function App() {
               onClick={() => setInvoiceModalOrder(ord)}
               className="text-xs font-bold text-slate-600 hover:text-[#2874F0] inline-flex items-center gap-1"
             >
-              <i className="fa-solid fa-print text-[11px]"></i>
-              <span>Print Invoice</span>
+              <i className="fa-solid fa-file-invoice text-[11px]"></i>
+              <span>GST Invoice</span>
             </button>
             <a
               href={whatsappShareUrl}
@@ -3033,7 +3290,7 @@ export default function App() {
               className="text-xs font-bold text-[#128C7E] hover:text-[#075E54] inline-flex items-center gap-1"
             >
               <i className="fa-brands fa-whatsapp text-sm"></i>
-              <span>WhatsApp</span>
+              <span>WhatsApp Update</span>
             </a>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -3249,7 +3506,17 @@ export default function App() {
           />
         )
       ) : (
-        <div className={page === 'categories' ? 'pb-14 md:pb-0' : page === 'cart' ? 'pb-36 md:pb-28' : page === 'detail' ? 'pb-20 md:pb-10' : 'pb-16 md:pb-10'}>
+        <div
+          className={
+            page === 'categories'
+              ? 'pb-[calc(4rem+env(safe-area-inset-bottom))] md:pb-0'
+              : page === 'cart'
+              ? 'pb-[calc(9rem+env(safe-area-inset-bottom))] md:pb-28'
+              : page === 'detail'
+              ? 'pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-10'
+              : 'pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-10'
+          }
+        >
           {/* Flipkart Royal Blue Header (#2874F0) — hidden on Split-Screen All Categories & Flipkart-style Cart which render their own clean white sticky headers */}
           {page !== 'categories' && page !== 'cart' && (
           <header className="sticky top-0 z-40 bg-[#2874F0] text-white shadow-sm">
@@ -3297,7 +3564,6 @@ export default function App() {
                   categories={categories}
                   onChange={(val) => {
                     setSearchQuery(val);
-                    if (val.trim() && page !== 'shop') setPage('shop');
                   }}
                   onSubmitSearch={(term) => {
                     setSearchQuery(term);
@@ -3319,42 +3585,72 @@ export default function App() {
                 />
               </div>
 
-              <div className="flex items-center gap-1 sm:gap-4 shrink-0">
+              <div className="flex items-center gap-1 sm:gap-3 shrink-0">
                 <nav className="hidden lg:flex items-center gap-5 text-sm font-semibold text-white">
                   <button
                     type="button"
                     onClick={() => setPage('home')}
                     className={`hover:text-[#FFE500] whitespace-nowrap ${page === 'home' ? 'text-[#FFE500]' : ''}`}
                   >
-                    Home
+                    {t(lang, 'home')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setPage('categories')}
                     className="hover:text-[#FFE500] whitespace-nowrap"
                   >
-                    Categories
+                    {t(lang, 'categories')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setPage('shop')}
                     className={`hover:text-[#FFE500] whitespace-nowrap ${page === 'shop' ? 'text-[#FFE500]' : ''}`}
                   >
-                    Shop
+                    {t(lang, 'shop')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setPage('orders')}
                     className={`hover:text-[#FFE500] whitespace-nowrap ${page === 'orders' ? 'text-[#FFE500]' : ''}`}
                   >
-                    Orders
+                    {t(lang, 'orders')}
                   </button>
                 </nav>
+
+                {/* Bilingual Language Toggle (हिन्दी / EN) */}
+                <button
+                  type="button"
+                  onClick={() => handleChangeLanguage(lang === 'en' ? 'hi' : 'en')}
+                  aria-label="Switch language between English and Hindi"
+                  title="Switch language (हिन्दी / EN)"
+                  className="h-9 px-2.5 rounded-md bg-white/15 hover:bg-white/25 text-white text-[11px] font-extrabold transition whitespace-nowrap border border-white/25"
+                >
+                  {lang === 'en' ? 'हिन्दी' : 'EN'}
+                </button>
+
+                {/* In-App Notification Bell + Browser Push Prompt */}
+                <NotificationBell
+                  notifications={notifications}
+                  activePromos={activePromoCodes}
+                  lang={lang}
+                  isSignedIn={Boolean(currentUser)}
+                  onOpenOrder={(orderId) => {
+                    setSelectedOrderId(orderId);
+                    setPage('order_detail');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  onOpenCoupons={() => {
+                    setCouponError('');
+                    setCouponDraft('');
+                    setCouponModalOpen(true);
+                  }}
+                  onNotify={showRiderToast}
+                />
 
                 <button
                   type="button"
                   onClick={() => setPage(currentUser ? 'profile' : 'login')}
-                  className="inline-flex items-center gap-2 min-h-[36px] px-2.5 sm:px-3.5 py-1 rounded-md bg-white text-[#2874F0] text-xs font-bold hover:bg-blue-50 transition max-w-[175px] sm:max-w-[260px]"
+                  className="inline-flex items-center gap-2 min-h-[36px] px-2.5 sm:px-3.5 py-1 rounded-md bg-white text-[#2874F0] text-xs font-bold hover:bg-blue-50 transition max-w-[145px] sm:max-w-[230px]"
                 >
                   <i className="fa-solid fa-user text-[11px] shrink-0"></i>
                   {currentUser ? (
@@ -3368,7 +3664,7 @@ export default function App() {
                       </span>
                     </div>
                   ) : (
-                    <span className="whitespace-nowrap">Login</span>
+                    <span className="whitespace-nowrap">{t(lang, 'login')}</span>
                   )}
                 </button>
 
@@ -3397,7 +3693,6 @@ export default function App() {
                 categories={categories}
                 onChange={(val) => {
                   setSearchQuery(val);
-                  if (val.trim() && page !== 'shop') setPage('shop');
                 }}
                 onSubmitSearch={(term) => {
                   setSearchQuery(term);
@@ -3720,15 +4015,22 @@ export default function App() {
 
               {/* Live Firestore Products Catalog OR Clean Empty-Store State */}
               {!productsLoaded && publicProducts.length === 0 ? (
-                <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
-                  <div className="bg-white rounded-xl border border-slate-200/80 p-4 sm:p-5">
-                    <div className="h-5 w-40 bg-slate-100 rounded animate-pulse mb-4" />
+                <section className="max-w-7xl mx-auto px-2.5 sm:px-4 space-y-3">
+                  <div className="bg-white rounded-xl border border-slate-200/80 p-3.5 sm:p-5">
+                    <div className="flex items-center justify-between mb-4">
+                      <div className="h-5 w-44 rounded-md sb-shimmer" />
+                      <div className="h-4 w-20 rounded-md sb-shimmer" />
+                    </div>
                     <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
-                      {[1, 2, 3, 4].map((n) => (
+                      {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
                         <div key={n} className="rounded-lg border border-slate-100 p-2.5 space-y-2.5">
-                          <div className="aspect-square rounded-md bg-slate-100 animate-pulse" />
-                          <div className="h-3.5 w-4/5 bg-slate-100 rounded animate-pulse" />
-                          <div className="h-4 w-1/2 bg-slate-100 rounded animate-pulse" />
+                          <div className="aspect-square rounded-md sb-shimmer" />
+                          <div className="h-3.5 w-4/5 rounded sb-shimmer" />
+                          <div className="h-3 w-3/5 rounded sb-shimmer" />
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <div className="h-4 w-16 rounded sb-shimmer" />
+                            <div className="h-3 w-12 rounded sb-shimmer" />
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -3991,8 +4293,8 @@ export default function App() {
               onOpenCart={() => setPage('cart')}
               onOpenProduct={openProductDetail}
               onBackHome={() => setPage('home')}
-              onOpenAdmin={isVerifiedAdmin ? requestAdminAccess : undefined}
-              onOpenSeller={currentUser?.isSeller ? () => setMode('seller') : undefined}
+              onOpenAdmin={requestAdminAccess}
+              onOpenSeller={() => setMode('seller')}
               onBrowseShop={(opts) => {
                 const nextCat = opts.catId ?? 0;
                 setFilterCatId(nextCat);
@@ -4147,6 +4449,13 @@ export default function App() {
                   handleSubmitProductQuestion(selectedProduct, qText)
                 }
                 onAnswerQuestion={handleAnswerProductQuestion}
+                isCompared={compareIds.includes(selectedProduct.id)}
+                onToggleCompare={toggleCompareProduct}
+                hasPriceDropAlert={priceAlerts.some(
+                  (a) => a.active && Number(a.productId) === Number(selectedProduct.id)
+                )}
+                onTogglePriceDropAlert={handleTogglePriceDropAlert}
+                recentlyViewedProducts={recentlyViewedProducts}
               />
             );
           })()}
@@ -4315,7 +4624,7 @@ export default function App() {
                     </h2>
                     <p className="mt-1 text-xs text-slate-500">
                       {cartTab === 'grocery'
-                        ? 'Add fresh dry fruits, honey, and daily essentials to see them here.'
+                        ? 'Browse live grocery & daily essentials from Smart Basket to add them here.'
                         : 'Add items from Smart Basket deals to see them here.'}
                     </p>
                     <button
@@ -4890,7 +5199,8 @@ export default function App() {
                   0
                 );
                 const checkoutMrpDiscount = Math.max(0, checkoutMrpTotal - cartTotal);
-                const totalCheckoutDiscount = checkoutMrpDiscount + checkoutCouponDiscount;
+                const totalCheckoutDiscount =
+                  checkoutMrpDiscount + checkoutCouponDiscount + checkoutSmartCoinsDiscount;
                 const deliverySaved =
                   checkoutDeliveryFee === 0 && normalizedCart.length > 0 ? baseDeliveryCharge : 0;
                 const totalCheckoutSavings = totalCheckoutDiscount + deliverySaved;
@@ -4927,6 +5237,36 @@ export default function App() {
                       </div>
                     </div>
 
+                    {/* Smart Coins Redemption Banner at Checkout */}
+                    {availableSmartCoins > 0 && maxRedeemableSmartCoins > 0 && (
+                      <label className="px-4 py-3 bg-amber-50/70 border-b border-amber-200/70 flex items-center justify-between gap-3 cursor-pointer">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={useSmartCoins}
+                            onChange={(e) => setUseSmartCoins(e.target.checked)}
+                            className="w-4 h-4 accent-[#2874F0] shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                              <i className="fa-solid fa-coins text-amber-500"></i>
+                              <span>Redeem {maxRedeemableSmartCoins} Smart Coins</span>
+                            </p>
+                            <p className="text-[11px] text-slate-600">
+                              Available: {availableSmartCoins} Coins · Extra{' '}
+                              <strong className="text-[#2E7D32]">
+                                {formatINR(maxRedeemableSmartCoins)} off
+                              </strong>{' '}
+                              (up to 20% of order)
+                            </p>
+                          </div>
+                        </div>
+                        <span className="text-xs font-extrabold font-mono text-[#2E7D32] tabular-nums shrink-0">
+                          −{formatINR(maxRedeemableSmartCoins)}
+                        </span>
+                      </label>
+                    )}
+
                     <div className="p-4 space-y-2.5 text-xs sm:text-sm">
                       <div className="flex items-center justify-between text-slate-700">
                         <span>
@@ -4947,9 +5287,23 @@ export default function App() {
                           )}
                         </span>
                         <span className="font-mono font-bold text-[#2E7D32] tabular-nums">
-                          {totalCheckoutDiscount > 0 ? `−${formatINR(totalCheckoutDiscount)}` : formatINR(0)}
+                          {checkoutMrpDiscount + checkoutCouponDiscount > 0
+                            ? `−${formatINR(checkoutMrpDiscount + checkoutCouponDiscount)}`
+                            : formatINR(0)}
                         </span>
                       </div>
+
+                      {checkoutSmartCoinsDiscount > 0 && (
+                        <div className="flex items-center justify-between text-slate-700">
+                          <span className="flex items-center gap-1.5">
+                            <i className="fa-solid fa-coins text-amber-500 text-xs"></i>
+                            <span>Smart Coins Redeemed ({checkoutSmartCoinsDiscount})</span>
+                          </span>
+                          <span className="font-mono font-bold text-[#2E7D32] tabular-nums">
+                            −{formatINR(checkoutSmartCoinsDiscount)}
+                          </span>
+                        </div>
+                      )}
 
                       <div className="flex items-center justify-between text-slate-700">
                         <span>Delivery Charges</span>
@@ -5302,14 +5656,160 @@ export default function App() {
                     <i className="fa-solid fa-headset text-sm"></i>
                   </span>
                   <div className="min-w-0">
-                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">Help Center</p>
+                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">{t(lang, 'helpCenter')}</p>
                     <p className="text-[11px] text-slate-500 truncate tabular-nums">
-                      {customerTickets.filter((t) => t.status !== 'Resolved').length > 0
-                        ? `${customerTickets.filter((t) => t.status !== 'Resolved').length} open ticket(s)`
+                      {customerTickets.filter((tkt) => tkt.status !== 'Resolved').length > 0
+                        ? `${customerTickets.filter((tkt) => tkt.status !== 'Resolved').length} open ticket(s)`
                         : 'Raise Support Ticket'}
                     </p>
                   </div>
                 </button>
+              </div>
+
+              {/* Smart Coins, Referral Program & Firestore Wallet Ledger */}
+              <SmartCoinsWalletCard
+                user={currentUser}
+                transactions={walletTransactions}
+                onApplyReferralCode={(code) => applyReferralCodeFirestore(currentUser, code)}
+                onCopySuccess={(msg) => showRiderToast(msg, 'success')}
+              />
+
+              {/* App Preferences & Security (Language EN/HI, Dark/Light Theme, 2FA) */}
+              <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                    <i className="fa-solid fa-sliders text-[#2874F0]"></i>
+                    <span>{t(lang, 'appPreferences')}</span>
+                  </h2>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    Synced
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Language Switcher */}
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-slate-900">{t(lang, 'languageLabel')}</p>
+                      <p className="text-[11px] text-slate-500">English / हिन्दी</p>
+                    </div>
+                    <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleChangeLanguage('en')}
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition ${
+                          lang === 'en' ? 'bg-[#2874F0] text-white' : 'text-slate-700'
+                        }`}
+                      >
+                        EN
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeLanguage('hi')}
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition ${
+                          lang === 'hi' ? 'bg-[#2874F0] text-white' : 'text-slate-700'
+                        }`}
+                      >
+                        हिन्दी
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Dark / Light Theme Switcher */}
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-slate-900">{t(lang, 'themeLabel')}</p>
+                      <p className="text-[11px] text-slate-500">
+                        {theme === 'dark' ? t(lang, 'darkMode') : t(lang, 'lightMode')}
+                      </p>
+                    </div>
+                    <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleChangeTheme('light')}
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition inline-flex items-center gap-1 ${
+                          theme === 'light' ? 'bg-[#2874F0] text-white' : 'text-slate-700'
+                        }`}
+                      >
+                        <i className="fa-solid fa-sun text-[10px]"></i>
+                        <span>{t(lang, 'lightMode')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeTheme('dark')}
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition inline-flex items-center gap-1 ${
+                          theme === 'dark' ? 'bg-[#2874F0] text-white' : 'text-slate-700'
+                        }`}
+                      >
+                        <i className="fa-solid fa-moon text-[10px]"></i>
+                        <span>{t(lang, 'darkMode')}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Two-Factor Authentication (2FA) Row */}
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <p className="text-xs font-extrabold text-slate-900">{t(lang, 'twoFactorLabel')}</p>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase ${
+                          currentUser.twoFactorEnabled
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {currentUser.twoFactorEnabled ? t(lang, 'enabled') : t(lang, 'disabled')}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">{t(lang, 'twoFactorDesc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleAccount2FA}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition shrink-0 ${
+                      currentUser.twoFactorEnabled
+                        ? 'bg-rose-50 border border-rose-200 text-rose-700 hover:bg-rose-100'
+                        : 'bg-[#2874F0] text-white hover:bg-[#1e60d5]'
+                    }`}
+                  >
+                    {currentUser.twoFactorEnabled ? 'Turn Off' : 'Enable 2FA'}
+                  </button>
+                </div>
+
+                {/* Quick Support & Smart AI Shopping Assistant Actions */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                  <a
+                    href={buildSupportWhatsAppUrl(
+                      storeSettings.supportPhone,
+                      currentUser,
+                      userOrders[0]?.id
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3.5 py-2.5 rounded-lg bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-extrabold flex items-center justify-center gap-2 transition"
+                  >
+                    <i className="fa-brands fa-whatsapp text-sm"></i>
+                    <span>{t(lang, 'whatsappSupport')}</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setLiveChatOpen(true)}
+                    className="px-3.5 py-2.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold flex items-center justify-center gap-2 transition"
+                  >
+                    <i className="fa-solid fa-comments text-xs"></i>
+                    <span>{t(lang, 'liveChatSupport')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiAssistantOpen(true)}
+                    className="px-3.5 py-2.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold flex items-center justify-center gap-2 transition"
+                  >
+                    <i className="fa-solid fa-wand-magic-sparkles text-[#FFE500] text-xs"></i>
+                    <span>{t(lang, 'aiAssistant')}</span>
+                  </button>
+                </div>
               </div>
 
               {/* Saved Delivery Addresses Card (Multiple Home / Work / Other Addresses) */}
@@ -5942,9 +6442,75 @@ export default function App() {
             </main>
           )}
 
+          {/* Persistent Smart Basket Legal & Storefront Footer */}
+          {page !== 'checkout' && page !== 'login' && page !== 'detail' && (
+            <footer className="mt-6 bg-white border-t border-slate-200/90 text-slate-600">
+              <div className="max-w-7xl mx-auto px-4 py-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-extrabold tracking-tight text-slate-900">
+                      Smart Basket
+                    </span>
+                    <span className="text-[10px] font-bold text-[#2874F0] bg-blue-50 px-2 py-0.5 rounded">
+                      Bawana Main Hub · 110039
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    JJ Colony, Bawana, New Delhi - 110039 · Razorpay Verified &amp; Cash on Delivery
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-semibold">
+                  {(
+                    [
+                      { key: 'privacy' as LegalPolicyKey, label: 'Privacy Policy' },
+                      { key: 'terms' as LegalPolicyKey, label: 'Terms & Conditions' },
+                      { key: 'refund' as LegalPolicyKey, label: 'Return & Refund Policy' },
+                      { key: 'contact' as LegalPolicyKey, label: 'Contact Us' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setActiveLegalPolicy(item.key)}
+                      className="text-slate-600 hover:text-[#2874F0] transition py-1 min-h-[36px]"
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </footer>
+          )}
+
+          {/* Floating AI Shopping Assistant & Live Chat / WhatsApp Launcher */}
+          {page !== 'checkout' && page !== 'login' && (
+            <div className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-6 right-3.5 z-40 flex flex-col items-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setAiAssistantOpen(true)}
+                aria-label="Open Smart Basket AI Shopping Assistant"
+                className="min-h-[44px] px-3.5 rounded-full bg-[#0F172A] hover:bg-slate-800 text-white shadow-lg border border-slate-700 flex items-center gap-2 text-xs font-extrabold transition"
+              >
+                <i className="fa-solid fa-wand-magic-sparkles text-[#FFE500] text-sm"></i>
+                <span className="hidden sm:inline">{t(lang, 'aiAssistant')}</span>
+                <span className="sm:hidden">AI</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLiveChatOpen(true)}
+                aria-label="Open Live Chat and WhatsApp Support"
+                className="min-h-[44px] px-3.5 rounded-full bg-[#25D366] hover:bg-[#1ebe5d] text-white shadow-lg flex items-center gap-2 text-xs font-extrabold transition"
+              >
+                <i className="fa-brands fa-whatsapp text-base"></i>
+                <span className="hidden sm:inline">{t(lang, 'liveChatSupport')}</span>
+                <span className="sm:hidden">{lang === 'hi' ? 'चैट' : 'Chat'}</span>
+              </button>
+            </div>
+          )}
+
           {/* Authentic Flipkart 4-Tab Bottom Navigation (Home, Categories, Account, Cart) */}
           {page !== 'detail' && (
-          <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-xs">
+          <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-xs pb-[env(safe-area-inset-bottom)]">
             <div className="grid grid-cols-4 h-14 items-center">
               <button
                 type="button"
@@ -5954,7 +6520,7 @@ export default function App() {
                 }`}
               >
                 <i className="fa-solid fa-house text-base"></i>
-                <span className={`text-[10px] mt-0.5 ${page === 'home' ? 'font-extrabold' : 'font-semibold'}`}>Home</span>
+                <span className={`text-[10px] mt-0.5 ${page === 'home' ? 'font-extrabold' : 'font-semibold'}`}>{t(lang, 'home')}</span>
               </button>
 
               <button
@@ -5970,7 +6536,7 @@ export default function App() {
                     page === 'categories' || page === 'shop' ? 'font-extrabold' : 'font-semibold'
                   }`}
                 >
-                  Categories
+                  {t(lang, 'categories')}
                 </span>
               </button>
 
@@ -5987,7 +6553,7 @@ export default function App() {
                     page === 'profile' || page === 'orders' || page === 'order_detail' || page === 'login' ? 'font-extrabold' : 'font-semibold'
                   }`}
                 >
-                  Account
+                  {t(lang, 'account')}
                 </span>
               </button>
 
@@ -6011,7 +6577,7 @@ export default function App() {
                     page === 'cart' || page === 'checkout' ? 'font-extrabold' : 'font-semibold'
                   }`}
                 >
-                  Cart
+                  {t(lang, 'cart')}
                 </span>
               </button>
             </div>
@@ -6693,6 +7259,70 @@ export default function App() {
         onClose={() => setInvoiceModalOrder(null)}
       />
 
+      {/* Floating Compare Products Bar */}
+      {compareProducts.length > 0 && page !== 'checkout' && (
+        <div className="fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-[80] w-[calc(100%-1.5rem)] max-w-md bg-slate-900 text-white rounded-2xl shadow-2xl border border-slate-700 px-3.5 py-2.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex -space-x-2 shrink-0">
+              {compareProducts.slice(0, 4).map((cp) => (
+                <img
+                  key={`cmp-bar-${cp.id}`}
+                  src={cp.image}
+                  alt={cp.name}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full object-cover border-2 border-slate-900 bg-white"
+                />
+              ))}
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-extrabold truncate">
+                Compare ({compareProducts.length}/4)
+              </p>
+              <p className="text-[10px] text-slate-300 truncate">
+                Side-by-side price &amp; specs
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCompareModalOpen(true)}
+              className="px-3 py-1.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition"
+            >
+              Compare Now
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompareIds([])}
+              aria-label="Clear compare list"
+              className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center text-xs"
+            >
+              <i className="fa-solid fa-xmark"></i>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Side-by-Side Product Comparison Modal */}
+      <CompareProductsModal
+        open={compareModalOpen}
+        products={compareProducts}
+        categories={categories}
+        productReviewStats={productReviewStats}
+        onClose={() => setCompareModalOpen(false)}
+        onRemove={(productId) =>
+          setCompareIds((prev) => prev.filter((id) => id !== productId))
+        }
+        onClearAll={() => {
+          setCompareIds([]);
+          setCompareModalOpen(false);
+        }}
+        onAddToCart={(prod) => {
+          addToCart(prod, 1, false);
+        }}
+        onOpenProduct={openProductDetail}
+      />
+
       {/* Customer Help Center & Support Tickets Modal */}
       <HelpCenterModal
         open={helpCenterOpen}
@@ -6712,6 +7342,52 @@ export default function App() {
           setHelpCenterOpen(false);
           setPage('login');
         }}
+      />
+
+      {/* Real-Time Customer-Admin Live Chat & WhatsApp Support Modal */}
+      <LiveSupportChatModal
+        open={liveChatOpen}
+        onClose={() => setLiveChatOpen(false)}
+        user={currentUser}
+        orders={userOrders}
+        storeSettings={storeSettings}
+        lang={lang}
+        onRequireLogin={() => {
+          setLiveChatOpen(false);
+          setPage('login');
+        }}
+      />
+
+      {/* Smart Basket AI Shopping Assistant (Strictly Grounded on Real Firestore Products) */}
+      <AiShoppingAssistant
+        open={aiAssistantOpen}
+        onClose={() => setAiAssistantOpen(false)}
+        products={publicProducts}
+        categories={categories}
+        lang={lang}
+        onSelectProduct={(prod) => {
+          setAiAssistantOpen(false);
+          openProductDetail(prod);
+        }}
+        onAddToCart={(prod) => {
+          addToCart(prod, 1, false);
+        }}
+      />
+
+      {/* Account Two-Factor Authentication (2FA) Verification Modal */}
+      <TwoFactorModal
+        open={Boolean(twoFactorPrompt)}
+        uid={currentUser?.uid || auth.currentUser?.uid || ''}
+        email={currentUser?.email || auth.currentUser?.email || ''}
+        purpose="account_security"
+        title={twoFactorPrompt?.title || 'Account Security Verification (2FA)'}
+        subtitle={twoFactorPrompt?.subtitle}
+        onVerified={() => {
+          const cb = twoFactorPrompt?.onVerified;
+          setTwoFactorPrompt(null);
+          cb?.();
+        }}
+        onCancel={() => setTwoFactorPrompt(null)}
       />
 
     </div>
