@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   BadgeCheck,
   Banknote,
+  BellRing,
   Bike,
   CalendarDays,
   Camera,
@@ -23,8 +26,11 @@ import {
   Package,
   Phone,
   Power,
+  QrCode,
   RefreshCw,
+  ScanLine,
   ShieldCheck,
+  Smartphone,
   TrendingUp,
   Truck,
   UserPlus,
@@ -35,16 +41,23 @@ import { signInWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
 import { auth, getFirebaseAuthErrorMessage, googleProvider } from '../firebase';
 import {
   DEFAULT_RIDER_PER_ORDER_PAYOUT,
+  DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
+  FAILED_DELIVERY_REASONS,
+  FailedDeliveryReason,
   Order,
+  StoreSettings,
   extractPincodeFromAddress,
   formatINR,
+  getOrderParcelCode,
   isOnlinePaidOrder,
 } from '../types';
 import {
   authenticateDeliveryBoyFirestore,
   authenticateRiderWithFirebaseFirestore,
+  logFailedDeliveryAttemptFirestore,
   markOrderOutForDeliveryFirestore,
+  sendDeliveryOtpAlertFirestore,
   submitRiderKycApplicationFirestore,
   subscribeDeliveryBoysFirestore,
   subscribeRiderOrdersFirestore,
@@ -59,6 +72,7 @@ import {
   IndianPincodeField,
   MobileAvailabilityState,
 } from './IndianVerificationFields';
+import { ParcelQrScannerModal } from './ParcelQrScannerModal';
 import {
   PincodeLookupResult,
   isValidAadhaarVerhoeff,
@@ -69,6 +83,7 @@ import {
 interface RiderViewProps {
   rider: DeliveryBoy | null;
   initialView?: 'login' | 'register';
+  storeSettings?: StoreSettings;
   onRiderAuthenticated: (rider: DeliveryBoy) => void;
   onRiderLogout: () => void;
   onExit: () => void;
@@ -134,6 +149,7 @@ function captureCurrentGpsCoords(): Promise<{ lat: number; lng: number } | null>
 export const RiderView: React.FC<RiderViewProps> = ({
   rider,
   initialView = 'login',
+  storeSettings,
   onRiderAuthenticated,
   onRiderLogout,
   onExit,
@@ -188,11 +204,64 @@ export const RiderView: React.FC<RiderViewProps> = ({
   const [togglingDuty, setTogglingDuty] = useState(false);
   const [busyOrderId, setBusyOrderId] = useState<number | null>(null);
   const [gpsBusyOrderId, setGpsBusyOrderId] = useState<number | null>(null);
+
+  // Stage 1: Hub Pickup QR Scanner target
+  const [pickupScanOrder, setPickupScanOrder] = useState<Order | null>(null);
+
+  // Stage 3: Strict 3-Step Doorstep Verification Sheet
   const [otpModalOrder, setOtpModalOrder] = useState<Order | null>(null);
-  const [otpInput, setOtpInput] = useState('');
+  const [doorstepStep, setDoorstepStep] = useState<1 | 2 | 3>(1);
+  const [doorstepScannerOpen, setDoorstepScannerOpen] = useState<boolean>(false);
+  const [doorstepScannedAt, setDoorstepScannedAt] = useState<string | null>(null);
+  const [codCollectionMode, setCodCollectionMode] = useState<'Cash' | 'UPI'>('Cash');
   const [codCashConfirmed, setCodCashConfirmed] = useState(false);
+  const [storeUpiQrUrl, setStoreUpiQrUrl] = useState<string>('');
+  const [otpInput, setOtpInput] = useState('');
   const [otpError, setOtpError] = useState('');
+  const [otpAttemptsUsed, setOtpAttemptsUsed] = useState<number>(0);
+  const [sendingOtpAlert, setSendingOtpAlert] = useState<boolean>(false);
+  const [otpAlertSentBanner, setOtpAlertSentBanner] = useState<string>('');
   const [verifyingOtp, setVerifyingOtp] = useState(false);
+
+  // Stage 4: Failed Delivery / RTO Modal
+  const [failedAttemptOrder, setFailedAttemptOrder] = useState<Order | null>(null);
+  const [failedReason, setFailedReason] = useState<FailedDeliveryReason>('Customer Unreachable');
+  const [failedNote, setFailedNote] = useState<string>('');
+  const [submittingFailedAttempt, setSubmittingFailedAttempt] = useState<boolean>(false);
+
+  const resolvedStoreSettings = storeSettings || DEFAULT_STORE_SETTINGS;
+
+  // Generate dynamic Store UPI QR whenever rider selects UPI mode for a COD order at Step 2
+  useEffect(() => {
+    if (!otpModalOrder || isOnlinePaidOrder(otpModalOrder) || codCollectionMode !== 'UPI') {
+      setStoreUpiQrUrl('');
+      return;
+    }
+    const amt = Math.max(0, Number(otpModalOrder.total_amount ?? otpModalOrder.total ?? 0));
+    const storeName = (resolvedStoreSettings.storeName || 'Smart Basket').trim();
+    const cleanPhone = (resolvedStoreSettings.supportPhone || '9876543210').replace(/\D/g, '').slice(-10);
+    const vpa = `smartbasket.${cleanPhone || 'bawana'}@upi`;
+    const upiUri = `upi://pay?pa=${encodeURIComponent(vpa)}&pn=${encodeURIComponent(
+      storeName
+    )}&am=${amt.toFixed(2)}&cu=INR&tn=${encodeURIComponent(getOrderParcelCode(otpModalOrder))}`;
+
+    let cancelled = false;
+    QRCode.toDataURL(upiUri, {
+      errorCorrectionLevel: 'M',
+      margin: 1,
+      width: 220,
+      color: { dark: '#0F172A', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) setStoreUpiQrUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setStoreUpiQrUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [otpModalOrder, codCollectionMode, resolvedStoreSettings]);
 
   useEffect(() => {
     setAuthTab(initialView);
@@ -524,21 +593,20 @@ export const RiderView: React.FC<RiderViewProps> = ({
     showToast(res.message, 'success');
   };
 
-  const handleMarkOutForDelivery = async (order: Order) => {
+  const handleHubPickupVerified = async (order: Order, scannedCode: string) => {
+    setPickupScanOrder(null);
     setBusyOrderId(order.id);
-    showToast('Capturing live GPS location...', 'info');
+    showToast(`Parcel ${scannedCode} verified. Activating Out for Delivery...`, 'info');
     const coords = await captureCurrentGpsCoords();
-    const res = await markOrderOutForDeliveryFirestore(order, coords);
+    const res = await markOrderOutForDeliveryFirestore(order, coords, {
+      pickupScannedCode: scannedCode,
+    });
     setBusyOrderId(null);
     if (!res.success) {
       showToast(res.message, 'error');
       return;
     }
-    if (!coords) {
-      showToast(`Order #${order.id} Out for Delivery (Enable GPS to share live map pin)`, 'info');
-    } else {
-      showToast(res.message, 'success');
-    }
+    showToast(res.message, 'success');
   };
 
   const handleRefreshLiveGps = async (order: Order) => {
@@ -554,35 +622,113 @@ export const RiderView: React.FC<RiderViewProps> = ({
     showToast(res.message, res.success ? 'success' : 'error');
   };
 
-  const openOtpModal = (order: Order) => {
+  const openDoorstepVerification = (order: Order) => {
     setOtpModalOrder(order);
-    setOtpInput('');
+    setDoorstepStep(1);
+    setDoorstepScannerOpen(false);
+    setDoorstepScannedAt(null);
+    setCodCollectionMode('Cash');
     setCodCashConfirmed(isOnlinePaidOrder(order));
+    setOtpInput('');
     setOtpError('');
+    setOtpAttemptsUsed(Math.min(3, Math.max(0, Number(order.failedOtpAttempts || 0))));
+    setOtpAlertSentBanner('');
+  };
+
+  const handleDoorstepParcelVerified = (scannedCode: string) => {
+    const nowIso = new Date().toISOString();
+    setDoorstepScannerOpen(false);
+    setDoorstepScannedAt(nowIso);
+    setDoorstepStep(2);
+    showToast(`Doorstep parcel match verified (${scannedCode}).`, 'success');
+  };
+
+  const handleTriggerOtpAlert = async () => {
+    if (!otpModalOrder) return;
+    setSendingOtpAlert(true);
+    setOtpAlertSentBanner('');
+    const res = await sendDeliveryOtpAlertFirestore(otpModalOrder);
+    setSendingOtpAlert(false);
+    if (!res.success) {
+      showToast(res.message, 'error');
+      return;
+    }
+    if (res.otp && !otpModalOrder.deliveryOtp) {
+      setOtpModalOrder({ ...otpModalOrder, deliveryOtp: res.otp });
+    }
+    setOtpAlertSentBanner(res.message);
+    showToast(res.message, 'success');
   };
 
   const handleVerifyDeliveryOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!otpModalOrder) return;
+    if (!doorstepScannedAt) {
+      setDoorstepStep(1);
+      setOtpError('Complete Step 1 (Doorstep Parcel QR Scan) first.');
+      return;
+    }
     const isCodOrder = !isOnlinePaidOrder(otpModalOrder);
     if (isCodOrder && !codCashConfirmed) {
-      setOtpError('Please confirm that you have collected the COD cash from the customer.');
+      setDoorstepStep(2);
+      setOtpError('Confirm Cash or Store UPI payment collection in Step 2 first.');
+      return;
+    }
+    if (otpAttemptsUsed >= 3) {
+      setOtpError('Max 3 OTP attempts reached. Log a failed attempt or contact Bawana Hub.');
       return;
     }
     setOtpError('');
     setVerifyingOtp(true);
     const res = await verifyAndDeliverOrderFirestore(otpModalOrder, otpInput, effectiveRider, {
       codConfirmed: isCodOrder ? codCashConfirmed : true,
+      codCollectionMode: isCodOrder ? codCollectionMode : undefined,
+      doorstepScannedAt,
     });
     setVerifyingOtp(false);
     if (!res.success) {
-      setOtpError(res.message);
+      const nextAttempts = Math.min(3, otpAttemptsUsed + 1);
+      setOtpAttemptsUsed(nextAttempts);
+      setOtpError(
+        nextAttempts >= 3
+          ? 'Incorrect OTP (3/3 attempts exhausted). Delivery locked — contact Bawana Hub or mark attempt failed.'
+          : `${res.message} (${3 - nextAttempts} attempt${3 - nextAttempts === 1 ? '' : 's'} remaining)`
+      );
       return;
     }
     showToast(res.message, 'success');
     setOtpModalOrder(null);
+    setDoorstepStep(1);
+    setDoorstepScannedAt(null);
     setOtpInput('');
     setCodCashConfirmed(false);
+  };
+
+  const openFailedAttemptModal = (order: Order) => {
+    setFailedAttemptOrder(order);
+    setFailedReason('Customer Unreachable');
+    setFailedNote('');
+  };
+
+  const handleSubmitFailedAttempt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!failedAttemptOrder) return;
+    setSubmittingFailedAttempt(true);
+    const coords = await captureCurrentGpsCoords();
+    const res = await logFailedDeliveryAttemptFirestore(failedAttemptOrder, {
+      reason: failedReason,
+      note: failedNote,
+      rider: effectiveRider,
+      coords,
+    });
+    setSubmittingFailedAttempt(false);
+    if (!res.success) {
+      showToast(res.message, 'error');
+      return;
+    }
+    showToast(res.message, 'info');
+    setFailedAttemptOrder(null);
+    setFailedNote('');
   };
 
   // ===========================================================================
@@ -1639,10 +1785,11 @@ export const RiderView: React.FC<RiderViewProps> = ({
             </p>
           </div>
         ) : (
-          <div className="space-y-3.5">
+          <div className="space-y-4">
             {visibleOrders.map((order) => {
               const onlinePaid = isOnlinePaidOrder(order);
               const totalAmt = Number(order.total_amount ?? order.total ?? 0);
+              const parcelCode = getOrderParcelCode(order);
               const pincode = extractPincodeFromAddress(order.address, order.pincode);
               const mapsQuery = encodeURIComponent(
                 pincode && !order.address.includes(pincode)
@@ -1657,34 +1804,49 @@ export const RiderView: React.FC<RiderViewProps> = ({
                 order.status === 'Return Requested' ||
                 order.status === 'Return Approved' ||
                 order.status === 'Refunded';
+              const isAwaitingHubPickup = !isDelivered && !isOutForDelivery;
               const hasLiveGps =
                 typeof order.riderLiveLat === 'number' && typeof order.riderLiveLng === 'number';
               const orderPayout = Number(order.riderPayoutAmount || perOrderPayout);
+              const failedAttempts = Array.isArray(order.deliveryAttempts)
+                ? order.deliveryAttempts
+                : [];
+              const latestAttempt =
+                failedAttempts.length > 0 ? failedAttempts[failedAttempts.length - 1] : null;
+              const totalUnits = order.items.reduce(
+                (acc, it) => acc + Math.max(1, Number(it.quantity || 1)),
+                0
+              );
 
               return (
-                <div
+                <article
                   key={order.docId || order.id}
-                  className="bg-white rounded-2xl border border-gray-200/90 shadow-xs overflow-hidden"
+                  className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden"
                 >
-                  {/* Card Header */}
-                  <div className="px-4 py-3 bg-gray-50/90 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-extrabold text-sm text-gray-900">
-                        Order #{order.id}
+                  {/* Top Operational Strip: Parcel ID + Stage + Timestamp */}
+                  <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="font-mono font-black text-xs sm:text-sm text-slate-900 tracking-tight">
+                        {parcelCode}
                       </span>
+                      <span className="text-slate-300">·</span>
                       <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                        className={`text-[11px] font-extrabold uppercase tracking-wide ${
                           isDelivered
-                            ? 'bg-emerald-100 text-emerald-800'
+                            ? 'text-emerald-700'
                             : isOutForDelivery
-                            ? 'bg-orange-100 text-orange-800'
-                            : 'bg-blue-100 text-blue-800'
+                            ? 'text-[#2874F0]'
+                            : 'text-amber-700'
                         }`}
                       >
-                        {isDelivered ? 'Delivered' : isOutForDelivery ? 'Out for Delivery' : 'Assigned'}
+                        {isDelivered
+                          ? 'Delivered'
+                          : isOutForDelivery
+                          ? 'Out for Delivery'
+                          : 'Packed / Ready for Pickup'}
                       </span>
                     </div>
-                    <span className="text-[11px] text-gray-500 flex items-center gap-1">
+                    <span className="text-[11px] font-medium text-slate-500 flex items-center gap-1 tabular-nums">
                       <Clock className="w-3.5 h-3.5" />
                       {new Date(order.created_at).toLocaleDateString('en-IN', {
                         day: 'numeric',
@@ -1695,87 +1857,129 @@ export const RiderView: React.FC<RiderViewProps> = ({
                     </span>
                   </div>
 
-                  {/* Prominent Payment Collection Banner */}
+                  {/* High-Contrast Payment Directive Banner */}
                   <div
-                    className={`px-4 py-2.5 flex items-center justify-between gap-2 border-b ${
+                    className={`px-4 py-3 flex items-center justify-between gap-2 border-b ${
                       onlinePaid
-                        ? 'bg-emerald-50 border-emerald-100 text-emerald-900'
-                        : 'bg-amber-50 border-amber-200 text-amber-950'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                        : 'bg-slate-900 border-slate-900 text-white'
                     }`}
                   >
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
                       {onlinePaid ? (
-                        <CreditCard className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <CreditCard className="w-4 h-4 text-emerald-700 shrink-0" />
                       ) : (
-                        <IndianRupee className="w-4 h-4 text-amber-700 shrink-0" />
+                        <Banknote className="w-4 h-4 text-[#FFE500] shrink-0" />
                       )}
-                      <span className="text-xs sm:text-sm font-extrabold tracking-tight tabular-nums">
+                      <span className="text-xs sm:text-sm font-black tracking-tight tabular-nums">
                         {onlinePaid
-                          ? 'PAID ONLINE (₹0 to collect)'
+                          ? 'PREPAID — DO NOT COLLECT CASH'
                           : isDelivered
-                          ? `COD ${formatINR(totalAmt)} Collected`
-                          : `COD — ${formatINR(totalAmt)} to collect`}
+                          ? `COD ${formatINR(totalAmt)} COLLECTED (${order.codCollectionMode || 'Cash'})`
+                          : `COLLECT CASH: ${formatINR(totalAmt)}`}
                       </span>
                     </div>
                     <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase ${
-                        onlinePaid ? 'bg-emerald-600 text-white' : 'bg-amber-600 text-white'
+                      className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded shrink-0 ${
+                        onlinePaid
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-[#FFE500] text-slate-950'
                       }`}
                     >
-                      {onlinePaid ? 'PAID' : 'COD'}
+                      {onlinePaid ? 'PREPAID · ₹0' : 'COD'}
                     </span>
                   </div>
 
-                  {/* Customer & Address Details */}
-                  <div className="p-4 space-y-3">
+                  {/* Main Route & Customer Details */}
+                  <div className="p-4 space-y-3.5">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
-                        <p className="text-xs font-semibold text-gray-500 uppercase">Customer</p>
-                        <p className="text-base font-bold text-gray-900">{order.name}</p>
-                        <p className="text-xs text-gray-600 mt-0.5 font-medium">{order.phone}</p>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          Recipient
+                        </p>
+                        <p className="text-base font-extrabold text-slate-900 leading-snug">
+                          {order.name}
+                        </p>
+                        <p className="text-xs font-mono font-semibold text-slate-600 mt-0.5">
+                          {order.phone} · {totalUnits} item{totalUnits === 1 ? '' : 's'}
+                        </p>
                       </div>
                       {pincode && (
-                        <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold shrink-0 tabular-nums">
-                          PIN: {pincode}
+                        <span className="px-2.5 py-1 rounded-md border border-slate-300 bg-slate-50 text-slate-900 text-xs font-mono font-extrabold shrink-0 tabular-nums">
+                          PIN {pincode}
                         </span>
                       )}
                     </div>
 
-                    <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/70 flex items-start gap-2.5">
-                      <MapPin className="w-4 h-4 text-[#2874F0] shrink-0 mt-0.5" />
-                      <p className="text-xs sm:text-sm text-gray-800 leading-relaxed">
+                    {/* Full Delivery Address */}
+                    <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 flex items-start gap-2.5">
+                      <MapPin className="w-4 h-4 text-slate-700 shrink-0 mt-0.5" />
+                      <p className="text-xs sm:text-sm text-slate-900 font-medium leading-relaxed">
                         {order.address}
                       </p>
                     </div>
 
-                    {/* Items summary */}
-                    <div className="text-xs text-gray-600 flex flex-wrap gap-1.5">
-                      {order.items.map((it) => (
-                        <span
-                          key={`${order.id}_${it.id}`}
-                          className="px-2 py-1 rounded bg-gray-100 text-gray-700 font-medium"
-                        >
-                          {it.product_name} × {it.quantity}
-                        </span>
-                      ))}
-                    </div>
+                    {/* Compact Manifest Line */}
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      <span className="font-bold text-slate-800">Manifest: </span>
+                      {order.items
+                        .map(
+                          (it) =>
+                            `${it.product_name}${it.selectedVariant ? ` (${it.selectedVariant})` : ''} ×${it.quantity}`
+                        )
+                        .join(' · ')}
+                    </p>
 
-                    {/* Live GPS Status Banner when Out for Delivery */}
+                    {/* Failed Attempts Audit Strip (if any logged) */}
+                    {latestAttempt && !isDelivered && (
+                      <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 flex items-start gap-2 text-xs text-rose-900">
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <p className="font-extrabold">
+                            Attempt #{latestAttempt.attemptNumber} Failed: {latestAttempt.reason}
+                          </p>
+                          <p className="text-[11px] text-rose-700 mt-0.5">
+                            {new Date(latestAttempt.attemptedAt).toLocaleString('en-IN', {
+                              day: 'numeric',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                            {latestAttempt.note ? ` · ${latestAttempt.note}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Stage 1 Banner: Awaiting Hub Pickup Scan */}
+                    {isAwaitingHubPickup && (
+                      <div className="rounded-lg bg-amber-50 border border-amber-300 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-amber-950">
+                        <ScanLine className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="font-extrabold">Stage 1: Hub Pickup Verification Required</p>
+                          <p className="text-[11px] text-amber-900 mt-0.5">
+                            Scan the printed shipping label QR ({parcelCode}) at Bawana Hub before dispatching on route.
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Stage 2 Live GPS Control when Out for Delivery */}
                     {isOutForDelivery && (
-                      <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs text-blue-900">
+                      <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs text-slate-800">
                           <LocateFixed className="w-4 h-4 text-[#2874F0] shrink-0" />
                           <div>
-                            <p className="font-bold">
+                            <p className="font-bold text-slate-900">
                               {hasLiveGps
-                                ? 'Live GPS Sharing Active'
-                                : 'GPS Coordinates Not Captured Yet'}
+                                ? 'Route GPS Tracking Active'
+                                : 'Tap to Share Live Route GPS'}
                             </p>
                             {hasLiveGps && (
-                              <p className="text-[10px] text-blue-700 tabular-nums">
+                              <p className="text-[10px] font-mono text-slate-500 tabular-nums">
                                 {order.riderLiveLat?.toFixed(5)}, {order.riderLiveLng?.toFixed(5)}
                                 {order.riderLocationUpdatedAt
-                                  ? ` • Updated ${new Date(order.riderLocationUpdatedAt).toLocaleTimeString('en-IN', {
+                                  ? ` · ${new Date(order.riderLocationUpdatedAt).toLocaleTimeString('en-IN', {
                                       hour: '2-digit',
                                       minute: '2-digit',
                                     })}`
@@ -1788,77 +1992,87 @@ export const RiderView: React.FC<RiderViewProps> = ({
                           type="button"
                           onClick={() => handleRefreshLiveGps(order)}
                           disabled={gpsBusyOrderId === order.id}
-                          className="px-3 py-1.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-[11px] font-bold flex items-center gap-1.5 transition disabled:opacity-60"
+                          className="h-9 px-3 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-900 text-[11px] font-bold flex items-center gap-1.5 transition disabled:opacity-60"
                         >
                           <RefreshCw
                             className={`w-3.5 h-3.5 ${gpsBusyOrderId === order.id ? 'animate-spin' : ''}`}
                           />
-                          {gpsBusyOrderId === order.id ? 'Updating...' : 'Update Live GPS'}
+                          {gpsBusyOrderId === order.id ? 'Updating...' : 'Refresh GPS'}
                         </button>
                       </div>
                     )}
 
-                    {/* Call Customer + Navigate on Google Maps (Turn-by-Turn Directions) */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                      <a
-                        href={`tel:${cleanPhone}`}
-                        className="py-2.5 px-3 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition"
-                      >
-                        <Phone className="w-4 h-4" />
-                        Call Customer
-                      </a>
-                      <a
-                        href={mapsDirUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="py-2.5 px-3 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#2874F0] font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition"
-                      >
-                        <Navigation className="w-4 h-4" />
-                        Navigate on Google Maps
-                      </a>
-                    </div>
+                    {/* Direct Route Actions: Navigate (Google Maps) + Call Customer */}
+                    {!isDelivered && (
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <a
+                          href={mapsDirUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="h-11 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition"
+                        >
+                          <Navigation className="w-4 h-4 text-[#2874F0]" />
+                          <span className="truncate">Navigate (Google Maps)</span>
+                        </a>
+                        <a
+                          href={`tel:${cleanPhone}`}
+                          className="h-11 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition"
+                        >
+                          <Phone className="w-4 h-4 text-emerald-700" />
+                          <span>Call Customer</span>
+                        </a>
+                      </div>
+                    )}
 
-                    {/* Status Update Action Buttons */}
-                    {!isDelivered ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-gray-100">
+                    {/* Primary Stage Action Bar */}
+                    {isAwaitingHubPickup ? (
+                      <div className="pt-2 border-t border-slate-200">
                         <button
                           type="button"
-                          disabled={isOutForDelivery || busyOrderId === order.id}
-                          onClick={() => handleMarkOutForDelivery(order)}
-                          className={`py-2.5 px-4 rounded-xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition ${
-                            isOutForDelivery
-                              ? 'bg-orange-100 text-orange-700 cursor-default'
-                              : 'bg-[#2874F0] hover:bg-[#1e60d5] text-white shadow-xs'
-                          }`}
+                          disabled={busyOrderId === order.id}
+                          onClick={() => setPickupScanOrder(order)}
+                          className="w-full h-12 px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 transition disabled:opacity-60"
                         >
-                          <LocateFixed className="w-4 h-4" />
-                          {busyOrderId === order.id
-                            ? 'Capturing GPS...'
-                            : isOutForDelivery
-                            ? 'Out for Delivery ✓'
-                            : 'Out for Delivery (Share GPS)'}
+                          <QrCode className="w-4 h-4 text-[#FFE500]" />
+                          <span>
+                            {busyOrderId === order.id
+                              ? 'Updating Hub Pickup...'
+                              : 'Scan Parcel QR to Pick Up'}
+                          </span>
+                        </button>
+                      </div>
+                    ) : isOutForDelivery ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200">
+                        <button
+                          type="button"
+                          onClick={() => openDoorstepVerification(order)}
+                          className="h-12 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 transition"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>Complete Delivery</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => openOtpModal(order)}
-                          className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-xs transition"
+                          onClick={() => openFailedAttemptModal(order)}
+                          className="h-12 px-4 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 font-extrabold text-sm flex items-center justify-center gap-2 transition"
                         >
-                          <KeyRound className="w-4 h-4" />
-                          Mark Delivered (4-Digit OTP)
+                          <AlertTriangle className="w-4 h-4" />
+                          <span>Mark Attempt Failed</span>
                         </button>
                       </div>
                     ) : (
-                      <div className="pt-2 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="pt-2.5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="flex items-center gap-1.5 text-emerald-700 font-bold">
                           <BadgeCheck className="w-4 h-4 text-emerald-600" />
-                          OTP Verified &amp; Delivered
+                          Verified &amp; Delivered
+                          {order.codCollectionMode ? ` (${order.codCollectionMode})` : ''}
                         </span>
                         <div className="flex items-center gap-3">
-                          <span className="font-extrabold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded tabular-nums">
-                            Earned +{formatINR(orderPayout)}
+                          <span className="font-extrabold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded tabular-nums">
+                            +{formatINR(orderPayout)}
                           </span>
                           {order.deliveredAt && (
-                            <span className="text-gray-500">
+                            <span className="text-slate-500 tabular-nums">
                               {new Date(order.deliveredAt).toLocaleDateString('en-IN', {
                                 day: 'numeric',
                                 month: 'short',
@@ -1871,105 +2085,467 @@ export const RiderView: React.FC<RiderViewProps> = ({
                       </div>
                     )}
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>
         )}
       </main>
 
-      {/* 4-Digit Delivery OTP & COD Cash Confirmation Modal */}
-      {otpModalOrder && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden">
-            <div className="bg-[#0F172A] px-5 py-4 text-white flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <KeyRound className="w-5 h-5 text-[#FFE500]" />
-                <h3 className="font-bold text-sm">Verify 4-Digit Delivery OTP</h3>
+      {/* Stage 1 Modal: Hub Pickup QR Scanner */}
+      <ParcelQrScannerModal
+        order={pickupScanOrder}
+        stage="hub_pickup"
+        onVerified={(scannedCode) => {
+          if (pickupScanOrder) {
+            void handleHubPickupVerified(pickupScanOrder, scannedCode);
+          }
+        }}
+        onClose={() => setPickupScanOrder(null)}
+      />
+
+      {/* Stage 3 Step A Nested Scanner: Doorstep Parcel QR Scanner */}
+      <ParcelQrScannerModal
+        order={doorstepScannerOpen ? otpModalOrder : null}
+        stage="doorstep_verify"
+        onVerified={handleDoorstepParcelVerified}
+        onClose={() => setDoorstepScannerOpen(false)}
+      />
+
+      {/* Stage 3: Strict 3-Step Doorstep Verification Sheet (Scan -> Payment -> 4-Digit OTP) */}
+      {otpModalOrder && !doorstepScannerOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Doorstep Delivery Verification"
+        >
+          <div className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden border border-slate-200 max-h-[92vh] flex flex-col">
+            {/* Sheet Header */}
+            <div className="bg-[#0F172A] px-4 py-3.5 text-white flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <p className="text-[10px] font-mono font-bold text-[#FFE500] uppercase tracking-wider">
+                  {getOrderParcelCode(otpModalOrder)}
+                </p>
+                <h3 className="font-extrabold text-sm leading-tight truncate">
+                  Doorstep Delivery Verification
+                </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setOtpModalOrder(null)}
-                className="p-1 rounded-lg hover:bg-white/10 text-white/80"
+                aria-label="Close verification sheet"
+                className="w-9 h-9 rounded-lg hover:bg-white/10 text-slate-300 flex items-center justify-center shrink-0"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleVerifyDeliveryOtp} className="p-5 space-y-4">
-              <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 text-xs space-y-1">
-                <p className="font-bold text-gray-900">
-                  Order #{otpModalOrder.id} — {otpModalOrder.name}
-                </p>
-                <p
-                  className={`font-extrabold tabular-nums ${
-                    isOtpModalCod ? 'text-amber-700' : 'text-emerald-700'
+            {/* 3-Step Progress Indicator */}
+            <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50 text-[11px] font-extrabold shrink-0">
+              <div
+                className={`py-2.5 px-2 text-center border-b-2 ${
+                  doorstepStep === 1
+                    ? 'border-[#2874F0] text-[#2874F0] bg-white'
+                    : doorstepScannedAt
+                    ? 'border-emerald-600 text-emerald-700'
+                    : 'border-transparent text-slate-400'
+                }`}
+              >
+                {doorstepScannedAt ? '✓ 1. Parcel QR' : '1. Parcel QR'}
+              </div>
+              <div
+                className={`py-2.5 px-2 text-center border-b-2 ${
+                  doorstepStep === 2
+                    ? 'border-[#2874F0] text-[#2874F0] bg-white'
+                    : doorstepStep > 2
+                    ? 'border-emerald-600 text-emerald-700'
+                    : 'border-transparent text-slate-400'
+                }`}
+              >
+                {doorstepStep > 2 ? '✓ 2. Payment' : '2. Payment'}
+              </div>
+              <div
+                className={`py-2.5 px-2 text-center border-b-2 ${
+                  doorstepStep === 3
+                    ? 'border-[#2874F0] text-[#2874F0] bg-white'
+                    : 'border-transparent text-slate-400'
+                }`}
+              >
+                3. 4-Digit OTP
+              </div>
+            </div>
+
+            {/* Sheet Content */}
+            <div className="p-4 sm:p-5 space-y-4 overflow-y-auto">
+              {/* Recipient Summary Strip */}
+              <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <p className="font-extrabold text-slate-900 truncate">{otpModalOrder.name}</p>
+                  <p className="text-[11px] text-slate-500 font-mono">{otpModalOrder.phone}</p>
+                </div>
+                <span
+                  className={`font-black text-xs px-2.5 py-1 rounded tabular-nums shrink-0 ${
+                    isOtpModalCod
+                      ? 'bg-slate-900 text-[#FFE500]'
+                      : 'bg-emerald-100 text-emerald-900'
                   }`}
                 >
-                  {isOtpModalCod
-                    ? `Collect COD Cash: ${formatINR(otpModalTotal)}`
-                    : 'PAID ONLINE (Collect ₹0)'}
-                </p>
+                  {isOtpModalCod ? `COD ${formatINR(otpModalTotal)}` : 'PREPAID · ₹0'}
+                </span>
               </div>
 
-              {isOtpModalCod && (
-                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-amber-300 bg-amber-50 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={codCashConfirmed}
-                    onChange={(e) => {
-                      setOtpError('');
-                      setCodCashConfirmed(e.target.checked);
-                    }}
-                    className="mt-0.5 w-4 h-4 accent-amber-600 rounded shrink-0"
-                  />
-                  <span className="text-xs font-bold text-amber-950 leading-snug">
-                    I confirm I have collected{' '}
-                    <span className="underline tabular-nums">{formatINR(otpModalTotal)}</span> in
-                    cash (COD) from the customer.
-                  </span>
-                </label>
+              {/* STEP A: Re-Scan Parcel QR at Doorstep */}
+              {doorstepStep === 1 && (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
+                    <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                      Step A — Verify Physical Parcel
+                    </p>
+                    <p className="text-sm font-bold text-slate-900">
+                      Scan the QR code on the parcel label before handing it to {otpModalOrder.name}.
+                    </p>
+                    <p className="text-xs text-slate-600">
+                      Expected Parcel Code:{' '}
+                      <span className="font-mono font-extrabold text-slate-900">
+                        {getOrderParcelCode(otpModalOrder)}
+                      </span>
+                    </p>
+                  </div>
+
+                  {doorstepScannedAt ? (
+                    <div className="rounded-xl bg-emerald-50 border border-emerald-300 p-3.5 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold text-emerald-900">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>Parcel QR Matched at Doorstep</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setDoorstepStep(2)}
+                        className="h-9 px-3 rounded-lg bg-emerald-700 text-white text-xs font-extrabold"
+                      >
+                        Next Step
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setDoorstepScannerOpen(true)}
+                      className="w-full h-12 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 transition"
+                    >
+                      <QrCode className="w-4 h-4 text-[#FFE500]" />
+                      <span>Scan Parcel QR at Doorstep</span>
+                    </button>
+                  )}
+                </div>
               )}
 
+              {/* STEP B: Payment Collection Confirmation (Cash or Store UPI QR) */}
+              {doorstepStep === 2 && (
+                <div className="space-y-4">
+                  <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                    Step B — Payment Verification
+                  </p>
+
+                  {!isOtpModalCod ? (
+                    <div className="rounded-xl bg-emerald-50 border border-emerald-300 p-4 space-y-1.5">
+                      <p className="text-sm font-black text-emerald-950">
+                        PREPAID — DO NOT COLLECT CASH
+                      </p>
+                      <p className="text-xs text-emerald-800">
+                        This order is already paid online (₹0 to collect). Proceed directly to 4-digit customer OTP verification.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCodCollectionMode('Cash');
+                            setCodCashConfirmed(false);
+                            setOtpError('');
+                          }}
+                          className={`h-11 rounded-lg border text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
+                            codCollectionMode === 'Cash'
+                              ? 'bg-slate-900 border-slate-900 text-white'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Banknote className="w-4 h-4" />
+                          <span>Cash Collected</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCodCollectionMode('UPI');
+                            setCodCashConfirmed(false);
+                            setOtpError('');
+                          }}
+                          className={`h-11 rounded-lg border text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
+                            codCollectionMode === 'UPI'
+                              ? 'bg-[#2874F0] border-[#2874F0] text-white'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Smartphone className="w-4 h-4" />
+                          <span>Pay via Store UPI QR</span>
+                        </button>
+                      </div>
+
+                      {codCollectionMode === 'UPI' && (
+                        <div className="rounded-xl border border-slate-300 bg-slate-50 p-4 flex flex-col items-center text-center space-y-2">
+                          <p className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                            {resolvedStoreSettings.storeName || 'Smart Basket'} — Store UPI QR
+                          </p>
+                          {storeUpiQrUrl ? (
+                            <img
+                              src={storeUpiQrUrl}
+                              alt="Store UPI Payment QR Code"
+                              className="w-44 h-44 rounded-lg border border-slate-300 bg-white p-1.5"
+                            />
+                          ) : (
+                            <div className="w-44 h-44 rounded-lg border border-dashed border-slate-300 bg-white flex items-center justify-center text-xs text-slate-500">
+                              Generating UPI QR...
+                            </div>
+                          )}
+                          <p className="text-base font-black text-slate-900 tabular-nums">
+                            Amount: {formatINR(otpModalTotal)}
+                          </p>
+                          <p className="text-[11px] text-slate-600">
+                            Ask customer to scan with GPay / PhonePe / Paytm &amp; verify payment confirmation screen.
+                          </p>
+                        </div>
+                      )}
+
+                      <label className="flex items-start gap-2.5 p-3.5 rounded-xl border border-slate-300 bg-white cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={codCashConfirmed}
+                          onChange={(e) => {
+                            setOtpError('');
+                            setCodCashConfirmed(e.target.checked);
+                          }}
+                          className="mt-0.5 w-4 h-4 accent-emerald-700 rounded shrink-0"
+                        />
+                        <span className="text-xs font-bold text-slate-900 leading-snug">
+                          {codCollectionMode === 'UPI'
+                            ? `I have verified ${formatINR(otpModalTotal)} received digitally via Smart Basket Store UPI QR.`
+                            : `I confirm I have collected ${formatINR(otpModalTotal)} in cash (COD) from the customer.`}
+                        </span>
+                      </label>
+                    </div>
+                  )}
+
+                  <div className="flex gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setDoorstepStep(1)}
+                      className="h-11 px-4 rounded-xl border border-slate-300 text-slate-700 font-bold text-xs"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isOtpModalCod && !codCashConfirmed}
+                      onClick={() => {
+                        setOtpError('');
+                        setDoorstepStep(3);
+                      }}
+                      className="flex-1 h-11 rounded-xl bg-[#2874F0] hover:bg-[#1e60d5] text-white font-extrabold text-xs disabled:opacity-50 transition"
+                    >
+                      Proceed to 4-Digit OTP
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* STEP C: Customer 4-Digit Delivery OTP (Max 3 Attempts + Resend/Show Alert) */}
+              {doorstepStep === 3 && (
+                <form onSubmit={handleVerifyDeliveryOtp} className="space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                      Step C — 4-Digit Delivery OTP
+                    </p>
+                    <span
+                      className={`text-[11px] font-extrabold tabular-nums ${
+                        otpAttemptsUsed >= 3
+                          ? 'text-rose-700'
+                          : otpAttemptsUsed > 0
+                          ? 'text-amber-700'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      Attempts: {otpAttemptsUsed}/3
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      Ask customer for the 4-digit OTP shown in their My Orders screen
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      autoFocus
+                      required
+                      disabled={otpAttemptsUsed >= 3}
+                      value={otpInput}
+                      onChange={(e) => {
+                        setOtpError('');
+                        setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                      }}
+                      placeholder="• • • •"
+                      className="w-full text-center tracking-[0.6em] font-black text-2xl py-3 rounded-xl border-2 border-slate-300 focus:border-[#2874F0] outline-none tabular-nums disabled:bg-slate-100"
+                    />
+                  </div>
+
+                  {/* Resend / Show OTP Alert Trigger */}
+                  <button
+                    type="button"
+                    disabled={sendingOtpAlert}
+                    onClick={handleTriggerOtpAlert}
+                    className="w-full h-10 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#2874F0] text-xs font-extrabold flex items-center justify-center gap-1.5 transition disabled:opacity-60"
+                  >
+                    <BellRing className="w-3.5 h-3.5" />
+                    <span>
+                      {sendingOtpAlert
+                        ? 'Sending OTP Alert to Customer...'
+                        : 'Resend / Show OTP Alert to Customer'}
+                    </span>
+                  </button>
+
+                  {otpAlertSentBanner && (
+                    <p className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                      {otpAlertSentBanner}
+                    </p>
+                  )}
+
+                  {otpError && (
+                    <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                      {otpError}
+                    </p>
+                  )}
+
+                  <div className="flex gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setDoorstepStep(2)}
+                      className="h-11 px-4 rounded-xl border border-slate-300 text-slate-700 font-bold text-xs"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={
+                        verifyingOtp ||
+                        otpInput.length !== 4 ||
+                        otpAttemptsUsed >= 3 ||
+                        (isOtpModalCod && !codCashConfirmed)
+                      }
+                      className="flex-1 h-11 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold text-xs disabled:opacity-50 transition"
+                    >
+                      {verifyingOtp ? 'Completing Delivery...' : 'Verify OTP & Complete Delivery'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Stage 4: Failed Delivery / RTO Attempt Modal */}
+      {failedAttemptOrder && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mark Delivery Attempt Failed"
+        >
+          <div className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden border border-slate-200">
+            <div className="bg-rose-950 px-4 py-3.5 text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="font-extrabold text-sm leading-tight">
+                    Mark Delivery Attempt Failed / RTO
+                  </h3>
+                  <p className="text-[11px] font-mono text-rose-200 truncate">
+                    {getOrderParcelCode(failedAttemptOrder)} · {failedAttemptOrder.name}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFailedAttemptOrder(null)}
+                aria-label="Close failed attempt modal"
+                className="w-9 h-9 rounded-lg hover:bg-white/10 text-rose-200 flex items-center justify-center shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitFailedAttempt} className="p-4 sm:p-5 space-y-4">
               <div>
-                <label className="block text-xs font-bold text-gray-700 mb-1.5">
-                  Ask customer for their 4-digit Delivery OTP
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600 mb-2">
+                  Select Courier Exception Reason
+                </p>
+                <div className="space-y-2">
+                  {FAILED_DELIVERY_REASONS.map((reason) => {
+                    const selected = failedReason === reason;
+                    return (
+                      <label
+                        key={reason}
+                        className={`flex items-center gap-3 px-3.5 py-3 rounded-xl border cursor-pointer transition ${
+                          selected
+                            ? 'border-rose-600 bg-rose-50 text-rose-950'
+                            : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="failedDeliveryReason"
+                          value={reason}
+                          checked={selected}
+                          onChange={() => setFailedReason(reason)}
+                          className="w-4 h-4 accent-rose-600 shrink-0"
+                        />
+                        <span className="text-sm font-bold">{reason}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Field Note (Optional)
                 </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={4}
-                  autoFocus
-                  required
-                  value={otpInput}
-                  onChange={(e) => {
-                    setOtpError('');
-                    setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 4));
-                  }}
-                  placeholder="• • • •"
-                  className="w-full text-center tracking-[0.6em] font-extrabold text-2xl py-3 rounded-xl border-2 border-gray-300 focus:border-[#2874F0] outline-none tabular-nums"
+                <textarea
+                  rows={2}
+                  value={failedNote}
+                  onChange={(e) => setFailedNote(e.target.value)}
+                  placeholder="e.g., Called twice, phone switched off. Will re-attempt tomorrow morning."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm focus:border-rose-500 focus:ring-2 focus:ring-rose-100 outline-none resize-none"
                 />
-                {otpError && (
-                  <p className="text-xs font-semibold text-red-600 mt-2">{otpError}</p>
-                )}
               </div>
 
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setOtpModalOrder(null)}
-                  className="flex-1 py-2.5 rounded-xl border border-gray-300 text-gray-700 font-bold text-xs"
+                  onClick={() => setFailedAttemptOrder(null)}
+                  className="flex-1 h-11 rounded-xl border border-slate-300 text-slate-700 font-bold text-xs"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={
-                    verifyingOtp || otpInput.length !== 4 || (isOtpModalCod && !codCashConfirmed)
-                  }
-                  className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs disabled:opacity-50 transition"
+                  disabled={submittingFailedAttempt}
+                  className="flex-1 h-11 rounded-xl bg-rose-700 hover:bg-rose-800 text-white font-extrabold text-xs disabled:opacity-60 transition"
                 >
-                  {verifyingOtp ? 'Verifying...' : 'Confirm Delivery'}
+                  {submittingFailedAttempt ? 'Logging Attempt...' : 'Log Failed Attempt'}
                 </button>
               </div>
             </form>

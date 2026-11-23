@@ -68,6 +68,10 @@ service cloud.firestore {
         request.resource.data.status == resource.data.status
       );
       allow delete: if isVerifiedAdmin();
+
+      match /wishlist/{itemId} {
+        allow read, write: if isOwner(userId) || isVerifiedAdmin();
+      }
     }
 
     // ==================== USER CARTS, WISHLISTS & ADDRESSES ====================

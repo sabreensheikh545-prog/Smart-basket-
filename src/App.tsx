@@ -148,6 +148,8 @@ import {
 import {
   AppLanguage,
   AppTheme,
+  getLocalizedAddressLabel,
+  getLocalizedCategoryName,
   getLocalizedOrderStatus,
   getStoredLanguage,
   getStoredTheme,
@@ -163,7 +165,7 @@ const ONBOARDED_STORAGE_KEY = 'smart_basket_onboarded';
 const DEFAULT_DELIVERY_PINCODE = '110039';
 const DEFAULT_DELIVERY_LABEL = 'Bawana, Delhi - 110039';
 
-type UserPage = 'home' | 'categories' | 'shop' | 'detail' | 'cart' | 'checkout' | 'order_confirmed' | 'orders' | 'order_detail' | 'profile' | 'login';
+type UserPage = 'home' | 'categories' | 'shop' | 'detail' | 'wishlist' | 'cart' | 'checkout' | 'order_confirmed' | 'orders' | 'order_detail' | 'profile' | 'login';
 
 const HOME_CATEGORY_STRIP_ITEMS: {
   key: string;
@@ -283,6 +285,7 @@ export default function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [liveChatOpen, setLiveChatOpen] = useState<boolean>(false);
   const [aiAssistantOpen, setAiAssistantOpen] = useState<boolean>(false);
+  const [helpSheetOpen, setHelpSheetOpen] = useState<boolean>(false);
   const [twoFactorPrompt, setTwoFactorPrompt] = useState<{
     title: string;
     subtitle?: string;
@@ -393,9 +396,13 @@ export default function App() {
     Boolean(auth.currentUser || currentUser)
   );
 
-  // Cart, Saved for Later, Delivery Rules, Real Promo Codes, Multiple Saved Addresses, Verified Reviews, Q&A & Support
+  // Cart, Saved for Later, Abandoned Cart Reminder, Delivery Rules, Real Promo Codes, Multiple Saved Addresses, Verified Reviews, Q&A & Support
   const [cart, setCart] = useState<CartEntry[]>([]);
   const [savedForLater, setSavedForLater] = useState<CartEntry[]>(() => getSavedForLaterLocal());
+  const [showAbandonedCartBanner, setShowAbandonedCartBanner] = useState(false);
+  const [abandonedCartDismissed, setAbandonedCartDismissed] = useState(false);
+  const cartSessionHydratedRef = useRef(false);
+  const previousPageRef = useRef<UserPage>('home');
   const [cartTab, setCartTab] = useState<'smart-basket' | 'grocery'>('smart-basket');
   const [discountsExpanded, setDiscountsExpanded] = useState(true);
   const [deliverySettings, setDeliverySettings] = useState<DeliverySettings>(() =>
@@ -464,7 +471,7 @@ export default function App() {
     if (!saved) return '';
     return formatSavedAddressLine(saved);
   });
-  const [paymentMethod, setPaymentMethod] = useState<'Online Payment' | 'Cash on Delivery'>('Online Payment');
+  const [paymentMethod, setPaymentMethod] = useState<'UPI' | 'Card / NetBanking' | 'Cash on Delivery'>('UPI');
   
   // Orders View, Order Details, Cancel & 7-Day Return Request Modals
   const [orderTab, setOrderTab] = useState<'active' | 'history'>('active');
@@ -545,11 +552,22 @@ export default function App() {
     setCurrentUser(data.currentUser);
   }, []);
 
+  const canAccessAdminPortal = useMemo(() => {
+    const uid = (currentUser?.uid || auth.currentUser?.uid || '').trim();
+    const normalizedEmail = (currentUser?.email || auth.currentUser?.email || '')
+      .trim()
+      .toLowerCase();
+    if (!uid && !normalizedEmail) return false;
+    if (normalizedEmail === PRIMARY_STORE_OWNER_EMAIL) return true;
+    return Boolean(isVerifiedAdmin && verifiedAdminRecord?.active !== false);
+  }, [currentUser?.uid, currentUser?.email, isVerifiedAdmin, verifiedAdminRecord]);
+
   const requestAdminAccess = useCallback(() => {
+    if (!canAccessAdminPortal) return;
     setSidebarOpen(false);
     setMode('admin');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  }, [canAccessAdminPortal]);
 
   const loadBootstrap = useCallback(() => {
     const data = getBootstrapData();
@@ -559,12 +577,24 @@ export default function App() {
     setOrders([]);
     setUsers(data.users);
     setCart(data.cart);
+    if (data.cart.length > 0) {
+      setShowAbandonedCartBanner(true);
+    }
     setCurrentUser(data.currentUser);
   }, []);
 
   useEffect(() => {
     loadBootstrap();
   }, [loadBootstrap]);
+
+  // Show abandoned cart reminder when returning to Home after leaving cart/checkout without completing purchase
+  useEffect(() => {
+    const prev = previousPageRef.current;
+    if (page === 'home' && (prev === 'cart' || prev === 'checkout') && cart.length > 0) {
+      setShowAbandonedCartBanner(true);
+    }
+    previousPageRef.current = page;
+  }, [page, cart.length]);
 
   // Real-time Firestore sync for categories, products, sellers, delivery, banner, store settings, promos, reviews & Q&A
   useEffect(() => {
@@ -638,6 +668,12 @@ export default function App() {
       ({ cart: syncedCart, savedForLater: syncedSaved }) => {
         setCart(syncedCart);
         setSavedForLater(syncedSaved);
+        if (syncedCart.length === 0) {
+          setShowAbandonedCartBanner(false);
+        } else if (!cartSessionHydratedRef.current) {
+          setShowAbandonedCartBanner(true);
+        }
+        cartSessionHydratedRef.current = true;
       }
     );
     const unsubWishlist = subscribeUserWishlistFirestore(activeCustomerUid || undefined, (ids) => {
@@ -945,15 +981,16 @@ export default function App() {
 
   // Home Screen category filtering (strictly real Firestore products)
   const homeActiveCategoryLabel = useMemo(() => {
-    if (homeCategoryKey === 'all') return 'All';
-    const builtIn = HOME_CATEGORY_STRIP_ITEMS.find((t) => t.key === homeCategoryKey);
-    if (builtIn) return builtIn.label;
+    if (homeCategoryKey === 'all') return getLocalizedCategoryName('All', lang);
+    const builtIn = HOME_CATEGORY_STRIP_ITEMS.find((item) => item.key === homeCategoryKey);
+    if (builtIn) return getLocalizedCategoryName(builtIn.label, lang);
     if (homeCategoryKey.startsWith('cat-')) {
       const catId = Number(homeCategoryKey.replace('cat-', ''));
-      return categories.find((c) => c.id === catId)?.name || 'Category';
+      const raw = categories.find((c) => c.id === catId)?.name || 'Category';
+      return getLocalizedCategoryName(raw, lang);
     }
-    return 'All';
-  }, [homeCategoryKey, categories]);
+    return getLocalizedCategoryName('All', lang);
+  }, [homeCategoryKey, categories, lang]);
 
   const homeFilteredProducts = useMemo(() => {
     if (homeCategoryKey === 'all') return publicProducts;
@@ -1489,7 +1526,17 @@ export default function App() {
     setSavedForLater(nextSaved);
     setCart(nextCart);
     void saveUserCartFirestore(activeCustomerUid || undefined, nextCart, nextSaved);
-    showRiderToast(`${entry.product.name} saved for later.`, 'info');
+    if (!wishlistIds.includes(entry.product.id)) {
+      void toggleWishlistItemFirestore(activeCustomerUid || undefined, wishlistIds, entry.product.id).then(
+        (res) => setWishlistIds(res.ids)
+      );
+    }
+    showRiderToast(
+      lang === 'hi'
+        ? `${entry.product.name} विशलिस्ट और सेव्ड आइटम्स में जोड़ा गया।`
+        : `${entry.product.name} moved to Saved for Later & Wishlist.`,
+      'info'
+    );
   };
 
   const handleMoveSavedToCart = (entry: CartEntry) => {
@@ -1587,7 +1634,12 @@ export default function App() {
     [wishlistIds, publicProducts, products]
   );
 
-  const handleSubmitVerifiedReview = async (payload: { rating: number; title: string; comment: string }) => {
+  const handleSubmitVerifiedReview = async (payload: {
+    rating: number;
+    title: string;
+    comment: string;
+    photoUrl?: string;
+  }) => {
     if (!reviewModalTarget || !currentUser) return;
     showLoader('Publishing verified review...');
     const res = await submitProductReviewFirestore({
@@ -1597,6 +1649,7 @@ export default function App() {
       rating: payload.rating,
       title: payload.title,
       comment: payload.comment,
+      photoUrl: payload.photoUrl,
       existingReviews: allReviews,
     });
     hideLoader();
@@ -2301,6 +2354,8 @@ export default function App() {
             );
             return exists ? prev : [placedOrder, ...prev];
           });
+          setShowAbandonedCartBanner(false);
+          setAbandonedCartDismissed(false);
           setConfirmedOrder(placedOrder);
           setPage('order_confirmed');
           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2423,7 +2478,7 @@ export default function App() {
         display: {
           blocks: {
             upi: {
-              name: 'Pay via UPI ID / QR',
+              name: 'UPI (GPay / PhonePe / Paytm)',
               instruments: [
                 {
                   method: 'upi',
@@ -2431,8 +2486,15 @@ export default function App() {
                 },
               ],
             },
+            cardsAndBank: {
+              name: 'Cards & NetBanking',
+              instruments: [{ method: 'card' }, { method: 'netbanking' }],
+            },
           },
-          sequence: ['block.upi', 'block.card', 'block.netbanking', 'block.wallet'],
+          sequence:
+            paymentMethod === 'Card / NetBanking'
+              ? ['block.cardsAndBank', 'block.upi', 'block.wallet']
+              : ['block.upi', 'block.cardsAndBank', 'block.wallet'],
           preferences: { show_default_blocks: true },
         },
       },
@@ -2530,7 +2592,10 @@ export default function App() {
 
           hideLoader();
           await finalizeOrder({
-            methodLabel: `Online Paid (${paymentId})`,
+            methodLabel:
+              paymentMethod === 'UPI'
+                ? `Online Paid — UPI (${paymentId})`
+                : `Online Paid — Card/NetBanking (${paymentId})`,
             paymentStatus: 'PAID',
             paymentVerified: true,
             razorpayPaymentId: paymentId,
@@ -2761,7 +2826,7 @@ export default function App() {
           </div>
           {isOutOfStock && (
             <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-extrabold uppercase tracking-wide shadow-xs">
-              Out of Stock
+              {t(lang, 'outOfStock')}
             </span>
           )}
           <div className="absolute top-2.5 right-2.5 flex flex-col gap-1.5">
@@ -2785,7 +2850,7 @@ export default function App() {
                 toggleCompareProduct(prod);
               }}
               aria-label={isCompared ? 'Remove from Compare' : 'Compare product'}
-              title={isCompared ? 'Remove from Compare' : 'Compare'}
+              title={isCompared ? 'Remove from Compare' : t(lang, 'compare')}
               className={`w-8 h-8 rounded-full border shadow-xs flex items-center justify-center transition active:scale-90 ${
                 isCompared
                   ? 'bg-[#2874F0] border-[#2874F0] text-white'
@@ -2814,7 +2879,7 @@ export default function App() {
                 </span>
               </>
             ) : (
-              <span className="text-[11px] text-slate-400 font-medium">New Arrival</span>
+              <span className="text-[11px] text-slate-400 font-medium">{t(lang, 'newArrival')}</span>
             )}
           </div>
 
@@ -2829,7 +2894,7 @@ export default function App() {
             )}
             {discount > 0 && (
               <span className="text-[11px] sm:text-xs font-bold text-[#388E3C] tabular-nums">
-                {discount}% off
+                {discount}% {t(lang, 'offLabel')}
               </span>
             )}
           </div>
@@ -2838,16 +2903,18 @@ export default function App() {
             {isOutOfStock ? (
               <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-rose-600">
                 <i className="fa-solid fa-circle-xmark text-[10px]"></i>
-                <span>Out of Stock</span>
+                <span>{t(lang, 'outOfStock')}</span>
               </span>
             ) : isLowStock ? (
               <span className="text-[11px] font-extrabold text-rose-600">
-                Only {prod.stock} left
+                {lang === 'hi' ? `केवल ${prod.stock} बचे हैं` : `Only ${prod.stock} left`}
               </span>
             ) : (
               <span className={`text-[11px] font-semibold ${isFreeDelivery ? 'text-[#2E7D32]' : 'text-slate-600'}`}>
                 {isFreeDelivery
-                  ? 'Free Delivery'
+                  ? t(lang, 'freeDelivery')
+                  : lang === 'hi'
+                  ? `${formatINR(freeDeliveryThreshold)} से अधिक पर मुफ़्त डिलीवरी`
                   : `Free delivery above ${formatINR(freeDeliveryThreshold)}`}
               </span>
             )}
@@ -2954,11 +3021,11 @@ export default function App() {
         : '100%';
 
     const trackingSteps = [
-      { step: 1, label: 'Confirmed', icon: 'fa-check' },
-      { step: 2, label: 'Packed', icon: 'fa-box' },
-      { step: 3, label: 'Shipped', icon: 'fa-truck-fast' },
-      { step: 4, label: 'Out for Delivery', icon: 'fa-motorcycle' },
-      { step: 5, label: 'Delivered', icon: 'fa-house-circle-check' },
+      { step: 1, label: t(lang, 'stepConfirmed'), icon: 'fa-check' },
+      { step: 2, label: t(lang, 'stepPacked'), icon: 'fa-box' },
+      { step: 3, label: t(lang, 'stepShipped'), icon: 'fa-truck-fast' },
+      { step: 4, label: t(lang, 'stepOutForDelivery'), icon: 'fa-motorcycle' },
+      { step: 5, label: t(lang, 'stepDelivered'), icon: 'fa-house-circle-check' },
     ];
 
     return (
@@ -2982,7 +3049,9 @@ export default function App() {
           )}
           <div className="flex-1 min-w-0">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-mono font-semibold text-slate-500">Order #{ord.id}</span>
+              <span className="text-xs font-mono font-semibold text-slate-500">
+                {lang === 'hi' ? `ऑर्डर #${ord.id}` : `Order #${ord.id}`}
+              </span>
               <span
                 className={`text-xs font-bold inline-flex items-center gap-1 ${
                   isCancelled
@@ -3077,7 +3146,7 @@ export default function App() {
         ) : (
           <div className="px-4 py-2.5 border-t border-rose-100 bg-rose-50/70 text-xs font-semibold text-rose-700 flex items-center gap-2">
             <i className="fa-solid fa-circle-xmark"></i>
-            <span>This order was cancelled.</span>
+            <span>{t(lang, 'orderCancelledNote')}</span>
           </div>
         )}
 
@@ -3103,7 +3172,7 @@ export default function App() {
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[10px] font-extrabold uppercase tracking-wide text-slate-500">
-                            Delivery Partner
+                            {t(lang, 'deliveryPartnerLabel')}
                           </span>
                           {deliveryStage && (
                             <span
@@ -3134,7 +3203,7 @@ export default function App() {
                         className="px-3 py-1.5 rounded-lg bg-[#2E7D32] hover:bg-emerald-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-2xs transition shrink-0"
                       >
                         <i className="fa-solid fa-phone text-[11px]"></i>
-                        <span>Call Rider</span>
+                        <span>{t(lang, 'callRider')}</span>
                       </a>
                     )}
                   </div>
@@ -3145,10 +3214,10 @@ export default function App() {
                       <div className="flex items-center gap-2 text-xs">
                         <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
                         <div>
-                          <p className="font-extrabold text-emerald-900">Rider Live GPS Active</p>
+                          <p className="font-extrabold text-emerald-900">{t(lang, 'riderLiveGps')}</p>
                           {ord.riderLocationUpdatedAt && (
                             <p className="text-[10px] text-slate-500">
-                              Updated{' '}
+                              {lang === 'hi' ? 'अपडेट' : 'Updated'}{' '}
                               {new Date(ord.riderLocationUpdatedAt).toLocaleTimeString('en-IN', {
                                 hour: '2-digit',
                                 minute: '2-digit',
@@ -3164,7 +3233,7 @@ export default function App() {
                         className="px-3.5 py-2 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs transition shrink-0"
                       >
                         <i className="fa-solid fa-location-crosshairs"></i>
-                        <span>Track Rider Live on Map</span>
+                        <span>{t(lang, 'trackRiderLive')}</span>
                       </a>
                     </div>
                   )}
@@ -3177,10 +3246,10 @@ export default function App() {
               <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
-                    Delivery Verification OTP
+                    {t(lang, 'deliveryOtpTitle')}
                   </p>
                   <p className="text-[11px] text-amber-900">
-                    Share this 4-digit OTP with your delivery partner upon receiving your parcel.
+                    {t(lang, 'deliveryOtpHint')}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -3192,7 +3261,7 @@ export default function App() {
                     onClick={() => handleCopyDeliveryOtp(ord.id, ord.deliveryOtp || '')}
                     className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold transition"
                   >
-                    {copiedOtpOrderId === ord.id ? 'Copied ✓' : 'Copy'}
+                    {copiedOtpOrderId === ord.id ? `${t(lang, 'copied')} ✓` : t(lang, 'copy')}
                   </button>
                 </div>
               </div>
@@ -3306,7 +3375,7 @@ export default function App() {
               className="text-xs font-extrabold text-[#2874F0] hover:underline flex items-center gap-1"
             >
               <i className="fa-solid fa-route text-[11px]"></i>
-              <span>Track &amp; Details</span>
+              <span>{t(lang, 'trackAndDetails')}</span>
             </button>
             <button
               type="button"
@@ -3317,7 +3386,7 @@ export default function App() {
               }
               className="text-xs font-semibold text-slate-500 hover:text-slate-800 flex items-center gap-1"
             >
-              <span>Summary</span>
+              <span>{t(lang, 'summary')}</span>
               <i className={`fa-solid fa-chevron-down text-[9px] transition-transform ${isExpanded ? 'rotate-180' : ''}`}></i>
             </button>
             <button
@@ -3326,7 +3395,7 @@ export default function App() {
               className="text-xs font-bold text-slate-600 hover:text-[#2874F0] inline-flex items-center gap-1"
             >
               <i className="fa-solid fa-file-invoice text-[11px]"></i>
-              <span>{(storeSettings.gstin || '').trim() ? 'GST Invoice' : 'View / Print Invoice'}</span>
+              <span>{(storeSettings.gstin || '').trim() ? t(lang, 'gstInvoice') : t(lang, 'viewPrintInvoice')}</span>
             </button>
             <a
               href={whatsappShareUrl}
@@ -3335,7 +3404,7 @@ export default function App() {
               className="text-xs font-bold text-[#128C7E] hover:text-[#075E54] inline-flex items-center gap-1"
             >
               <i className="fa-brands fa-whatsapp text-sm"></i>
-              <span>WhatsApp Update</span>
+              <span>{t(lang, 'whatsappUpdate')}</span>
             </a>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -3346,7 +3415,7 @@ export default function App() {
                 className="px-3 py-1.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition inline-flex items-center gap-1.5"
               >
                 <i className="fa-solid fa-cart-plus text-[11px]"></i>
-                <span>Buy Again</span>
+                <span>{t(lang, 'buyAgain')}</span>
               </button>
             )}
             {canRequestReturn && (
@@ -3356,7 +3425,9 @@ export default function App() {
                 className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs font-extrabold hover:bg-amber-100 transition inline-flex items-center gap-1.5"
               >
                 <i className="fa-solid fa-rotate-left text-[11px]"></i>
-                <span>Return / Replace ({returnWin.daysLeft}d)</span>
+                <span>
+                  {t(lang, 'returnOrder')} ({returnWin.daysLeft}d)
+                </span>
               </button>
             )}
             {canCancel && (
@@ -3365,7 +3436,7 @@ export default function App() {
                 onClick={() => handleCancelOrder(ord)}
                 className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-rose-600 hover:bg-rose-50 transition"
               >
-                Cancel Order
+                {t(lang, 'cancelOrder')}
               </button>
             )}
           </div>
@@ -3376,7 +3447,11 @@ export default function App() {
           <div className="px-4 py-2.5 border-t border-emerald-100 bg-emerald-50/40 space-y-2">
             <p className="text-[11px] font-extrabold text-emerald-900 flex items-center gap-1.5">
               <i className="fa-solid fa-star text-amber-500"></i>
-              <span>Verified Purchase · Rate &amp; Review Delivered Items</span>
+              <span>
+                {lang === 'hi'
+                  ? 'सत्यापित खरीद · डिलीवर प्रोडक्ट्स को रेट और रिव्यू करें'
+                  : 'Verified Purchase · Rate & Review Delivered Items'}
+              </span>
             </p>
             <div className="space-y-1.5">
               {ord.items.map((it) => {
@@ -3495,6 +3570,7 @@ export default function App() {
           <RiderView
             rider={currentRider}
             initialView={riderInitialView}
+            storeSettings={storeSettings}
             onRiderAuthenticated={(r) => setCurrentRider(r)}
             onRiderLogout={() => {
               setCurrentRider(null);
@@ -3605,6 +3681,7 @@ export default function App() {
                 <SmartSearchBar
                   value={searchQuery}
                   variant="desktop"
+                  lang={lang}
                   products={publicProducts}
                   categories={categories}
                   onChange={(val) => {
@@ -3734,6 +3811,7 @@ export default function App() {
               <SmartSearchBar
                 value={searchQuery}
                 variant="mobile"
+                lang={lang}
                 products={publicProducts}
                 categories={categories}
                 onChange={(val) => {
@@ -3789,7 +3867,7 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <p className="text-sm font-semibold text-slate-800">Welcome, Guest</p>
+                  <p className="text-sm font-semibold text-slate-800">{t(lang, 'welcomeGuest')}</p>
                   <button
                     type="button"
                     onClick={() => {
@@ -3798,7 +3876,7 @@ export default function App() {
                     }}
                     className="inline-flex items-center gap-1.5 mt-1 text-xs font-bold text-[#2874F0]"
                   >
-                    <span>Login or Sign Up</span>
+                    <span>{t(lang, 'loginOrSignUp')}</span>
                     <i className="fa-solid fa-arrow-right text-[10px]"></i>
                   </button>
                 </>
@@ -3807,11 +3885,12 @@ export default function App() {
 
             <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
               {[
-                { id: 'home', label: 'Home', icon: 'fa-house' },
-                { id: 'categories', label: 'All Categories', icon: 'fa-table-cells-large' },
-                { id: 'cart', label: 'My Cart', icon: 'fa-cart-shopping' },
-                { id: 'orders', label: 'My Orders', icon: 'fa-box' },
-                { id: 'profile', label: 'My Account', icon: 'fa-user' },
+                { id: 'home', label: t(lang, 'home'), icon: 'fa-house', badge: 0 },
+                { id: 'categories', label: t(lang, 'allCategories'), icon: 'fa-table-cells-large', badge: 0 },
+                { id: 'wishlist', label: t(lang, 'myWishlist'), icon: 'fa-heart', badge: wishlistProducts.length },
+                { id: 'cart', label: t(lang, 'myCart'), icon: 'fa-cart-shopping', badge: cartCount },
+                { id: 'orders', label: t(lang, 'myOrders'), icon: 'fa-box', badge: 0 },
+                { id: 'profile', label: t(lang, 'myAccount'), icon: 'fa-user', badge: 0 },
               ].map((item) => (
                 <button
                   key={item.id}
@@ -3821,12 +3900,23 @@ export default function App() {
                     else setPage(item.id as UserPage);
                     setSidebarOpen(false);
                   }}
-                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium ${
+                  className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium ${
                     page === item.id ? 'bg-blue-50 text-[#2874F0] font-bold' : 'text-slate-700 hover:bg-slate-100'
                   }`}
                 >
-                  <i className={`fa-solid ${item.icon} w-5 text-center`}></i>
-                  <span>{item.label}</span>
+                  <span className="flex items-center gap-3 min-w-0">
+                    <i
+                      className={`fa-solid ${item.icon} w-5 text-center ${
+                        item.id === 'wishlist' ? 'text-[#E53935]' : ''
+                      }`}
+                    ></i>
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-extrabold tabular-nums shrink-0">
+                      {item.badge}
+                    </span>
+                  )}
                 </button>
               ))}
 
@@ -3840,7 +3930,7 @@ export default function App() {
                   className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-700 hover:bg-slate-100"
                 >
                   <i className="fa-solid fa-store w-5 text-center text-[#FB641B]"></i>
-                  <span>{currentUser?.isSeller ? 'Seller Hub' : 'Become a Seller'}</span>
+                  <span>{currentUser?.isSeller ? t(lang, 'sellerHub') : t(lang, 'becomeASeller')}</span>
                 </button>
 
                 <button
@@ -3849,7 +3939,11 @@ export default function App() {
                   className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-700 hover:bg-slate-100"
                 >
                   <i className="fa-solid fa-motorcycle w-5 text-center text-[#2874F0]"></i>
-                  <span>{currentRider ? `Rider Hub (${currentRider.riderId})` : 'Delivery Partner Login'}</span>
+                  <span>
+                    {currentRider
+                      ? `${lang === 'hi' ? 'राइडर हब' : 'Rider Hub'} (${currentRider.riderId})`
+                      : t(lang, 'deliveryPartner')}
+                  </span>
                 </button>
 
                 <button
@@ -3858,24 +3952,26 @@ export default function App() {
                   className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-700 hover:bg-emerald-50"
                 >
                   <i className="fa-solid fa-user-plus w-5 text-center text-[#2E7D32]"></i>
-                  <span>Join as Delivery Partner</span>
+                  <span>{t(lang, 'joinDeliveryPartner')}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={requestAdminAccess}
-                  className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-700 hover:bg-blue-50"
-                >
-                  <span className="flex items-center gap-3">
-                    <i className="fa-solid fa-shield-halved w-5 text-center text-[#2874F0]"></i>
-                    <span>Admin Portal</span>
-                  </span>
-                  {isVerifiedAdmin && (
-                    <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
-                      Verified
+                {canAccessAdminPortal && (
+                  <button
+                    type="button"
+                    onClick={requestAdminAccess}
+                    className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-700 hover:bg-blue-50"
+                  >
+                    <span className="flex items-center gap-3">
+                      <i className="fa-solid fa-shield-halved w-5 text-center text-[#2874F0]"></i>
+                      <span>{t(lang, 'adminPortal')}</span>
                     </span>
-                  )}
-                </button>
+                    {isVerifiedAdmin && (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                        {t(lang, 'verified')}
+                      </span>
+                    )}
+                  </button>
+                )}
               </div>
             </nav>
 
@@ -3887,7 +3983,7 @@ export default function App() {
                   className="w-full py-2.5 px-4 rounded-lg bg-slate-100 text-slate-800 text-sm font-semibold flex items-center justify-center gap-2 hover:bg-slate-200"
                 >
                   <i className="fa-solid fa-right-from-bracket"></i>
-                  <span>Logout</span>
+                  <span>{t(lang, 'logout')}</span>
                 </button>
               ) : (
                 <button
@@ -3899,7 +3995,7 @@ export default function App() {
                   className="w-full py-2.5 px-4 rounded-lg bg-[#2874F0] text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-[#1e60d5]"
                 >
                   <i className="fa-solid fa-right-to-bracket"></i>
-                  <span>Login / Sign Up</span>
+                  <span>{t(lang, 'loginSignUpSlash')}</span>
                 </button>
               )}
             </div>
@@ -3918,7 +4014,7 @@ export default function App() {
                   <div className="flex items-center gap-2 min-w-0">
                     <i className="fa-solid fa-location-dot text-[#2874F0] text-sm shrink-0"></i>
                     <p className="text-xs sm:text-sm text-slate-700 truncate">
-                      <span className="font-bold text-slate-900 mr-1">Deliver to:</span>
+                      <span className="font-bold text-slate-900 mr-1">{t(lang, 'deliverTo')}</span>
                       <span className="font-medium text-slate-700">{compactDeliverToLabel}</span>
                     </p>
                   </div>
@@ -3954,7 +4050,7 @@ export default function App() {
                               : 'font-semibold text-slate-700 group-hover:text-[#2874F0]'
                           }`}
                         >
-                          {tile.label}
+                          {getLocalizedCategoryName(tile.label, lang)}
                         </span>
                         <span
                           className={`mt-1 h-0.5 w-6 rounded-full transition-opacity ${
@@ -3969,8 +4065,8 @@ export default function App() {
                   {categories
                     .filter(
                       (cat) =>
-                        !HOME_CATEGORY_STRIP_ITEMS.some((t) =>
-                          t.matchKeywords.some((kw) => cat.name.toLowerCase().includes(kw))
+                        !HOME_CATEGORY_STRIP_ITEMS.some((tile) =>
+                          tile.matchKeywords.some((kw) => cat.name.toLowerCase().includes(kw))
                         )
                     )
                     .map((cat) => {
@@ -3999,7 +4095,7 @@ export default function App() {
                                 : 'font-semibold text-slate-700 group-hover:text-[#2874F0]'
                             }`}
                           >
-                            {cat.name}
+                            {getLocalizedCategoryName(cat.name, lang)}
                           </span>
                           <span
                             className={`mt-1 h-0.5 w-6 rounded-full transition-opacity ${
@@ -4011,6 +4107,59 @@ export default function App() {
                     })}
                 </div>
               </section>
+
+              {/* Abandoned Cart Reminder Banner (Returning User with Unpurchased Cart Items) */}
+              {normalizedCart.length > 0 && showAbandonedCartBanner && !abandonedCartDismissed && (
+                <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                  <div className="bg-white rounded-xl border border-blue-200/90 shadow-xs px-3.5 py-3 sm:px-4 sm:py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex -space-x-2 shrink-0">
+                        {normalizedCart.slice(0, 3).map((entry) => (
+                          <img
+                            key={`abandoned-${getCartEntryKey(entry.product.id, entry.selectedVariant)}`}
+                            src={entry.product.image}
+                            alt={entry.product.name}
+                            referrerPolicy="no-referrer"
+                            className="w-10 h-10 rounded-lg object-cover border-2 border-white bg-slate-50 shadow-2xs"
+                          />
+                        ))}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug">
+                          {t(lang, 'abandonedCartTitle')}
+                        </p>
+                        <p className="text-[11px] sm:text-xs text-slate-600 tabular-nums mt-0.5 truncate">
+                          {lang === 'hi'
+                            ? `${cartCount} आइटम आपके कार्ट में सुरक्षित हैं · कुल ${formatINR(cartTotal)}`
+                            : `${cartCount} ${cartCount === 1 ? 'item' : 'items'} saved in your cart · Subtotal ${formatINR(cartTotal)}`}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPage('cart');
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="px-4 h-9 rounded-lg bg-[#FB641B] hover:bg-[#e55812] text-white text-xs font-extrabold transition whitespace-nowrap inline-flex items-center gap-1.5"
+                      >
+                        <i className="fa-solid fa-cart-shopping text-[11px]"></i>
+                        <span>{t(lang, 'completeOrder')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAbandonedCartDismissed(true)}
+                        aria-label="Dismiss cart reminder"
+                        className="w-9 h-9 rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-slate-800 flex items-center justify-center transition"
+                      >
+                        <i className="fa-solid fa-xmark text-xs"></i>
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
 
               {/* Admin-Controlled Store Banner (Shown ONLY when Admin saves one in Firestore settings/banner) */}
               {storeBanner && (storeBanner.imageUrl || storeBanner.title) && (
@@ -4088,21 +4237,21 @@ export default function App() {
                       <i className="fa-solid fa-store text-2xl"></i>
                     </div>
                     <h2 className="mt-4 text-base sm:text-lg font-extrabold text-slate-900">
-                      No products listed yet
+                      {t(lang, 'noProductsYet')}
                     </h2>
                     <p className="mt-1.5 text-xs sm:text-sm text-slate-600 max-w-md mx-auto leading-relaxed">
-                      No products listed yet — Add products from Admin or Seller Dashboard to go live
+                      {t(lang, 'noProductsYetDesc')}
                     </p>
 
                     <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-                      {isVerifiedAdmin && (
+                      {canAccessAdminPortal && (
                         <button
                           type="button"
                           onClick={requestAdminAccess}
                           className="px-5 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs sm:text-sm font-bold hover:bg-[#1e60d5] transition inline-flex items-center gap-2 whitespace-nowrap"
                         >
                           <i className="fa-solid fa-shield-halved text-xs"></i>
-                          <span>Open Admin Dashboard</span>
+                          <span>{t(lang, 'openAdminDashboard')}</span>
                         </button>
                       )}
                       {currentUser?.isSeller && (
@@ -4112,17 +4261,17 @@ export default function App() {
                           className="px-5 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs sm:text-sm font-bold hover:bg-[#e55812] transition inline-flex items-center gap-2 whitespace-nowrap"
                         >
                           <i className="fa-solid fa-store text-xs"></i>
-                          <span>Open Seller Dashboard</span>
+                          <span>{t(lang, 'openSellerDashboard')}</span>
                         </button>
                       )}
-                      {!isVerifiedAdmin && !currentUser?.isSeller && (
+                      {!canAccessAdminPortal && !currentUser?.isSeller && (
                         <button
                           type="button"
                           onClick={() => setMode('seller')}
                           className="px-5 py-2.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-200 text-xs sm:text-sm font-bold hover:bg-blue-50 hover:text-[#2874F0] hover:border-blue-200 transition inline-flex items-center gap-2 whitespace-nowrap"
                         >
                           <i className="fa-solid fa-store text-xs"></i>
-                          <span>Sell on Smart Basket</span>
+                          <span>{t(lang, 'sellOnSmartBasket')}</span>
                         </button>
                       )}
                     </div>
@@ -4136,7 +4285,7 @@ export default function App() {
                       <div className="bg-white rounded-xl border border-slate-200/80 p-3 sm:p-4">
                         <div className="flex items-center justify-between mb-3">
                           <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                            Recently Viewed
+                            {t(lang, 'recentlyViewed')}
                           </h2>
                           <button
                             type="button"
@@ -4146,7 +4295,7 @@ export default function App() {
                             }}
                             className="text-[11px] font-bold text-slate-500 hover:text-[#2874F0] transition"
                           >
-                            Clear
+                            {t(lang, 'clear')}
                           </button>
                         </div>
                         <div className="flex items-stretch gap-2.5 sm:gap-3 overflow-x-auto no-scrollbar pb-1">
@@ -4173,7 +4322,7 @@ export default function App() {
                                   />
                                   {isOutOfStock && (
                                     <span className="absolute bottom-2 left-2 right-2 text-center py-0.5 rounded bg-slate-900/85 text-white text-[9px] font-bold">
-                                      Out of Stock
+                                      {t(lang, 'outOfStock')}
                                     </span>
                                   )}
                                 </div>
@@ -4198,7 +4347,7 @@ export default function App() {
                                     </span>
                                     {discount > 0 && (
                                       <span className="text-[10px] font-bold text-[#388E3C] tabular-nums">
-                                        {discount}% off
+                                        {discount}% {t(lang, 'offLabel')}
                                       </span>
                                     )}
                                   </div>
@@ -4217,17 +4366,21 @@ export default function App() {
                       <div className="bg-white rounded-xl border border-slate-200/80 p-8 sm:p-10 text-center space-y-2.5">
                         <i className="fa-solid fa-box-open text-3xl text-slate-300"></i>
                         <p className="text-sm font-bold text-slate-800">
-                          No products listed in {homeActiveCategoryLabel} yet
+                          {lang === 'hi'
+                            ? `${homeActiveCategoryLabel} में अभी कोई प्रोडक्ट उपलब्ध नहीं है`
+                            : `No products listed in ${homeActiveCategoryLabel} yet`}
                         </p>
                         <p className="text-xs text-slate-500">
-                          Switch back to All to browse every live item in the store.
+                          {lang === 'hi'
+                            ? 'स्टोर के सभी उपलब्ध प्रोडक्ट्स देखने के लिए "सभी" चुनें।'
+                            : 'Switch back to All to browse every live item in the store.'}
                         </p>
                         <button
                           type="button"
                           onClick={() => setHomeCategoryKey('all')}
                           className="mt-1 px-4 py-2 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
                         >
-                          Show All Products
+                          {t(lang, 'showAllProducts')}
                         </button>
                       </div>
                     </section>
@@ -4241,12 +4394,15 @@ export default function App() {
                               <div className="min-w-0">
                                 <h2 className="text-base sm:text-xl font-extrabold text-slate-900 truncate">
                                   {homeCategoryKey === 'all'
-                                    ? 'Deals of the Day'
+                                    ? t(lang, 'dealsOfTheDay')
+                                    : lang === 'hi'
+                                    ? `${homeActiveCategoryLabel} ऑफ़र`
                                     : `${homeActiveCategoryLabel} Deals`}
                                 </h2>
                                 <p className="text-[11px] sm:text-xs text-slate-500 tabular-nums">
-                                  {homeDiscountedDeals.length} discounted product
-                                  {homeDiscountedDeals.length === 1 ? '' : 's'} live now
+                                  {lang === 'hi'
+                                    ? `${homeDiscountedDeals.length} छूट वाले प्रोडक्ट्स अभी लाइव`
+                                    : `${homeDiscountedDeals.length} discounted product${homeDiscountedDeals.length === 1 ? '' : 's'} live now`}
                                 </p>
                               </div>
                               <button
@@ -4259,7 +4415,7 @@ export default function App() {
                                 }}
                                 className="px-3 py-1.5 rounded-md bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap shrink-0"
                               >
-                                View All
+                                {t(lang, 'viewAll')}
                               </button>
                             </div>
 
@@ -4277,12 +4433,15 @@ export default function App() {
                             <div className="min-w-0">
                               <h2 className="text-base sm:text-xl font-extrabold text-slate-900 truncate">
                                 {homeCategoryKey === 'all'
-                                  ? 'Newly Added'
+                                  ? t(lang, 'newlyAdded')
+                                  : lang === 'hi'
+                                  ? `${homeActiveCategoryLabel} प्रोडक्ट्स`
                                   : `${homeActiveCategoryLabel} Products`}
                               </h2>
                               <p className="text-[11px] sm:text-xs text-slate-500 tabular-nums">
-                                {homeNewlyAddedProducts.length} item
-                                {homeNewlyAddedProducts.length === 1 ? '' : 's'} available
+                                {lang === 'hi'
+                                  ? `${homeNewlyAddedProducts.length} प्रोडक्ट्स उपलब्ध`
+                                  : `${homeNewlyAddedProducts.length} item${homeNewlyAddedProducts.length === 1 ? '' : 's'} available`}
                               </p>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
@@ -4292,7 +4451,7 @@ export default function App() {
                                   onClick={() => setHomeCategoryKey('all')}
                                   className="px-2.5 py-1.5 rounded-md bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200 transition whitespace-nowrap"
                                 >
-                                  Clear Filter
+                                  {t(lang, 'clearFilter')}
                                 </button>
                               )}
                               <button
@@ -4305,7 +4464,7 @@ export default function App() {
                                 }}
                                 className="px-3 py-1.5 rounded-md bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap"
                               >
-                                View All
+                                {t(lang, 'viewAll')}
                               </button>
                             </div>
                           </div>
@@ -4338,7 +4497,7 @@ export default function App() {
               onOpenCart={() => setPage('cart')}
               onOpenProduct={openProductDetail}
               onBackHome={() => setPage('home')}
-              onOpenAdmin={requestAdminAccess}
+              onOpenAdmin={canAccessAdminPortal ? requestAdminAccess : undefined}
               onOpenSeller={() => setMode('seller')}
               onBrowseShop={(opts) => {
                 const nextCat = opts.catId ?? 0;
@@ -4354,6 +4513,7 @@ export default function App() {
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
               showModal={showModal}
+              lang={lang}
             />
           )}
 
@@ -4367,7 +4527,7 @@ export default function App() {
                 onApplyFilters={(next) => {
                   setCatalogFilters(next);
                   setFilterCatId(next.categoryIds.length === 1 ? next.categoryIds[0] : 0);
-                  if (next.priceRanges.length > 0) setMaxPrice(0);
+                  if (next.priceRanges.length > 0 || (next.maxPrice || 0) > 0) setMaxPrice(0);
                 }}
                 onResetAll={() => {
                   setFilterCatId(0);
@@ -4377,9 +4537,11 @@ export default function App() {
                 }}
                 categories={categories}
                 allProducts={publicProducts}
+                reviewStats={productReviewStats}
                 searchQuery={searchQuery}
                 maxPrice={maxPrice}
                 stickyTopClass="top-[96px] md:top-[56px]"
+                lang={lang}
               />
 
               <main className="max-w-7xl mx-auto px-2.5 sm:px-4 py-3.5 space-y-3">
@@ -4387,12 +4549,19 @@ export default function App() {
                   <div className="flex items-center gap-2 min-w-0">
                     <h1 className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
                       {searchQuery
-                        ? `Results for "${searchQuery}"`
+                        ? lang === 'hi'
+                          ? `"${searchQuery}" के परिणाम`
+                          : `Results for "${searchQuery}"`
                         : effectiveCatalogFilters.categoryIds.length === 1
-                        ? categories.find((c) => c.id === effectiveCatalogFilters.categoryIds[0])?.name || 'Products'
+                        ? getLocalizedCategoryName(
+                            categories.find((c) => c.id === effectiveCatalogFilters.categoryIds[0])?.name || 'Products',
+                            lang
+                          )
                         : effectiveCatalogFilters.categoryIds.length > 1
-                        ? `${effectiveCatalogFilters.categoryIds.length} Selected Categories`
-                        : 'All Products'}
+                        ? lang === 'hi'
+                          ? `${effectiveCatalogFilters.categoryIds.length} चुनी गई कैटेगरी`
+                          : `${effectiveCatalogFilters.categoryIds.length} Selected Categories`
+                        : t(lang, 'allProducts')}
                     </h1>
                     {searchQuery && (
                       <button
@@ -4406,14 +4575,16 @@ export default function App() {
                     )}
                   </div>
                   <span className="text-xs font-semibold text-slate-500 tabular-nums shrink-0">
-                    {filteredProducts.length} item{filteredProducts.length === 1 ? '' : 's'}
+                    {lang === 'hi'
+                      ? `${filteredProducts.length} आइटम`
+                      : `${filteredProducts.length} item${filteredProducts.length === 1 ? '' : 's'}`}
                   </span>
                 </div>
 
                 {filteredProducts.length === 0 ? (
                   <div className="bg-white rounded-xl border border-slate-200 p-10 text-center space-y-2.5">
                     <i className="fa-solid fa-box-open text-3xl text-slate-300"></i>
-                    <p className="text-sm font-semibold text-slate-700">No products match your search or filters.</p>
+                    <p className="text-sm font-semibold text-slate-700">{t(lang, 'noMatchingProducts')}</p>
                     <button
                       type="button"
                       onClick={() => {
@@ -4425,7 +4596,7 @@ export default function App() {
                       }}
                       className="px-4 py-2 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
                     >
-                      Clear Search &amp; Filters
+                      {t(lang, 'clearSearchAndFilters')}
                     </button>
                   </div>
                 ) : (
@@ -4501,6 +4672,7 @@ export default function App() {
                 )}
                 onTogglePriceDropAlert={handleTogglePriceDropAlert}
                 recentlyViewedProducts={recentlyViewedProducts}
+                lang={lang}
               />
             );
           })()}
@@ -4530,7 +4702,7 @@ export default function App() {
                             : 'bg-slate-100 text-slate-700 hover:bg-slate-200/80'
                         }`}
                       >
-                        Smart Basket ({cartCount})
+                        {lang === 'hi' ? `स्मार्ट बास्केट (${cartCount})` : `Smart Basket (${cartCount})`}
                       </button>
                       <button
                         type="button"
@@ -4541,7 +4713,7 @@ export default function App() {
                             : 'bg-slate-100 text-slate-700 hover:bg-slate-200/80'
                         }`}
                       >
-                        Grocery{groceryCartCount > 0 ? ` (${groceryCartCount})` : ''}
+                        {getLocalizedCategoryName('Grocery', lang)}{groceryCartCount > 0 ? ` (${groceryCartCount})` : ''}
                       </button>
                     </div>
                   </div>
@@ -4561,7 +4733,8 @@ export default function App() {
                     </span>
                     <p className="text-xs sm:text-sm text-slate-700 truncate">
                       <strong className="font-extrabold text-slate-900 mr-1.5">
-                        Deliver to{savedAddress?.label ? ` (${savedAddress.label})` : ''}:
+                        {t(lang, 'deliverToNoColon')}
+                        {savedAddress?.label ? ` (${getLocalizedAddressLabel(savedAddress.label, lang)})` : ''}:
                       </strong>
                       <span>
                         {displayAddressSummary ||
@@ -4572,7 +4745,7 @@ export default function App() {
                       </span>
                     </p>
                   </div>
-                  <span className="text-xs font-bold text-[#2874F0] shrink-0">Change</span>
+                  <span className="text-xs font-bold text-[#2874F0] shrink-0">{t(lang, 'change')}</span>
                 </button>
               </div>
 
@@ -4600,7 +4773,12 @@ export default function App() {
                           }`}
                         ></i>
                         {amountForFreeDelivery === 0 ? (
-                          <span>You unlocked FREE Delivery!</span>
+                          <span>{t(lang, 'unlockedFreeDelivery')}</span>
+                        ) : lang === 'hi' ? (
+                          <span>
+                            <strong className="text-[#2E7D32]">मुफ़्त डिलीवरी</strong> के लिए{' '}
+                            <strong className="text-[#2874F0] font-mono">{formatINR(amountForFreeDelivery)}</strong> और जोड़ें
+                          </span>
                         ) : (
                           <span>
                             Add <strong className="text-[#2874F0] font-mono">{formatINR(amountForFreeDelivery)}</strong> more for{' '}
@@ -4640,16 +4818,22 @@ export default function App() {
                       </span>
                       <div className="min-w-0">
                         <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                          Apply Promo Code ({activePromoCodes.length} available)
+                          {t(lang, 'applyPromoCode')} ({activePromoCodes.length} {lang === 'hi' ? 'उपलब्ध' : 'available'})
                         </p>
                         {appliedCouponCode && couponDiscountAmount > 0 ? (
                           <p className="text-[11px] font-bold text-[#2E7D32] mt-0.5 truncate">
-                            {appliedCouponCode} applied · Saving {formatINR(couponDiscountAmount)}
+                            {lang === 'hi'
+                              ? `${appliedCouponCode} लागू · ${formatINR(couponDiscountAmount)} की बचत`
+                              : `${appliedCouponCode} applied · Saving ${formatINR(couponDiscountAmount)}`}
                           </p>
                         ) : (
                           <p className="text-[11px] text-slate-500 mt-0.5 truncate">
                             {activePromoCodes[0]
-                              ? `Try ${activePromoCodes[0].code} — ${activePromoCodes[0].description || 'Instant discount'}`
+                              ? lang === 'hi'
+                                ? `${activePromoCodes[0].code} आज़माएं — ${activePromoCodes[0].description || 'तुरंत छूट'}`
+                                : `Try ${activePromoCodes[0].code} — ${activePromoCodes[0].description || 'Instant discount'}`
+                              : lang === 'hi'
+                              ? 'एक सक्रिय स्मार्ट बास्केट प्रोमो कोड दर्ज करें'
                               : 'Enter an active Smart Basket promo code'}
                           </p>
                         )}
@@ -4665,12 +4849,10 @@ export default function App() {
                       <i className={`fa-solid ${cartTab === 'grocery' ? 'fa-basket-shopping' : 'fa-cart-shopping'} text-2xl`}></i>
                     </div>
                     <h2 className="mt-4 text-base font-bold text-slate-900">
-                      {cartTab === 'grocery' ? 'Your Grocery basket is empty!' : 'Your cart is empty!'}
+                      {cartTab === 'grocery' ? t(lang, 'groceryCartEmptyTitle') : t(lang, 'cartEmptyTitle')}
                     </h2>
                     <p className="mt-1 text-xs text-slate-500">
-                      {cartTab === 'grocery'
-                        ? 'Browse live grocery & daily essentials from Smart Basket to add them here.'
-                        : 'Add items from Smart Basket deals to see them here.'}
+                      {cartTab === 'grocery' ? t(lang, 'groceryCartEmptyDesc') : t(lang, 'cartEmptyDesc')}
                     </p>
                     <button
                       type="button"
@@ -4684,7 +4866,7 @@ export default function App() {
                       }}
                       className="mt-5 inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition"
                     >
-                      <span>{cartTab === 'grocery' ? 'Shop Grocery' : 'Shop Now'}</span>
+                      <span>{cartTab === 'grocery' ? t(lang, 'shopGrocery') : t(lang, 'shopNow')}</span>
                       <i className="fa-solid fa-arrow-right text-xs"></i>
                     </button>
                   </div>
@@ -4730,7 +4912,7 @@ export default function App() {
                                   </p>
                                 )}
                                 <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                                  {catName} · {entry.product.sellerName || 'Smart Basket Assured'}
+                                  {getLocalizedCategoryName(catName, lang)} · {entry.product.sellerName || t(lang, 'smartBasketAssured')}
                                 </p>
 
                                 {(() => {
@@ -4769,11 +4951,11 @@ export default function App() {
                                 </div>
                                 {entry.product.stock <= 0 ? (
                                   <span className="mt-1.5 inline-block px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-extrabold uppercase">
-                                    Out of Stock — Remove to Checkout
+                                    {lang === 'hi' ? 'स्टॉक समाप्त — चेकआउट के लिए हटाएं' : 'Out of Stock — Remove to Checkout'}
                                   </span>
                                 ) : entry.product.stock <= 5 ? (
                                   <span className="mt-1.5 inline-block text-[11px] font-extrabold text-rose-600">
-                                    Only {entry.product.stock} left in stock!
+                                    {lang === 'hi' ? `केवल ${entry.product.stock} स्टॉक में शेष!` : `Only ${entry.product.stock} left in stock!`}
                                   </span>
                                 ) : null}
                               </div>
@@ -4822,15 +5004,18 @@ export default function App() {
                                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 hover:text-[#2874F0] hover:border-blue-200 hover:bg-blue-50 transition"
                                 >
                                   <i className="fa-regular fa-bookmark text-[11px]"></i>
-                                  <span>Save for Later</span>
+                                  <span>{t(lang, 'saveForLater')}</span>
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() =>
                                     showModal({
-                                      title: 'Remove Item',
-                                      message: `Remove ${entry.product.name} from cart?`,
-                                      confirmText: 'Remove',
+                                      title: lang === 'hi' ? 'आइटम हटाएं' : 'Remove Item',
+                                      message:
+                                        lang === 'hi'
+                                          ? `क्या आप ${entry.product.name} को कार्ट से हटाना चाहते हैं?`
+                                          : `Remove ${entry.product.name} from cart?`,
+                                      confirmText: t(lang, 'remove'),
                                       onConfirm: () =>
                                         updateCartQty(entry.product.id, 0, entry.selectedVariant),
                                     })
@@ -4838,7 +5023,7 @@ export default function App() {
                                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50 transition"
                                 >
                                   <i className="fa-solid fa-trash-can text-[11px]"></i>
-                                  <span>Remove</span>
+                                  <span>{t(lang, 'remove')}</span>
                                 </button>
                               </div>
                             </div>
@@ -4851,14 +5036,14 @@ export default function App() {
                     <section className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
                       <div className="p-4 sm:p-5 space-y-3">
                         <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                          Price Details ({displayedCartCount} {displayedCartCount === 1 ? 'item' : 'items'})
+                          {t(lang, 'priceDetails')} ({displayedCartCount} {lang === 'hi' ? 'आइटम' : displayedCartCount === 1 ? 'item' : 'items'})
                         </h2>
 
                         <div className="flex items-center justify-between text-xs sm:text-sm text-slate-700">
                           <span>
                             {(storeSettings.gstin || '').trim()
-                              ? 'Selling Price (incl. of all taxes)'
-                              : 'Selling Price'}
+                              ? t(lang, 'sellingPriceInclTax')
+                              : t(lang, 'sellingPrice')}
                           </span>
                           <span className="font-mono font-semibold text-slate-900 tabular-nums">
                             {formatINR(displayedCartMrpTotal)}
@@ -4866,7 +5051,7 @@ export default function App() {
                         </div>
 
                         <div className="flex items-center justify-between text-xs sm:text-sm text-slate-700">
-                          <span>Delivery Charge</span>
+                          <span>{t(lang, 'deliveryCharge')}</span>
                           {cartDeliveryFee === 0 ? (
                             <span className="font-bold text-[#2E7D32] flex items-center gap-1.5">
                               {baseDeliveryCharge > 0 && (
@@ -4874,7 +5059,7 @@ export default function App() {
                                   {formatINR(baseDeliveryCharge)}
                                 </span>
                               )}
-                              <span>FREE</span>
+                              <span>{t(lang, 'free')}</span>
                             </span>
                           ) : (
                             <span className="font-mono font-semibold text-slate-900 tabular-nums">
@@ -4884,7 +5069,7 @@ export default function App() {
                         </div>
 
                         <div className="flex items-center justify-between text-xs sm:text-sm text-slate-700">
-                          <span>Platform Fee</span>
+                          <span>{t(lang, 'platformFee')}</span>
                           <span className="font-mono font-semibold text-slate-900 tabular-nums">
                             {formatINR(activePlatformFee)}
                           </span>
@@ -4898,7 +5083,7 @@ export default function App() {
                             className="w-full flex items-center justify-between text-xs sm:text-sm font-bold text-slate-800 py-1"
                           >
                             <span className="inline-flex items-center gap-1.5">
-                              <span>Discounts</span>
+                              <span>{t(lang, 'discounts')}</span>
                               <i
                                 className={`fa-solid fa-chevron-up text-[10px] text-slate-500 transition-transform duration-150 ${
                                   discountsExpanded ? '' : 'rotate-180'
@@ -4913,14 +5098,14 @@ export default function App() {
                           {discountsExpanded && (
                             <div className="mt-1.5 pl-3 border-l border-slate-200 space-y-2 text-xs sm:text-[13px]">
                               <div className="flex items-center justify-between">
-                                <span className="text-slate-600">Discount on Selling Price</span>
+                                <span className="text-slate-600">{t(lang, 'discountOnSellingPrice')}</span>
                                 <span className="font-mono font-semibold text-[#2E7D32] tabular-nums">
                                   -{formatINR(mrpDiscountAmount)}
                                 </span>
                               </div>
                               <div className="flex items-center justify-between">
                                 <span className="text-slate-600">
-                                  Coupon applied{appliedCouponCode && couponDiscountAmount > 0 ? ` (${appliedCouponCode})` : ''}
+                                  {t(lang, 'couponApplied')}{appliedCouponCode && couponDiscountAmount > 0 ? ` (${appliedCouponCode})` : ''}
                                 </span>
                                 <span className="font-mono font-semibold text-[#2E7D32] tabular-nums">
                                   -{formatINR(couponDiscountAmount)}
@@ -4931,7 +5116,7 @@ export default function App() {
                         </div>
 
                         <div className="pt-3 border-t border-dashed border-slate-200 flex items-center justify-between">
-                          <span className="text-sm sm:text-base font-extrabold text-slate-900">Total Amount</span>
+                          <span className="text-sm sm:text-base font-extrabold text-slate-900">{t(lang, 'totalAmount')}</span>
                           <span className="text-base sm:text-lg font-extrabold text-slate-900 font-mono tabular-nums">
                             {formatINR(finalCartPayable)}
                           </span>
@@ -4944,7 +5129,9 @@ export default function App() {
                           %
                         </span>
                         <span className="tabular-nums">
-                          You&apos;ll Save {formatINR(totalCartSavings)} on this order
+                          {lang === 'hi'
+                            ? `इस ऑर्डर पर आपकी ${formatINR(totalCartSavings)} की बचत होगी`
+                            : `You'll Save ${formatINR(totalCartSavings)} on this order`}
                         </span>
                       </div>
                     </section>
@@ -4953,7 +5140,7 @@ export default function App() {
                     <div className="px-2 py-2 flex items-center justify-center gap-2.5 text-slate-500">
                       <i className="fa-solid fa-shield-halved text-lg text-slate-400 shrink-0"></i>
                       <p className="text-[11px] sm:text-xs font-medium leading-snug">
-                        Safe and secure payments. Easy returns. 100% Authentic products.
+                        {t(lang, 'cartTrustBadge')}
                       </p>
                     </div>
                   </>
@@ -4965,7 +5152,7 @@ export default function App() {
                     <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
                       <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
                         <i className="fa-solid fa-bookmark text-[#2874F0] text-xs"></i>
-                        <span>Saved for Later ({normalizedSavedForLater.length})</span>
+                        <span>{t(lang, 'savedForLater')} ({normalizedSavedForLater.length})</span>
                       </h2>
                     </div>
                     <div className="divide-y divide-slate-100">
@@ -5006,12 +5193,12 @@ export default function App() {
                                 </span>
                                 {savedEntry.quantity > 1 && (
                                   <span className="text-[11px] text-slate-500">
-                                    Qty: {savedEntry.quantity}
+                                    {lang === 'hi' ? 'मात्रा:' : 'Qty:'} {savedEntry.quantity}
                                   </span>
                                 )}
                                 {isOos && (
                                   <span className="text-[10px] font-extrabold text-rose-600 uppercase">
-                                    Out of Stock
+                                    {t(lang, 'outOfStock')}
                                   </span>
                                 )}
                               </div>
@@ -5022,14 +5209,14 @@ export default function App() {
                                   onClick={() => handleMoveSavedToCart(savedEntry)}
                                   className="px-3 py-1 rounded-md bg-[#2874F0] hover:bg-[#1e60d5] text-white text-[11px] font-bold disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition"
                                 >
-                                  Move to Cart
+                                  {t(lang, 'moveToCart')}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => handleRemoveSavedForLater(savedEntry)}
                                   className="px-2.5 py-1 rounded-md border border-slate-200 text-slate-600 hover:text-rose-600 hover:border-rose-200 text-[11px] font-bold transition"
                                 >
-                                  Remove
+                                  {t(lang, 'remove')}
                                 </button>
                               </div>
                             </div>
@@ -5046,7 +5233,7 @@ export default function App() {
                     <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
                       <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
                         <i className="fa-solid fa-heart text-[#E53935] text-xs"></i>
-                        <span>From Your Wishlist ({wishlistProducts.length})</span>
+                        <span>{t(lang, 'fromYourWishlist')} ({wishlistProducts.length})</span>
                       </h2>
                     </div>
                     <div className="divide-y divide-slate-100">
@@ -5079,11 +5266,11 @@ export default function App() {
                                 </span>
                                 {isOos ? (
                                   <span className="text-[10px] font-extrabold text-rose-600 uppercase">
-                                    Out of Stock
+                                    {t(lang, 'outOfStock')}
                                   </span>
                                 ) : wp.stock <= 5 ? (
                                   <span className="text-[10px] font-bold text-rose-600">
-                                    Only {wp.stock} left!
+                                    {lang === 'hi' ? `केवल ${wp.stock} शेष!` : `Only ${wp.stock} left!`}
                                   </span>
                                 ) : null}
                               </div>
@@ -5094,14 +5281,14 @@ export default function App() {
                                   onClick={() => handleMoveWishlistToCart(wp)}
                                   className="px-3 py-1 rounded-md bg-[#2874F0] hover:bg-[#1e60d5] text-white text-[11px] font-bold disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition"
                                 >
-                                  Move to Cart
+                                  {t(lang, 'moveToCart')}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => toggleWishlist(wp.id)}
                                   className="px-2.5 py-1 rounded-md border border-slate-200 text-[11px] font-bold text-slate-600 hover:text-rose-600 hover:bg-rose-50"
                                 >
-                                  Remove
+                                  {t(lang, 'remove')}
                                 </button>
                               </div>
                             </div>
@@ -5118,7 +5305,9 @@ export default function App() {
                 <div className="fixed bottom-[64px] md:bottom-4 left-2.5 right-2.5 z-30 pointer-events-none">
                   <div className="max-w-4xl mx-auto bg-white rounded-2xl shadow-xl border border-slate-200/90 overflow-hidden pointer-events-auto">
                     <div className="bg-emerald-50 px-4 py-1.5 text-center text-[11px] sm:text-xs font-bold text-[#1B5E20] border-b border-emerald-100 tabular-nums">
-                      You&apos;ll save {formatINR(totalCartSavings)} on this order
+                      {lang === 'hi'
+                        ? `इस ऑर्डर पर आपकी ${formatINR(totalCartSavings)} की बचत होगी`
+                        : `You'll save ${formatINR(totalCartSavings)} on this order`}
                     </div>
                     <div className="px-4 py-2.5 flex items-center justify-between gap-3">
                       <div className="min-w-0 leading-tight">
@@ -5137,10 +5326,14 @@ export default function App() {
                           );
                           if (oos) {
                             showModal({
-                              title: 'Stock Unavailable',
+                              title: lang === 'hi' ? 'स्टॉक उपलब्ध नहीं' : 'Stock Unavailable',
                               message:
                                 oos.product.stock <= 0
-                                  ? `${oos.product.name} is Out of Stock. Please remove it from your cart first.`
+                                  ? lang === 'hi'
+                                    ? `${oos.product.name} स्टॉक से बाहर है। कृपया पहले इसे कार्ट से हटाएं।`
+                                    : `${oos.product.name} is Out of Stock. Please remove it from your cart first.`
+                                  : lang === 'hi'
+                                  ? `${oos.product.name} के केवल ${oos.product.stock} यूनिट उपलब्ध हैं।`
                                   : `Only ${oos.product.stock} unit(s) available for ${oos.product.name}.`,
                               type: 'error',
                             });
@@ -5154,13 +5347,163 @@ export default function App() {
                         }}
                         className="px-6 sm:px-8 h-11 rounded-full bg-[#FFC200] hover:bg-[#f2b800] active:scale-95 text-slate-950 text-xs sm:text-sm font-extrabold shadow-xs transition whitespace-nowrap"
                       >
-                        Proceed to buy
+                        {t(lang, 'proceedToBuy')}
                       </button>
                     </div>
                   </div>
                 </div>
               )}
             </div>
+          )}
+
+          {/* DEDICATED MY WISHLIST PAGE (Real-Time Synced to Firestore users/{uid}/wishlist) */}
+          {page === 'wishlist' && (
+            <main className="max-w-5xl mx-auto px-3 sm:px-4 py-4 sm:py-5 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setPage('home')}
+                    aria-label="Back to home"
+                    className="w-10 h-10 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-50 shrink-0"
+                  >
+                    <i className="fa-solid fa-arrow-left text-xs"></i>
+                  </button>
+                  <div className="min-w-0">
+                    <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 flex items-center gap-2">
+                      <i className="fa-solid fa-heart text-[#E53935] text-base"></i>
+                      <span className="truncate">{t(lang, 'myWishlist')}</span>
+                    </h1>
+                    <p className="text-xs text-slate-500 tabular-nums">
+                      {lang === 'hi'
+                        ? `${wishlistProducts.length} सेव किए गए आइटम`
+                        : `${wishlistProducts.length} saved ${wishlistProducts.length === 1 ? 'item' : 'items'}`}
+                    </p>
+                  </div>
+                </div>
+                {cartCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setPage('cart')}
+                    className="px-3.5 h-9 rounded-lg bg-white border border-slate-200 text-xs font-bold text-[#2874F0] hover:bg-blue-50 transition whitespace-nowrap"
+                  >
+                    {t(lang, 'goToCart')} ({cartCount})
+                  </button>
+                )}
+              </div>
+
+              {wishlistProducts.length === 0 ? (
+                <div className="bg-white rounded-xl border border-slate-200/80 px-5 py-12 text-center space-y-3">
+                  <div className="w-14 h-14 rounded-full bg-rose-50 text-[#E53935] flex items-center justify-center mx-auto">
+                    <i className="fa-regular fa-heart text-2xl"></i>
+                  </div>
+                  <h2 className="text-base font-extrabold text-slate-900">
+                    {lang === 'hi' ? 'आपकी विशलिस्ट खाली है' : 'Your Wishlist is empty'}
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-500 max-w-sm mx-auto">
+                    {lang === 'hi'
+                      ? 'अपने पसंदीदा प्रोडक्ट्स को सेव करने के लिए किसी भी प्रोडक्ट पर हार्ट आइकन पर टैप करें।'
+                      : 'Tap the heart icon on any product to save items here for quick checkout later.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPage('home')}
+                    className="px-5 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs sm:text-sm font-bold transition"
+                  >
+                    {t(lang, 'continueShopping')}
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {wishlistProducts.map((wp) => {
+                    const isOos = wp.stock <= 0;
+                    const mrp = getEffectiveMrp(wp.price, wp.mrp);
+                    const discount = getDiscountPercent(wp.price, mrp);
+                    const stats = productReviewStats.get(wp.id);
+                    return (
+                      <div
+                        key={`wish-page-${wp.id}`}
+                        className="bg-white rounded-xl border border-slate-200/80 overflow-hidden flex flex-col"
+                      >
+                        <div className="p-3.5 flex items-start gap-3 flex-1">
+                          <button
+                            type="button"
+                            onClick={() => openProductDetail(wp)}
+                            className="w-20 h-20 rounded-lg bg-slate-50 border border-slate-200 overflow-hidden shrink-0"
+                          >
+                            <img
+                              src={wp.image}
+                              alt={wp.name}
+                              referrerPolicy="no-referrer"
+                              className={`w-full h-full object-cover ${isOos ? 'opacity-50 grayscale' : ''}`}
+                            />
+                          </button>
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <button
+                              type="button"
+                              onClick={() => openProductDetail(wp)}
+                              className="text-left text-sm font-bold text-slate-900 line-clamp-2 leading-snug hover:text-[#2874F0]"
+                            >
+                              {wp.name}
+                            </button>
+                            {stats && stats.count > 0 && (
+                              <div className="flex items-center gap-1.5">
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-[10px] font-bold tabular-nums">
+                                  {stats.avg.toFixed(1)}
+                                  <i className="fa-solid fa-star text-[8px]"></i>
+                                </span>
+                                <span className="text-[11px] text-slate-400 tabular-nums">
+                                  ({stats.count})
+                                </span>
+                              </div>
+                            )}
+                            <div className="flex flex-wrap items-baseline gap-1.5 pt-0.5">
+                              <span className="text-sm font-extrabold font-mono text-slate-900 tabular-nums">
+                                {formatINR(wp.price)}
+                              </span>
+                              {mrp > wp.price && (
+                                <span className="text-xs text-slate-400 line-through font-mono tabular-nums">
+                                  {formatINR(mrp)}
+                                </span>
+                              )}
+                              {discount > 0 && (
+                                <span className="text-xs font-bold text-[#2E7D32] tabular-nums">
+                                  {discount}% {t(lang, 'offLabel')}
+                                </span>
+                              )}
+                            </div>
+                            {isOos && (
+                              <span className="inline-block text-[10px] font-extrabold text-rose-600 uppercase">
+                                {t(lang, 'outOfStock')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="px-3.5 py-2.5 bg-slate-50/70 border-t border-slate-100 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isOos}
+                            onClick={() => handleMoveWishlistToCart(wp)}
+                            className="flex-1 h-9 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition"
+                          >
+                            {t(lang, 'moveToCart')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleWishlist(wp.id)}
+                            aria-label="Remove from wishlist"
+                            className="px-3 h-9 rounded-lg border border-slate-200 bg-white text-slate-600 hover:text-rose-600 hover:border-rose-200 text-xs font-bold transition"
+                          >
+                            {t(lang, 'remove')}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </main>
           )}
 
           {/* CHECKOUT PAGE */}
@@ -5176,9 +5519,10 @@ export default function App() {
                     <i className="fa-solid fa-arrow-left text-xs"></i>
                   </button>
                   <div>
-                    <h1 className="text-xl font-extrabold text-slate-900">Checkout</h1>
+                    <h1 className="text-xl font-extrabold text-slate-900">{t(lang, 'checkout')}</h1>
                     <p className="text-xs text-slate-500 tabular-nums">
-                      {cartCount} {cartCount === 1 ? 'item' : 'items'} · Payable {formatINR(checkoutPayableTotal)}
+                      {cartCount} {lang === 'hi' ? 'आइटम' : cartCount === 1 ? 'item' : 'items'} ·{' '}
+                      {lang === 'hi' ? 'देय राशि' : 'Payable'} {formatINR(checkoutPayableTotal)}
                     </p>
                   </div>
                 </div>
@@ -5187,7 +5531,7 @@ export default function App() {
                   onClick={() => openAddressBook('select')}
                   className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100 whitespace-nowrap"
                 >
-                  Saved Addresses ({savedAddresses.length})
+                  {t(lang, 'savedAddressesShort')} ({savedAddresses.length})
                 </button>
               </div>
 
@@ -5196,14 +5540,14 @@ export default function App() {
                 <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-                      Select Saved Delivery Address
+                      {t(lang, 'selectSavedAddress')}
                     </h2>
                     <button
                       type="button"
                       onClick={() => openAddressBook('select')}
                       className="text-xs font-bold text-[#2874F0] hover:underline"
                     >
-                      + Add / Edit
+                      {t(lang, 'addEditAddress')}
                     </button>
                   </div>
                   <div className="grid sm:grid-cols-2 gap-2.5">
@@ -5222,7 +5566,7 @@ export default function App() {
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-extrabold uppercase">
-                              {addr.label}
+                              {getLocalizedAddressLabel(addr.label, lang)}
                             </span>
                             {active && (
                               <i className="fa-solid fa-circle-check text-[#2874F0] text-xs"></i>
@@ -5258,7 +5602,7 @@ export default function App() {
                   <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs">
                     <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
                       <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
-                        Price Details
+                        {t(lang, 'priceDetails')}
                       </h2>
                       <div className="flex items-center gap-2">
                         {appliedCouponCode && checkoutCouponDiscount > 0 ? (
@@ -5267,7 +5611,7 @@ export default function App() {
                             onClick={() => setAppliedCouponCode('')}
                             className="text-xs font-bold text-rose-600 hover:underline"
                           >
-                            Remove {appliedCouponCode}
+                            {t(lang, 'remove')} {appliedCouponCode}
                           </button>
                         ) : (
                           <button
@@ -5280,14 +5624,14 @@ export default function App() {
                             className="inline-flex items-center gap-1 text-xs font-bold text-[#2874F0] hover:underline"
                           >
                             <i className="fa-solid fa-ticket text-[11px]"></i>
-                            <span>Apply Promo Code</span>
+                            <span>{t(lang, 'applyPromoCode')}</span>
                           </button>
                         )}
                       </div>
                     </div>
 
-                    {/* Smart Coins Redemption Banner at Checkout */}
-                    {availableSmartCoins > 0 && maxRedeemableSmartCoins > 0 && (
+                    {/* Smart Coins Wallet Partial Redemption Block at Checkout */}
+                    {availableSmartCoins > 0 && maxRedeemableSmartCoins > 0 ? (
                       <label className="px-4 py-3 bg-amber-50/70 border-b border-amber-200/70 flex items-center justify-between gap-3 cursor-pointer">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <input
@@ -5299,14 +5643,30 @@ export default function App() {
                           <div className="min-w-0">
                             <p className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
                               <i className="fa-solid fa-coins text-amber-500"></i>
-                              <span>Redeem {maxRedeemableSmartCoins} Smart Coins</span>
+                              <span>
+                                {lang === 'hi'
+                                  ? `${t(lang, 'smartCoinsWallet')} — ${maxRedeemableSmartCoins} कॉइन्स रिडीम करें`
+                                  : `${t(lang, 'smartCoinsWallet')} — Redeem ${maxRedeemableSmartCoins} Coins`}
+                              </span>
                             </p>
                             <p className="text-[11px] text-slate-600">
-                              Available: {availableSmartCoins} Coins · Extra{' '}
-                              <strong className="text-[#2E7D32]">
-                                {formatINR(maxRedeemableSmartCoins)} off
-                              </strong>{' '}
-                              (up to 20% of order)
+                              {lang === 'hi' ? (
+                                <>
+                                  उपलब्ध: {availableSmartCoins} कॉइन्स · अतिरिक्त{' '}
+                                  <strong className="text-[#2E7D32]">
+                                    {formatINR(maxRedeemableSmartCoins)} छूट
+                                  </strong>{' '}
+                                  (ऑर्डर का अधिकतम 20%)
+                                </>
+                              ) : (
+                                <>
+                                  Available: {availableSmartCoins} Coins · Extra{' '}
+                                  <strong className="text-[#2E7D32]">
+                                    {formatINR(maxRedeemableSmartCoins)} off
+                                  </strong>{' '}
+                                  (up to 20% partial redemption)
+                                </>
+                              )}
                             </p>
                           </div>
                         </div>
@@ -5314,12 +5674,24 @@ export default function App() {
                           −{formatINR(maxRedeemableSmartCoins)}
                         </span>
                       </label>
+                    ) : (
+                      <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-3 text-xs">
+                        <div className="flex items-center gap-2 min-w-0 text-slate-600">
+                          <i className="fa-solid fa-coins text-amber-500 shrink-0"></i>
+                          <span className="truncate">
+                            <strong className="text-slate-800">{t(lang, 'smartCoinsWallet')}:</strong>{' '}
+                            {lang === 'hi'
+                              ? `${availableSmartCoins} कॉइन्स उपलब्ध (डिलीवर ऑर्डर पर कॉइन्स कमाएं)`
+                              : `${availableSmartCoins} Coins available (earn coins on delivered orders)`}
+                          </span>
+                        </div>
+                      </div>
                     )}
 
                     <div className="p-4 space-y-2.5 text-xs sm:text-sm">
                       <div className="flex items-center justify-between text-slate-700">
                         <span>
-                          Item Price ({cartCount} {cartCount === 1 ? 'item' : 'items'})
+                          {t(lang, 'itemPrice')} ({cartCount} {lang === 'hi' ? 'आइटम' : cartCount === 1 ? 'item' : 'items'})
                         </span>
                         <span className="font-mono font-semibold text-slate-900 tabular-nums">
                           {formatINR(checkoutMrpTotal)}
@@ -5328,7 +5700,7 @@ export default function App() {
 
                       <div className="flex items-center justify-between text-slate-700">
                         <span className="flex items-center gap-1.5">
-                          <span>Discount</span>
+                          <span>{t(lang, 'discount')}</span>
                           {appliedCouponCode && checkoutCouponDiscount > 0 && (
                             <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-[#2E7D32] text-[10px] font-bold">
                               +{appliedCouponCode}
@@ -5346,7 +5718,11 @@ export default function App() {
                         <div className="flex items-center justify-between text-slate-700">
                           <span className="flex items-center gap-1.5">
                             <i className="fa-solid fa-coins text-amber-500 text-xs"></i>
-                            <span>Smart Coins Redeemed ({checkoutSmartCoinsDiscount})</span>
+                            <span>
+                              {lang === 'hi'
+                                ? `रिडीम किए गए स्मार्ट कॉइन्स (${checkoutSmartCoinsDiscount})`
+                                : `Smart Coins Redeemed (${checkoutSmartCoinsDiscount})`}
+                            </span>
                           </span>
                           <span className="font-mono font-bold text-[#2E7D32] tabular-nums">
                             −{formatINR(checkoutSmartCoinsDiscount)}
@@ -5355,7 +5731,7 @@ export default function App() {
                       )}
 
                       <div className="flex items-center justify-between text-slate-700">
-                        <span>Delivery Charges</span>
+                        <span>{t(lang, 'deliveryCharges')}</span>
                         <span className="font-mono font-semibold tabular-nums flex items-center gap-1.5">
                           {checkoutDeliveryFee === 0 ? (
                             <>
@@ -5364,7 +5740,7 @@ export default function App() {
                                   {formatINR(baseDeliveryCharge)}
                                 </span>
                               )}
-                              <span className="text-[#2E7D32] font-extrabold">FREE</span>
+                              <span className="text-[#2E7D32] font-extrabold">{t(lang, 'free')}</span>
                             </>
                           ) : (
                             <span className="text-slate-900">{formatINR(checkoutDeliveryFee)}</span>
@@ -5374,7 +5750,7 @@ export default function App() {
 
                       {checkoutPlatformFee > 0 && (
                         <div className="flex items-center justify-between text-slate-700">
-                          <span>Platform Fee</span>
+                          <span>{t(lang, 'platformFee')}</span>
                           <span className="font-mono font-semibold text-slate-900 tabular-nums">
                             {formatINR(checkoutPlatformFee)}
                           </span>
@@ -5383,7 +5759,7 @@ export default function App() {
 
                       {!(storeSettings.gstin || '').trim() && (
                         <div className="flex items-center justify-between text-slate-700">
-                          <span>GST Tax (Unregistered / Composition)</span>
+                          <span>{t(lang, 'gstUnregisteredLabel')}</span>
                           <span className="font-mono font-semibold text-[#2E7D32] tabular-nums">
                             ₹0
                           </span>
@@ -5391,7 +5767,7 @@ export default function App() {
                       )}
 
                       <div className="pt-3 border-t border-dashed border-slate-200 flex items-center justify-between font-extrabold text-slate-900 text-sm sm:text-base">
-                        <span>Total Payable Amount</span>
+                        <span>{t(lang, 'totalPayableAmount')}</span>
                         <span className="font-mono tabular-nums">{formatINR(checkoutPayableTotal)}</span>
                       </div>
                     </div>
@@ -5399,7 +5775,11 @@ export default function App() {
                     {totalCheckoutSavings > 0 && (
                       <div className="px-4 py-2.5 bg-emerald-50 border-t border-emerald-100 text-xs font-bold text-[#2E7D32] flex items-center gap-1.5">
                         <i className="fa-solid fa-circle-check text-xs"></i>
-                        <span>You will save {formatINR(totalCheckoutSavings)} on this order</span>
+                        <span>
+                          {lang === 'hi'
+                            ? `इस ऑर्डर पर आपकी ${formatINR(totalCheckoutSavings)} की बचत होगी`
+                            : `You will save ${formatINR(totalCheckoutSavings)} on this order`}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -5408,7 +5788,7 @@ export default function App() {
 
               <form onSubmit={handlePlaceOrder} className="bg-white rounded-xl border border-slate-200 p-5 sm:p-6 space-y-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Full Name</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">{t(lang, 'fullName')}</label>
                   <input
                     type="text"
                     value={checkoutName}
@@ -5418,7 +5798,7 @@ export default function App() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Phone Number</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">{t(lang, 'phoneNumber')}</label>
                   <input
                     type="tel"
                     value={checkoutPhone}
@@ -5428,26 +5808,27 @@ export default function App() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Delivery Address</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">{t(lang, 'deliveryAddress')}</label>
                   <textarea
                     rows={3}
                     value={checkoutAddress}
                     onChange={(e) => setCheckoutAddress(e.target.value)}
                     required
-                    placeholder="House No, Street, City, Pincode"
+                    placeholder={t(lang, 'addressPlaceholder')}
                     className="w-full p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm"
                   />
                 </div>
 
-                {/* Flipkart Clean Radio-Button Payment Options */}
+                {/* Clean Enterprise Payment Options (UPI, Cards & NetBanking via Razorpay, COD) */}
                 <fieldset className="space-y-2.5 pt-1">
                   <legend className="text-xs font-extrabold uppercase tracking-wider text-slate-600 mb-2">
-                    Payment Options
+                    {t(lang, 'paymentOptions')}
                   </legend>
 
+                  {/* Option 1: UPI (GPay / PhonePe / Paytm via Razorpay) */}
                   <label
                     className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between gap-3 transition ${
-                      paymentMethod === 'Online Payment'
+                      paymentMethod === 'UPI'
                         ? 'border-[#2874F0] bg-blue-50/50'
                         : 'border-slate-200 bg-white hover:border-slate-300'
                     }`}
@@ -5456,29 +5837,65 @@ export default function App() {
                       <input
                         type="radio"
                         name="checkoutPaymentMethod"
-                        value="Online Payment"
-                        checked={paymentMethod === 'Online Payment'}
-                        onChange={() => setPaymentMethod('Online Payment')}
+                        value="UPI"
+                        checked={paymentMethod === 'UPI'}
+                        onChange={() => setPaymentMethod('UPI')}
                         className="w-4 h-4 accent-[#2874F0] shrink-0"
                       />
                       <span className="w-10 h-10 rounded-lg bg-[#2874F0] text-white flex items-center justify-center shrink-0">
-                        <i className="fa-solid fa-credit-card"></i>
+                        <i className="fa-solid fa-mobile-screen-button"></i>
                       </span>
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-slate-900">
-                          UPI / Cards / NetBanking via Razorpay
+                          {t(lang, 'upiOptionTitle')}
                         </p>
                         <p className="text-xs text-slate-500">
-                          100% server-verified instant payment via Razorpay
+                          {t(lang, 'upiOptionDesc')}
                         </p>
                       </div>
                     </div>
                     <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-[#2E7D32] text-[10px] font-extrabold shrink-0">
                       <i className="fa-solid fa-shield-halved text-[9px]"></i>
-                      Verified
+                      Razorpay
                     </span>
                   </label>
 
+                  {/* Option 2: Credit / Debit Cards & NetBanking via Razorpay */}
+                  <label
+                    className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between gap-3 transition ${
+                      paymentMethod === 'Card / NetBanking'
+                        ? 'border-[#2874F0] bg-blue-50/50'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <input
+                        type="radio"
+                        name="checkoutPaymentMethod"
+                        value="Card / NetBanking"
+                        checked={paymentMethod === 'Card / NetBanking'}
+                        onChange={() => setPaymentMethod('Card / NetBanking')}
+                        className="w-4 h-4 accent-[#2874F0] shrink-0"
+                      />
+                      <span className="w-10 h-10 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
+                        <i className="fa-solid fa-credit-card"></i>
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900">
+                          {t(lang, 'cardNetbankingTitle')}
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          {t(lang, 'cardNetbankingDesc')}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-[#2874F0] text-[10px] font-extrabold shrink-0">
+                      <i className="fa-solid fa-lock text-[9px]"></i>
+                      {t(lang, 'verified')}
+                    </span>
+                  </label>
+
+                  {/* Option 3: Cash on Delivery (COD) */}
                   <label
                     className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between gap-3 transition ${
                       paymentMethod === 'Cash on Delivery'
@@ -5499,9 +5916,11 @@ export default function App() {
                         <i className="fa-solid fa-money-bill-wave"></i>
                       </span>
                       <div className="min-w-0">
-                        <p className="text-sm font-bold text-slate-900">Cash on Delivery</p>
+                        <p className="text-sm font-bold text-slate-900">{t(lang, 'cashOnDelivery')}</p>
                         <p className="text-xs text-slate-500">
-                          Pay {formatINR(checkoutPayableTotal)} in cash or UPI upon doorstep delivery
+                          {lang === 'hi'
+                            ? `डिलीवरी के समय नकद या UPI से ${formatINR(checkoutPayableTotal)} का भुगतान करें`
+                            : `Pay ${formatINR(checkoutPayableTotal)} in cash or UPI upon doorstep delivery`}
                         </p>
                       </div>
                     </div>
@@ -5512,7 +5931,9 @@ export default function App() {
                   <div className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700 flex items-start gap-2">
                     <i className="fa-solid fa-ban mt-0.5 shrink-0"></i>
                     <span>
-                      Your account is currently blocked by the administrator and cannot place new orders.
+                      {lang === 'hi'
+                        ? 'आपका अकाउंट वर्तमान में एडमिन द्वारा ब्लॉक किया गया है और नए ऑर्डर नहीं किए जा सकते।'
+                        : 'Your account is currently blocked by the administrator and cannot place new orders.'}
                     </span>
                   </div>
                 )}
@@ -5525,9 +5946,19 @@ export default function App() {
                   <i className="fa-solid fa-lock text-xs"></i>
                   <span>
                     {currentUser?.status === 'blocked'
-                      ? 'Account Blocked — Ordering Disabled'
-                      : paymentMethod === 'Online Payment'
-                      ? `Pay ${formatINR(checkoutPayableTotal)} via Razorpay`
+                      ? lang === 'hi'
+                        ? 'अकाउंट ब्लॉक — ऑर्डर बंद हैं'
+                        : 'Account Blocked — Ordering Disabled'
+                      : paymentMethod === 'UPI'
+                      ? lang === 'hi'
+                        ? `UPI (Razorpay) से ${formatINR(checkoutPayableTotal)} भुगतान करें`
+                        : `Pay ${formatINR(checkoutPayableTotal)} via UPI (Razorpay)`
+                      : paymentMethod === 'Card / NetBanking'
+                      ? lang === 'hi'
+                        ? `कार्ड / नेटबैंकिंग से ${formatINR(checkoutPayableTotal)} भुगतान करें`
+                        : `Pay ${formatINR(checkoutPayableTotal)} via Card / NetBanking`
+                      : lang === 'hi'
+                      ? `कैश ऑन डिलीवरी कन्फर्म करें (${formatINR(checkoutPayableTotal)})`
                       : `Confirm Cash on Delivery (${formatINR(checkoutPayableTotal)})`}
                   </span>
                 </button>
@@ -5539,8 +5970,8 @@ export default function App() {
           {page === 'orders' && (
             <main className="max-w-3xl mx-auto px-3 sm:px-4 py-5 space-y-4">
               <div className="flex items-center justify-between">
-                <h1 className="text-xl font-extrabold text-slate-900">My Orders</h1>
-                <button type="button" onClick={() => setPage('home')} className="text-xs font-bold text-[#2874F0]">Shop More</button>
+                <h1 className="text-xl font-extrabold text-slate-900">{t(lang, 'myOrders')}</h1>
+                <button type="button" onClick={() => setPage('home')} className="text-xs font-bold text-[#2874F0]">{t(lang, 'shopMore')}</button>
               </div>
 
               <div className="grid grid-cols-2 p-1 bg-slate-200/80 rounded-lg">
@@ -5549,27 +5980,27 @@ export default function App() {
                   onClick={() => setOrderTab('active')}
                   className={`py-2.5 text-xs font-bold rounded-md transition ${orderTab === 'active' ? 'bg-white text-[#2874F0] shadow-xs' : 'text-slate-600'}`}
                 >
-                  Active Orders ({activeOrders.length})
+                  {t(lang, 'activeOrders')} ({activeOrders.length})
                 </button>
                 <button
                   type="button"
                   onClick={() => setOrderTab('history')}
                   className={`py-2.5 text-xs font-bold rounded-md transition ${orderTab === 'history' ? 'bg-white text-[#2874F0] shadow-xs' : 'text-slate-600'}`}
                 >
-                  Order History ({historyOrders.length})
+                  {t(lang, 'orderHistory')} ({historyOrders.length})
                 </button>
               </div>
 
               {!currentUser ? (
                 <div className="bg-white rounded-xl border border-slate-200 p-8 text-center space-y-3">
                   <i className="fa-solid fa-box text-3xl text-slate-300"></i>
-                  <p className="text-sm font-semibold text-slate-700">Please login to view your live orders.</p>
+                  <p className="text-sm font-semibold text-slate-700">{t(lang, 'pleaseLoginOrders')}</p>
                   <button
                     type="button"
                     onClick={() => setPage('login')}
                     className="px-5 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
                   >
-                    Login / Sign Up
+                    {t(lang, 'loginSignUpSlash')}
                   </button>
                 </div>
               ) : (
@@ -5577,7 +6008,7 @@ export default function App() {
                   {(orderTab === 'active' ? activeOrders : historyOrders).length === 0 ? (
                     <div className="bg-white rounded-xl border border-slate-200 p-8 text-center">
                       <i className="fa-solid fa-box text-3xl text-slate-300"></i>
-                      <p className="mt-3 text-sm font-semibold text-slate-700">No orders in this tab yet.</p>
+                      <p className="mt-3 text-sm font-semibold text-slate-700">{t(lang, 'noOrdersInTab')}</p>
                     </div>
                   ) : (
                     (orderTab === 'active' ? activeOrders : historyOrders).map(renderOrderCard)
@@ -5632,15 +6063,15 @@ export default function App() {
                 </div>
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <h1 className="text-base sm:text-lg font-extrabold text-slate-900 truncate">
-                    Hey, {currentUser.name}
+                    {t(lang, 'heyGreeting')}, {currentUser.name}
                   </h1>
                   <p className="text-xs text-slate-600 truncate flex items-center gap-1.5">
                     <i className="fa-solid fa-envelope text-[#2874F0] w-3.5 text-center shrink-0"></i>
-                    <span className="truncate">{currentUser.email || 'No email added'}</span>
+                    <span className="truncate">{currentUser.email || t(lang, 'noEmailAdded')}</span>
                   </p>
                   <p className="text-xs text-slate-600 truncate flex items-center gap-1.5">
                     <i className="fa-solid fa-phone text-[#388E3C] w-3.5 text-center shrink-0"></i>
-                    <span>{currentUser.phone ? `+91 ${currentUser.phone}` : 'Mobile number not added'}</span>
+                    <span>{currentUser.phone ? `+91 ${currentUser.phone}` : t(lang, 'mobileNotAdded')}</span>
                   </p>
                 </div>
               </div>
@@ -5659,9 +6090,9 @@ export default function App() {
                     <i className="fa-solid fa-box text-sm"></i>
                   </span>
                   <div className="min-w-0">
-                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">Orders</p>
+                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">{t(lang, 'orders')}</p>
                     <p className="text-[11px] text-slate-500 truncate tabular-nums">
-                      {userOrders.length} {userOrders.length === 1 ? 'order' : 'orders'}
+                      {userOrders.length} {lang === 'hi' ? 'ऑर्डर' : userOrders.length === 1 ? 'order' : 'orders'}
                     </p>
                   </div>
                 </button>
@@ -5678,9 +6109,9 @@ export default function App() {
                     <i className="fa-solid fa-heart text-sm"></i>
                   </span>
                   <div className="min-w-0">
-                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">Wishlist</p>
+                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">{t(lang, 'wishlist')}</p>
                     <p className="text-[11px] text-slate-500 truncate tabular-nums">
-                      {wishlistProducts.length} saved
+                      {wishlistProducts.length} {lang === 'hi' ? 'सहेजे गए' : 'saved'}
                     </p>
                   </div>
                 </button>
@@ -5698,9 +6129,9 @@ export default function App() {
                     <i className="fa-solid fa-ticket text-sm"></i>
                   </span>
                   <div className="min-w-0">
-                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">Coupons</p>
+                    <p className="text-xs sm:text-sm font-extrabold text-slate-900">{t(lang, 'coupons')}</p>
                     <p className="text-[11px] text-slate-500 truncate tabular-nums">
-                      {activePromoCodes.length} available
+                      {activePromoCodes.length} {lang === 'hi' ? 'उपलब्ध' : 'available'}
                     </p>
                   </div>
                 </button>
@@ -5717,8 +6148,10 @@ export default function App() {
                     <p className="text-xs sm:text-sm font-extrabold text-slate-900">{t(lang, 'helpCenter')}</p>
                     <p className="text-[11px] text-slate-500 truncate tabular-nums">
                       {customerTickets.filter((tkt) => tkt.status !== 'Resolved').length > 0
-                        ? `${customerTickets.filter((tkt) => tkt.status !== 'Resolved').length} open ticket(s)`
-                        : 'Raise Support Ticket'}
+                        ? lang === 'hi'
+                          ? `${customerTickets.filter((tkt) => tkt.status !== 'Resolved').length} सक्रिय टिकट`
+                          : `${customerTickets.filter((tkt) => tkt.status !== 'Resolved').length} open ticket(s)`
+                        : t(lang, 'raiseSupportTicket')}
                     </p>
                   </div>
                 </button>
@@ -5730,6 +6163,7 @@ export default function App() {
                 transactions={walletTransactions}
                 onApplyReferralCode={(code) => applyReferralCodeFirestore(currentUser, code)}
                 onCopySuccess={(msg) => showRiderToast(msg, 'success')}
+                lang={lang}
               />
 
               {/* App Preferences & Security (Language EN/HI, Dark/Light Theme, 2FA) */}
@@ -5740,7 +6174,7 @@ export default function App() {
                     <span>{t(lang, 'appPreferences')}</span>
                   </h2>
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                    Synced
+                    {t(lang, 'synced')}
                   </span>
                 </div>
 
@@ -5832,7 +6266,7 @@ export default function App() {
                         : 'bg-[#2874F0] text-white hover:bg-[#1e60d5]'
                     }`}
                   >
-                    {currentUser.twoFactorEnabled ? 'Turn Off' : 'Enable 2FA'}
+                    {currentUser.twoFactorEnabled ? t(lang, 'turnOff') : t(lang, 'enable2fa')}
                   </button>
                 </div>
 
@@ -5876,10 +6310,10 @@ export default function App() {
                   <div>
                     <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
                       <i className="fa-solid fa-location-dot text-[#2874F0]"></i>
-                      <span>My Saved Addresses ({savedAddresses.length})</span>
+                      <span>{t(lang, 'savedAddresses')} ({savedAddresses.length})</span>
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Save multiple Home, Work &amp; Other addresses with Indian Pincode lookup
+                      {t(lang, 'savedAddressesHint')}
                     </p>
                   </div>
                   <button
@@ -5887,7 +6321,7 @@ export default function App() {
                     onClick={() => openAddressBook('manage')}
                     className="px-3.5 py-2 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold shrink-0 transition"
                   >
-                    Manage
+                    {t(lang, 'manage')}
                   </button>
                 </div>
                 {savedAddresses.length > 0 && (
@@ -5896,7 +6330,7 @@ export default function App() {
                       <div key={addr.id} className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs">
                         <div className="flex items-center gap-1.5">
                           <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-extrabold uppercase text-slate-700">
-                            {addr.label}
+                            {getLocalizedAddressLabel(addr.label, lang)}
                           </span>
                           <span className="font-bold text-slate-900 truncate">{addr.name}</span>
                         </div>
@@ -5914,7 +6348,7 @@ export default function App() {
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
                     <i className="fa-solid fa-heart text-[#E53935]"></i>
-                    <span>My Wishlist ({wishlistProducts.length})</span>
+                    <span>{t(lang, 'myWishlist')} ({wishlistProducts.length})</span>
                   </h2>
                   {wishlistProducts.length > 0 && (
                     <button
@@ -5922,13 +6356,13 @@ export default function App() {
                       onClick={() => setPage('cart')}
                       className="text-xs font-bold text-[#2874F0] hover:underline"
                     >
-                      Go to Cart
+                      {t(lang, 'goToCart')}
                     </button>
                   )}
                 </div>
                 {wishlistProducts.length === 0 ? (
                   <p className="text-xs text-slate-500">
-                    Tap the heart icon on any product or Save for Later in Cart to build your Wishlist.
+                    {t(lang, 'wishlistEmptyHint')}
                   </p>
                 ) : (
                   <div className="grid sm:grid-cols-2 gap-2.5">
@@ -5949,14 +6383,14 @@ export default function App() {
                               onClick={() => handleMoveWishlistToCart(wp)}
                               className="text-[11px] font-bold text-[#2874F0] hover:underline disabled:text-slate-400"
                             >
-                              {wp.stock <= 0 ? 'Out of Stock' : 'Move to Cart'}
+                              {wp.stock <= 0 ? t(lang, 'outOfStock') : t(lang, 'moveToCart')}
                             </button>
                             <button
                               type="button"
                               onClick={() => toggleWishlist(wp.id)}
                               className="text-[11px] font-semibold text-rose-600 hover:underline"
                             >
-                              Remove
+                              {t(lang, 'remove')}
                             </button>
                           </div>
                         </div>
@@ -5967,85 +6401,105 @@ export default function App() {
               </div>
 
               <form onSubmit={handleProfileSave} className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-                <h2 className="text-base font-bold text-slate-900">Account Details</h2>
+                <h2 className="text-base font-bold text-slate-900">{t(lang, 'accountDetails')}</h2>
                 <div className="grid sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">Full Name</label>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t(lang, 'fullName')}</label>
                     <input type="text" value={profName} onChange={(e) => setProfName(e.target.value)} required className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">Phone</label>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t(lang, 'phone')}</label>
                     <input type="tel" value={profPhone} onChange={(e) => setProfPhone(e.target.value)} className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">Email</label>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t(lang, 'email')}</label>
                   <input type="email" value={profEmail} onChange={(e) => setProfEmail(e.target.value)} className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">Delivery Address</label>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t(lang, 'deliveryAddress')}</label>
                   <textarea rows={3} value={profAddress} onChange={(e) => setProfAddress(e.target.value)} className="w-full p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
                 </div>
                 <button type="submit" className="w-full h-11 rounded-lg bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition">
-                  Save Profile Changes
+                  {t(lang, 'saveProfile')}
                 </button>
               </form>
 
               <form onSubmit={handlePasswordChange} className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-                <h2 className="text-base font-bold text-slate-900">Change Password</h2>
+                <h2 className="text-base font-bold text-slate-900">{t(lang, 'changePassword')}</h2>
                 <div className="grid sm:grid-cols-2 gap-4">
-                  <input type="password" value={currPass} onChange={(e) => setCurrPass(e.target.value)} required placeholder="Current Password" className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
-                  <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} required minLength={6} placeholder="New Password" className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
+                  <input type="password" value={currPass} onChange={(e) => setCurrPass(e.target.value)} required placeholder={t(lang, 'currentPassword')} className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
+                  <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} required minLength={6} placeholder={t(lang, 'newPassword')} className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
                 </div>
                 <button type="submit" className="w-full h-11 rounded-lg bg-[#FF9F00] text-white text-sm font-bold hover:bg-[#e89100] transition">
-                  Update Password
+                  {t(lang, 'updatePassword')}
                 </button>
               </form>
 
-              {/* Store Management · Partner & Admin Section */}
+              {/* Partner Portals (and Admin Portal exclusively for store owner / active Firestore admins) */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between px-1">
                   <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-                    Store Management · Partner &amp; Admin
+                    {canAccessAdminPortal
+                      ? t(lang, 'storeManagement')
+                      : t(lang, 'partnerPortals')}
                   </h2>
-                  <span className="text-[11px] font-semibold text-[#2874F0]">Smart Basket Portals</span>
+                  <span className="text-[11px] font-semibold text-[#2874F0]">{t(lang, 'smartBasketPortals')}</span>
                 </div>
 
-                {/* Always-Visible Admin Portal Entry Card */}
-                <div className="bg-white rounded-xl border border-blue-200 shadow-2xs p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-11 h-11 rounded-xl bg-[#2874F0] text-[#FFE500] flex items-center justify-center shrink-0 shadow-xs">
-                      <i className="fa-solid fa-shield-halved text-lg"></i>
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="text-sm font-extrabold text-slate-900">Admin Portal</h3>
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
-                            isVerifiedAdmin
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-blue-50 text-[#2874F0]'
-                          }`}
-                        >
-                          {isVerifiedAdmin ? 'Admin Verified' : 'Firebase Admin Sign-In'}
-                        </span>
+                {/* Admin Portal Entry Card — Strictly visible only to store owner & active Firestore admins */}
+                {canAccessAdminPortal && (
+                  <div className="bg-white rounded-xl border border-blue-200 shadow-2xs p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div className="w-11 h-11 rounded-xl bg-[#2874F0] text-[#FFE500] flex items-center justify-center shrink-0 shadow-xs">
+                        <i className="fa-solid fa-shield-halved text-lg"></i>
                       </div>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        {isVerifiedAdmin
-                          ? 'Manage products, orders, sellers, riders, promos & store settings'
-                          : 'Sign in with your Admin Firebase account or complete one-time Master Admin setup'}
-                      </p>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="text-sm font-extrabold text-slate-900">{t(lang, 'adminPortal')}</h3>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
+                              isVerifiedAdmin
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-blue-50 text-[#2874F0]'
+                            }`}
+                          >
+                            {isVerifiedAdmin
+                              ? lang === 'hi'
+                                ? 'एडमिन सत्यापित'
+                                : 'Admin Verified'
+                              : lang === 'hi'
+                              ? 'एडमिन लॉगिन'
+                              : 'Firebase Admin Sign-In'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {isVerifiedAdmin
+                            ? lang === 'hi'
+                              ? 'प्रोडक्ट्स, ऑर्डर, सेलर, राइडर, प्रोमो और स्टोर सेटिंग्स प्रबंधित करें'
+                              : 'Manage products, orders, sellers, riders, promos & store settings'
+                            : lang === 'hi'
+                            ? 'अपने एडमिन अकाउंट से लॉगिन करें या मास्टर एडमिन सेटअप पूरा करें'
+                            : 'Sign in with your Admin Firebase account or complete one-time Master Admin setup'}
+                        </p>
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={requestAdminAccess}
+                      className="px-4 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-extrabold hover:bg-[#1e60d5] transition shrink-0 whitespace-nowrap flex items-center justify-center gap-2"
+                    >
+                      <i className="fa-solid fa-shield-halved text-[#FFE500]"></i>
+                      <span>
+                        {isVerifiedAdmin
+                          ? t(lang, 'openAdminDashboard')
+                          : lang === 'hi'
+                          ? 'एडमिन पोर्टल लॉगिन'
+                          : 'Admin Portal Sign In'}
+                      </span>
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={requestAdminAccess}
-                    className="px-4 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-extrabold hover:bg-[#1e60d5] transition shrink-0 whitespace-nowrap flex items-center justify-center gap-2"
-                  >
-                    <i className="fa-solid fa-shield-halved text-[#FFE500]"></i>
-                    <span>{isVerifiedAdmin ? 'Open Admin Portal' : 'Admin Portal Sign In'}</span>
-                  </button>
-                </div>
+                )}
 
                 {/* Dedicated Seller Hub Card */}
                 <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 flex items-center justify-between gap-4">
@@ -6056,11 +6510,11 @@ export default function App() {
                     <div className="min-w-0">
                       <h3 className="text-sm font-extrabold text-slate-900 truncate">
                         {currentUser.isSeller
-                          ? `Seller Hub · ${currentUser.sellerStoreName || 'My Store'}`
-                          : 'Become a Seller / Seller Hub'}
+                          ? `${t(lang, 'sellerHub')} · ${currentUser.sellerStoreName || (lang === 'hi' ? 'मेरा स्टोर' : 'My Store')}`
+                          : t(lang, 'becomeSellerHubTitle')}
                       </h3>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        List your own products &amp; manage orders from your dedicated seller dashboard
+                        {t(lang, 'sellerHubDesc')}
                       </p>
                     </div>
                   </div>
@@ -6069,7 +6523,7 @@ export default function App() {
                     onClick={() => setMode('seller')}
                     className="px-4 py-2 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] transition shrink-0 whitespace-nowrap"
                   >
-                    {currentUser.isSeller ? 'Open Hub' : 'Start Selling'}
+                    {currentUser.isSeller ? t(lang, 'openHub') : t(lang, 'startSelling')}
                   </button>
                 </div>
 
@@ -6082,11 +6536,11 @@ export default function App() {
                     <div className="min-w-0">
                       <h3 className="text-sm font-extrabold text-slate-900 truncate">
                         {currentRider
-                          ? `Delivery Partner · ${currentRider.name} (${currentRider.riderId})`
-                          : 'Smart Basket Delivery Partner Fleet'}
+                          ? `${t(lang, 'deliveryPartnerLabel')} · ${currentRider.name} (${currentRider.riderId})`
+                          : t(lang, 'deliveryFleetTitle')}
                       </h3>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Sign in for live assigned deliveries &amp; GPS dispatch, or apply with KYC to join our fleet
+                        {t(lang, 'deliveryFleetDesc')}
                       </p>
                     </div>
                   </div>
@@ -6097,7 +6551,7 @@ export default function App() {
                       className="px-4 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition flex items-center justify-center gap-2"
                     >
                       <i className="fa-solid fa-motorcycle"></i>
-                      <span>{currentRider ? 'Open Rider Dashboard' : 'Delivery Partner Login'}</span>
+                      <span>{currentRider ? t(lang, 'openRiderDashboard') : t(lang, 'deliveryPartner')}</span>
                     </button>
                     <button
                       type="button"
@@ -6105,7 +6559,7 @@ export default function App() {
                       className="px-4 py-2.5 rounded-lg bg-[#0F172A] text-white text-xs font-bold hover:bg-slate-800 transition flex items-center justify-center gap-2"
                     >
                       <i className="fa-solid fa-id-card text-[#FFE500]"></i>
-                      <span>Join as Delivery Partner</span>
+                      <span>{t(lang, 'joinDeliveryPartner')}</span>
                     </button>
                   </div>
                 </div>
@@ -6115,8 +6569,8 @@ export default function App() {
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
                   <div>
-                    <h2 className="text-sm font-extrabold text-slate-900">Policies, Legal &amp; Support</h2>
-                    <p className="text-[11px] text-slate-500">Smart Basket commercial terms &amp; 7-day easy returns</p>
+                    <h2 className="text-sm font-extrabold text-slate-900">{t(lang, 'policiesLegalSupport')}</h2>
+                    <p className="text-[11px] text-slate-500">{t(lang, 'policiesSubtitle')}</p>
                   </div>
                   <i className="fa-solid fa-scale-balanced text-[#2874F0] text-sm"></i>
                 </div>
@@ -6125,25 +6579,34 @@ export default function App() {
                     [
                       {
                         key: 'privacy' as LegalPolicyKey,
-                        label: 'Privacy Policy',
-                        sub: 'Data protection, GPS usage & Razorpay payment security',
+                        label: t(lang, 'privacyPolicy'),
+                        sub:
+                          lang === 'hi'
+                            ? 'डेटा सुरक्षा, GPS उपयोग और Razorpay भुगतान सुरक्षा'
+                            : 'Data protection, GPS usage & Razorpay payment security',
                         icon: 'fa-user-shield',
                       },
                       {
                         key: 'terms' as LegalPolicyKey,
-                        label: 'Terms & Conditions',
-                        sub: 'Orders, pricing, COD/online payments & seller marketplace rules',
+                        label: t(lang, 'termsConditions'),
+                        sub:
+                          lang === 'hi'
+                            ? 'ऑर्डर, मूल्य, COD/ऑनलाइन भुगतान और सेलर नियम'
+                            : 'Orders, pricing, COD/online payments & seller marketplace rules',
                         icon: 'fa-file-contract',
                       },
                       {
                         key: 'refund' as LegalPolicyKey,
-                        label: 'Return & Refund Policy',
-                        sub: '7-Day Easy Return & Replacement · 5–7 business day refunds',
+                        label: t(lang, 'returnRefundPolicy'),
+                        sub:
+                          lang === 'hi'
+                            ? '7-दिन आसान रिटर्न और रिप्लेसमेंट · 5–7 कार्य दिवसों में रिफंड'
+                            : '7-Day Easy Return & Replacement · 5–7 business day refunds',
                         icon: 'fa-rotate-left',
                       },
                       {
                         key: 'contact' as LegalPolicyKey,
-                        label: 'Contact Us / Support',
+                        label: t(lang, 'contactUsSupport'),
                         sub: 'sabreensheikh545@gmail.com · Bawana, Delhi · 9 AM – 8 PM IST',
                         icon: 'fa-headset',
                       },
@@ -6175,7 +6638,7 @@ export default function App() {
                 onClick={handleCustomerLogout}
                 className="w-full h-11 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-sm font-bold flex items-center justify-center gap-2 hover:bg-rose-100 transition"
               >
-                <i className="fa-solid fa-right-from-bracket"></i> Logout
+                <i className="fa-solid fa-right-from-bracket"></i> {t(lang, 'logout')}
               </button>
             </main>
           )}
@@ -6188,12 +6651,12 @@ export default function App() {
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <h1 className="text-xl font-extrabold">
-                        {authTab === 'login' ? 'Login' : 'Create Account'}
+                        {authTab === 'login' ? t(lang, 'login') : t(lang, 'createAccount')}
                       </h1>
                       <p className="mt-1 text-xs text-blue-100 leading-relaxed">
                         {authTab === 'login'
-                          ? 'Get access to your Orders, Wishlist & Saved Addresses'
-                          : 'Sign up with your Name, Mobile Number & Email to start shopping'}
+                          ? t(lang, 'loginSubtitle')
+                          : t(lang, 'signupSubtitle')}
                       </p>
                     </div>
                     <div className="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
@@ -6216,7 +6679,7 @@ export default function App() {
                         : 'text-slate-600 border-transparent hover:text-slate-900'
                     }`}
                   >
-                    Login
+                    {t(lang, 'login')}
                   </button>
                   <button
                     type="button"
@@ -6230,7 +6693,7 @@ export default function App() {
                         : 'text-slate-600 border-transparent hover:text-slate-900'
                     }`}
                   >
-                    New User? Create Account
+                    {t(lang, 'newUserCreateAccount')}
                   </button>
                 </div>
 
@@ -6246,7 +6709,7 @@ export default function App() {
                     <form onSubmit={handleEmailLogin} className="space-y-4">
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          Email Address
+                          {t(lang, 'emailAddress')}
                         </label>
                         <input
                           type="email"
@@ -6254,14 +6717,14 @@ export default function App() {
                           onChange={(e) => setAuthEmail(e.target.value)}
                           required
                           autoComplete="email"
-                          placeholder="Enter your email"
+                          placeholder={t(lang, 'enterYourEmail')}
                           className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
                         />
                       </div>
 
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          Password
+                          {t(lang, 'password')}
                         </label>
                         <div className="relative">
                           <input
@@ -6270,7 +6733,7 @@ export default function App() {
                             onChange={(e) => setAuthPassword(e.target.value)}
                             required
                             autoComplete="current-password"
-                            placeholder="Enter your password"
+                            placeholder={t(lang, 'enterYourPassword')}
                             className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
                           />
                           <button
@@ -6285,23 +6748,23 @@ export default function App() {
                       </div>
 
                       <p className="text-[11px] text-slate-500 leading-relaxed">
-                        By continuing, you agree to Smart Basket&apos;s{' '}
+                        {lang === 'hi' ? 'जारी रखकर, आप स्मार्ट बास्केट के ' : "By continuing, you agree to Smart Basket's "}
                         <button
                           type="button"
                           onClick={() => setActiveLegalPolicy('terms')}
                           className="text-[#2874F0] font-semibold hover:underline"
                         >
-                          Terms &amp; Conditions
+                          {t(lang, 'termsConditions')}
                         </button>{' '}
-                        and{' '}
+                        {lang === 'hi' ? 'और ' : 'and '}
                         <button
                           type="button"
                           onClick={() => setActiveLegalPolicy('privacy')}
                           className="text-[#2874F0] font-semibold hover:underline"
                         >
-                          Privacy Policy
+                          {t(lang, 'privacyPolicy')}
                         </button>
-                        .
+                        {lang === 'hi' ? ' से सहमत होते हैं।' : '.'}
                       </p>
 
                       <button
@@ -6309,7 +6772,7 @@ export default function App() {
                         disabled={authBusy}
                         className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:opacity-60 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
                       >
-                        <span>{authBusy ? 'Signing in...' : 'Login'}</span>
+                        <span>{authBusy ? t(lang, 'signingIn') : t(lang, 'login')}</span>
                         <i className="fa-solid fa-arrow-right text-xs"></i>
                       </button>
                     </form>
@@ -6317,7 +6780,7 @@ export default function App() {
                     <form onSubmit={handleEmailSignup} className="space-y-4">
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          Full Name
+                          {t(lang, 'fullName')}
                         </label>
                         <input
                           type="text"
@@ -6325,14 +6788,14 @@ export default function App() {
                           onChange={(e) => setAuthName(e.target.value)}
                           required
                           autoComplete="name"
-                          placeholder="Enter your full name"
+                          placeholder={t(lang, 'enterFullName')}
                           className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
                         />
                       </div>
 
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          Mobile Number
+                          {t(lang, 'mobileNumber')}
                         </label>
                         <div className="flex items-center rounded-lg border border-slate-300 bg-slate-50 focus-within:border-[#2874F0] focus-within:bg-white overflow-hidden transition">
                           <span className="px-3 h-11 flex items-center justify-center bg-slate-100 border-r border-slate-200 text-xs font-bold text-slate-700 shrink-0">
@@ -6346,7 +6809,7 @@ export default function App() {
                             onChange={(e) => setAuthPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
                             required
                             autoComplete="tel-national"
-                            placeholder="10-digit mobile number"
+                            placeholder={t(lang, 'tenDigitMobile')}
                             className="w-full h-11 px-3.5 bg-transparent text-sm font-medium text-slate-900 placeholder-slate-400 focus:outline-none"
                           />
                         </div>
@@ -6354,7 +6817,7 @@ export default function App() {
 
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          Email Address
+                          {t(lang, 'emailAddress')}
                         </label>
                         <input
                           type="email"
@@ -6362,14 +6825,14 @@ export default function App() {
                           onChange={(e) => setAuthEmail(e.target.value)}
                           required
                           autoComplete="email"
-                          placeholder="Enter your email"
+                          placeholder={t(lang, 'enterYourEmail')}
                           className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
                         />
                       </div>
 
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          Password
+                          {t(lang, 'password')}
                         </label>
                         <div className="relative">
                           <input
@@ -6379,7 +6842,7 @@ export default function App() {
                             required
                             minLength={6}
                             autoComplete="new-password"
-                            placeholder="Minimum 6 characters"
+                            placeholder={t(lang, 'minSixChars')}
                             className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
                           />
                           <button
@@ -6398,7 +6861,7 @@ export default function App() {
                         disabled={authBusy}
                         className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:opacity-60 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
                       >
-                        <span>{authBusy ? 'Creating Account...' : 'Create Account'}</span>
+                        <span>{authBusy ? t(lang, 'creatingAccount') : t(lang, 'createAccount')}</span>
                         <i className="fa-solid fa-user-check text-xs"></i>
                       </button>
                     </form>
@@ -6406,7 +6869,7 @@ export default function App() {
 
                   <div className="my-5 flex items-center gap-3">
                     <div className="flex-1 h-px bg-slate-200" />
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">OR</span>
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">{t(lang, 'orDivider')}</span>
                     <div className="flex-1 h-px bg-slate-200" />
                   </div>
 
@@ -6434,22 +6897,24 @@ export default function App() {
                         d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"
                       />
                     </svg>
-                    <span>Continue with Google</span>
+                    <span>{t(lang, 'continueWithGoogle')}</span>
                   </button>
 
-                  {/* Store Management · Partner & Admin Portals */}
+                  {/* Partner Portals (Admin Portal hidden from unauthorized users) */}
                   <div className="mt-5 pt-4 border-t border-slate-200 space-y-2.5">
                     <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 text-center">
-                      Store Management · Partner &amp; Admin
+                      {canAccessAdminPortal ? t(lang, 'storeManagement') : t(lang, 'deliveryPartnerPortals')}
                     </p>
-                    <button
-                      type="button"
-                      onClick={requestAdminAccess}
-                      className="w-full h-11 px-3 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition flex items-center justify-center gap-2 shadow-2xs"
-                    >
-                      <i className="fa-solid fa-shield-halved text-[#FFE500]"></i>
-                      <span>Admin Portal (Sign In / Setup)</span>
-                    </button>
+                    {canAccessAdminPortal && (
+                      <button
+                        type="button"
+                        onClick={requestAdminAccess}
+                        className="w-full h-11 px-3 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition flex items-center justify-center gap-2 shadow-2xs"
+                      >
+                        <i className="fa-solid fa-shield-halved text-[#FFE500]"></i>
+                        <span>{t(lang, 'adminPortal')}</span>
+                      </button>
+                    )}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <button
                         type="button"
@@ -6457,7 +6922,7 @@ export default function App() {
                         className="h-11 px-3 rounded-lg bg-blue-50 border border-blue-200 hover:bg-blue-100 text-[#2874F0] text-xs font-extrabold transition flex items-center justify-center gap-2"
                       >
                         <i className="fa-solid fa-motorcycle"></i>
-                        <span>Delivery Partner Login</span>
+                        <span>{t(lang, 'deliveryPartner')}</span>
                       </button>
                       <button
                         type="button"
@@ -6465,7 +6930,7 @@ export default function App() {
                         className="h-11 px-3 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold transition flex items-center justify-center gap-2"
                       >
                         <i className="fa-solid fa-user-plus text-[#FFE500]"></i>
-                        <span>Join as Delivery Partner</span>
+                        <span>{t(lang, 'joinDeliveryPartner')}</span>
                       </button>
                     </div>
                   </div>
@@ -6475,15 +6940,15 @@ export default function App() {
               {/* Guest Legal & Policy Links Footer */}
               <div className="mt-4 bg-white rounded-xl border border-slate-200 p-4 space-y-2.5">
                 <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
-                  Smart Basket Policies &amp; Support
+                  {t(lang, 'smartBasketPolicies')}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {(
                     [
-                      { key: 'privacy' as LegalPolicyKey, label: 'Privacy Policy' },
-                      { key: 'terms' as LegalPolicyKey, label: 'Terms & Conditions' },
-                      { key: 'refund' as LegalPolicyKey, label: 'Return & Refund Policy' },
-                      { key: 'contact' as LegalPolicyKey, label: 'Contact Us' },
+                      { key: 'privacy' as LegalPolicyKey, label: t(lang, 'privacyPolicy') },
+                      { key: 'terms' as LegalPolicyKey, label: t(lang, 'termsConditions') },
+                      { key: 'refund' as LegalPolicyKey, label: t(lang, 'returnRefundPolicy') },
+                      { key: 'contact' as LegalPolicyKey, label: t(lang, 'contactUs') },
                     ] as const
                   ).map((item) => (
                     <button
@@ -6507,23 +6972,25 @@ export default function App() {
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-extrabold tracking-tight text-slate-900">
-                      Smart Basket
+                      {lang === 'hi' ? 'स्मार्ट बास्केट' : 'Smart Basket'}
                     </span>
                     <span className="text-[10px] font-bold text-[#2874F0] bg-blue-50 px-2 py-0.5 rounded">
-                      Bawana Main Hub · 110039
+                      {lang === 'hi' ? 'बवाना मुख्य हब · 110039' : 'Bawana Main Hub · 110039'}
                     </span>
                   </div>
                   <p className="text-xs text-slate-500">
-                    JJ Colony, Bawana, New Delhi - 110039 · Razorpay Verified &amp; Cash on Delivery
+                    {lang === 'hi'
+                      ? 'जेजे कॉलोनी, बवाना, नई दिल्ली - 110039 · Razorpay सत्यापित और कैश ऑन डिलीवरी'
+                      : 'JJ Colony, Bawana, New Delhi - 110039 · Razorpay Verified & Cash on Delivery'}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-semibold">
                   {(
                     [
-                      { key: 'privacy' as LegalPolicyKey, label: 'Privacy Policy' },
-                      { key: 'terms' as LegalPolicyKey, label: 'Terms & Conditions' },
-                      { key: 'refund' as LegalPolicyKey, label: 'Return & Refund Policy' },
-                      { key: 'contact' as LegalPolicyKey, label: 'Contact Us' },
+                      { key: 'privacy' as LegalPolicyKey, label: t(lang, 'privacyPolicy') },
+                      { key: 'terms' as LegalPolicyKey, label: t(lang, 'termsConditions') },
+                      { key: 'refund' as LegalPolicyKey, label: t(lang, 'returnRefundPolicy') },
+                      { key: 'contact' as LegalPolicyKey, label: t(lang, 'contactUs') },
                     ] as const
                   ).map((item) => (
                     <button
@@ -6540,29 +7007,114 @@ export default function App() {
             </footer>
           )}
 
-          {/* Floating AI Shopping Assistant & Live Chat / WhatsApp Launcher */}
+          {/* Sleek Compact 44x44 Circular Floating Help & AI Button */}
           {page !== 'checkout' && page !== 'login' && (
-            <div className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-6 right-3.5 z-40 flex flex-col items-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => setAiAssistantOpen(true)}
-                aria-label="Open Smart Basket AI Shopping Assistant"
-                className="min-h-[44px] px-3.5 rounded-full bg-[#0F172A] hover:bg-slate-800 text-white shadow-lg border border-slate-700 flex items-center gap-2 text-xs font-extrabold transition"
+            <button
+              type="button"
+              onClick={() => setHelpSheetOpen(true)}
+              aria-label={t(lang, 'helpSheetTitle')}
+              title={t(lang, 'helpSheetTitle')}
+              className="fixed bottom-20 right-4 md:bottom-6 md:right-5 z-40 w-11 h-11 rounded-full bg-[#2874F0] hover:bg-[#1e60d5] active:scale-95 text-white shadow-md hover:shadow-lg ring-2 ring-white/90 flex items-center justify-center transition"
+            >
+              <i className="fa-solid fa-headset text-base"></i>
+              <span
+                aria-hidden="true"
+                className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#FFE500] border-2 border-[#2874F0]"
+              />
+            </button>
+          )}
+
+          {/* Sleek Bottom Sheet Menu: Smart Basket Help & AI Assistant */}
+          {helpSheetOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 backdrop-blur-xs p-0 sm:p-4"
+              onClick={() => setHelpSheetOpen(false)}
+            >
+              <div
+                className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl bg-white shadow-2xl border border-slate-200/90 overflow-hidden pb-[env(safe-area-inset-bottom)]"
+                onClick={(e) => e.stopPropagation()}
               >
-                <i className="fa-solid fa-wand-magic-sparkles text-[#FFE500] text-sm"></i>
-                <span className="hidden sm:inline">{t(lang, 'aiAssistant')}</span>
-                <span className="sm:hidden">AI</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setLiveChatOpen(true)}
-                aria-label="Open Live Chat and WhatsApp Support"
-                className="min-h-[44px] px-3.5 rounded-full bg-[#25D366] hover:bg-[#1ebe5d] text-white shadow-lg flex items-center gap-2 text-xs font-extrabold transition"
-              >
-                <i className="fa-brands fa-whatsapp text-base"></i>
-                <span className="hidden sm:inline">{t(lang, 'liveChatSupport')}</span>
-                <span className="sm:hidden">{lang === 'hi' ? 'चैट' : 'Chat'}</span>
-              </button>
+                {/* Mobile Drag Handle */}
+                <div className="sm:hidden pt-2.5 pb-1 flex justify-center">
+                  <span className="w-10 h-1 rounded-full bg-slate-300" />
+                </div>
+
+                {/* Sheet Header */}
+                <div className="px-5 pt-3 pb-3.5 border-b border-slate-100 flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-9 h-9 rounded-full bg-blue-50 text-[#2874F0] flex items-center justify-center shrink-0">
+                      <i className="fa-solid fa-headset text-sm"></i>
+                    </span>
+                    <div className="min-w-0">
+                      <h3 className="text-sm sm:text-base font-extrabold text-slate-900 leading-snug">
+                        {t(lang, 'helpSheetTitle')}
+                      </h3>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        {t(lang, 'helpSheetSubtitle')}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setHelpSheetOpen(false)}
+                    aria-label={t(lang, 'cancel')}
+                    className="w-8 h-8 rounded-full text-slate-500 hover:bg-slate-100 flex items-center justify-center shrink-0 transition"
+                  >
+                    <i className="fa-solid fa-xmark text-sm"></i>
+                  </button>
+                </div>
+
+                {/* Two Sleek Action Options */}
+                <div className="p-4 space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHelpSheetOpen(false);
+                      setAiAssistantOpen(true);
+                    }}
+                    className="w-full p-3.5 rounded-xl border border-slate-200 hover:border-[#2874F0] hover:bg-blue-50/40 active:scale-[0.99] transition flex items-center justify-between gap-3 text-left"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-10 h-10 rounded-full bg-[#0F172A] text-[#FFE500] flex items-center justify-center shrink-0 shadow-xs">
+                        <i className="fa-solid fa-wand-magic-sparkles text-sm"></i>
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-extrabold text-slate-900 leading-tight">
+                          {t(lang, 'askAiAssistant')}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">
+                          {t(lang, 'askAiAssistantDesc')}
+                        </p>
+                      </div>
+                    </div>
+                    <i className="fa-solid fa-chevron-right text-xs text-slate-400 shrink-0"></i>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHelpSheetOpen(false);
+                      setLiveChatOpen(true);
+                    }}
+                    className="w-full p-3.5 rounded-xl border border-slate-200 hover:border-[#25D366] hover:bg-emerald-50/50 active:scale-[0.99] transition flex items-center justify-between gap-3 text-left"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-10 h-10 rounded-full bg-[#25D366] text-white flex items-center justify-center shrink-0 shadow-xs">
+                        <i className="fa-brands fa-whatsapp text-lg"></i>
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-extrabold text-slate-900 leading-tight">
+                          {t(lang, 'whatsappLiveSupport')}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">
+                          {t(lang, 'whatsappLiveSupportDesc')}
+                        </p>
+                      </div>
+                    </div>
+                    <i className="fa-solid fa-chevron-right text-xs text-slate-400 shrink-0"></i>
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
@@ -6694,7 +7246,7 @@ export default function App() {
                   onClick={() => setModal((m) => ({ ...m, open: false }))}
                   className="px-4 py-2 rounded-lg text-sm font-semibold text-slate-600 hover:bg-slate-100"
                 >
-                  Cancel
+                  {t(lang, 'cancel')}
                 </button>
               )}
               <button
@@ -6718,7 +7270,9 @@ export default function App() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs">
           <div className="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-              <h3 className="text-base font-extrabold text-slate-900">Coupons &amp; Offers</h3>
+              <h3 className="text-base font-extrabold text-slate-900">
+                {lang === 'hi' ? 'कूपन और ऑफ़र' : 'Coupons & Offers'}
+              </h3>
               <button
                 type="button"
                 onClick={() => setCouponModalOpen(false)}
@@ -6744,14 +7298,14 @@ export default function App() {
                     setCouponDraft(e.target.value.toUpperCase());
                     if (couponError) setCouponError('');
                   }}
-                  placeholder="Enter coupon code (e.g. SMART50)"
+                  placeholder={lang === 'hi' ? 'कूपन कोड दर्ज करें (जैसे SMART50)' : 'Enter coupon code (e.g. SMART50)'}
                   className="flex-1 h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-semibold uppercase focus:bg-white focus:border-[#2874F0] focus:outline-none"
                 />
                 <button
                   type="submit"
                   className="px-4 h-11 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition shrink-0"
                 >
-                  Apply
+                  {t(lang, 'apply')}
                 </button>
               </form>
 
@@ -6762,7 +7316,7 @@ export default function App() {
               <div className="space-y-2.5 max-h-72 overflow-y-auto">
                 {activePromoCodes.length === 0 ? (
                   <p className="text-xs text-slate-500 text-center py-4">
-                    No active promo codes available right now.
+                    {lang === 'hi' ? 'अभी कोई सक्रिय प्रोमो कोड उपलब्ध नहीं है।' : 'No active promo codes available right now.'}
                   </p>
                 ) : (
                   activePromoCodes.map((c) => {
@@ -6771,7 +7325,11 @@ export default function App() {
                     const eligible = currentSubtotal >= c.minOrderValue;
                     const promoTitle =
                       c.discountType === 'percent'
-                        ? `${c.discountValue}% Off${c.maxDiscount ? ` (up to ${formatINR(c.maxDiscount)})` : ''}`
+                        ? lang === 'hi'
+                          ? `${c.discountValue}% छूट${c.maxDiscount ? ` (${formatINR(c.maxDiscount)} तक)` : ''}`
+                          : `${c.discountValue}% Off${c.maxDiscount ? ` (up to ${formatINR(c.maxDiscount)})` : ''}`
+                        : lang === 'hi'
+                        ? `सीधे ${formatINR(c.discountValue)} की छूट`
                         : `Flat ${formatINR(c.discountValue)} Off`;
                     return (
                       <div
@@ -6788,7 +7346,10 @@ export default function App() {
                             <span className="text-xs font-bold text-slate-900">{promoTitle}</span>
                           </div>
                           <p className="text-[11px] text-slate-500 mt-0.5">
-                            {c.description || `Valid on orders of ${formatINR(c.minOrderValue)} & above`}
+                            {c.description ||
+                              (lang === 'hi'
+                                ? `${formatINR(c.minOrderValue)} और उससे अधिक के ऑर्डर पर मान्य`
+                                : `Valid on orders of ${formatINR(c.minOrderValue)} & above`)}
                           </p>
                         </div>
                         {isApplied ? (
@@ -6797,7 +7358,7 @@ export default function App() {
                             onClick={() => setAppliedCouponCode('')}
                             className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-600 text-xs font-bold shrink-0"
                           >
-                            Remove
+                            {t(lang, 'remove')}
                           </button>
                         ) : (
                           <button
@@ -6806,7 +7367,7 @@ export default function App() {
                             onClick={() => handleApplyCouponCode(c.code, currentSubtotal)}
                             className="px-3.5 py-1.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
                           >
-                            Apply
+                            {t(lang, 'apply')}
                           </button>
                         )}
                       </div>
@@ -7307,6 +7868,7 @@ export default function App() {
         product={reviewModalTarget?.product || null}
         order={reviewModalTarget?.order || null}
         existingReview={reviewModalTarget?.existing || null}
+        lang={lang}
         onClose={() => setReviewModalTarget(null)}
         onSubmit={handleSubmitVerifiedReview}
       />

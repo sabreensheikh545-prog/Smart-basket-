@@ -15,6 +15,7 @@ import {
   applyCatalogFiltersAndSort,
 } from './ShopSortFilterBar';
 import { SmartSearchBar } from './SmartSearchBar';
+import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
 
 interface Props {
   categories: Category[];
@@ -39,6 +40,7 @@ interface Props {
     sortBy?: CatalogSortOption;
   }) => void;
   showModal: (opts: { title: string; message: string; type?: 'info' | 'success' | 'error' }) => void;
+  lang?: AppLanguage;
 }
 
 interface SidebarCategoryItem {
@@ -75,6 +77,7 @@ export const CategoriesView: React.FC<Props> = ({
   onBackHome,
   onOpenAdmin,
   onOpenSeller,
+  lang = 'en',
 }) => {
   const [selectedKey, setSelectedKey] = useState<string>('all');
   const [sortBy, setSortBy] = useState<CatalogSortOption>('relevance');
@@ -184,6 +187,9 @@ export const CategoriesView: React.FC<Props> = ({
 
   const hasActiveFilterOrSearch =
     filters.priceRanges.length > 0 ||
+    (filters.minPrice || 0) > 0 ||
+    (filters.maxPrice || 0) > 0 ||
+    (filters.minRating || 0) > 0 ||
     filters.categoryIds.length > 0 ||
     filters.inStockOnly ||
     sortBy !== 'relevance' ||
@@ -204,7 +210,7 @@ export const CategoriesView: React.FC<Props> = ({
               <i className="fa-solid fa-arrow-left text-base"></i>
             </button>
             <h1 className="text-base sm:text-lg font-extrabold tracking-tight truncate">
-              All Categories
+              {t(lang, 'allCategories')}
             </h1>
           </div>
 
@@ -239,6 +245,7 @@ export const CategoriesView: React.FC<Props> = ({
             <SmartSearchBar
               value={searchQuery}
               variant="mobile"
+              lang={lang}
               products={products}
               categories={categories}
               onChange={(val) => onSearchChange(val)}
@@ -301,7 +308,7 @@ export const CategoriesView: React.FC<Props> = ({
                       isActive ? 'font-extrabold text-[#2874F0]' : 'font-semibold text-slate-700'
                     }`}
                   >
-                    {item.label}
+                    {getLocalizedCategoryName(item.label, lang)}
                   </span>
                   <span className="text-[10px] font-medium text-slate-400 tabular-nums">
                     {count}
@@ -319,12 +326,13 @@ export const CategoriesView: React.FC<Props> = ({
             <div className="min-w-0">
               <h2 className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
                 {activeSidebarItem.label === 'All'
-                  ? 'All Products'
-                  : activeSidebarItem.label}
+                  ? t(lang, 'allProducts')
+                  : getLocalizedCategoryName(activeSidebarItem.label, lang)}
               </h2>
               <p className="text-[11px] sm:text-xs text-slate-500 font-medium tabular-nums">
-                {displayedProducts.length}{' '}
-                {displayedProducts.length === 1 ? 'product' : 'products'} available
+                {lang === 'hi'
+                  ? `${displayedProducts.length} प्रोडक्ट्स उपलब्ध`
+                  : `${displayedProducts.length} ${displayedProducts.length === 1 ? 'product' : 'products'} available`}
               </p>
             </div>
 
@@ -334,7 +342,7 @@ export const CategoriesView: React.FC<Props> = ({
                 onClick={handleResetAllFilters}
                 className="text-xs font-bold text-[#2874F0] hover:underline shrink-0 whitespace-nowrap"
               >
-                Reset
+                {t(lang, 'reset')}
               </button>
             )}
           </div>
@@ -352,9 +360,11 @@ export const CategoriesView: React.FC<Props> = ({
             onResetAll={handleResetAllFilters}
             categories={categories}
             allProducts={categoryScopedProducts}
+            reviewStats={reviewStats}
             searchQuery={searchQuery}
             stickyTopClass="top-[52px]"
             hideCategoryFilter={activeSidebarItem.key !== 'all'}
+            lang={lang}
           />
 
           {/* Right Pane Content */}
@@ -380,10 +390,10 @@ export const CategoriesView: React.FC<Props> = ({
                 </div>
                 <div className="space-y-1 max-w-sm mx-auto">
                   <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
-                    No products listed yet
+                    {t(lang, 'noProductsYet')}
                   </h3>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    Add products from Admin or Seller Dashboard to go live in Smart Basket.
+                    {t(lang, 'noProductsYetDesc')}
                   </p>
                 </div>
                 {(onOpenAdmin || onOpenSeller) && (
@@ -394,7 +404,7 @@ export const CategoriesView: React.FC<Props> = ({
                         onClick={onOpenAdmin}
                         className="px-4 h-9 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold transition whitespace-nowrap"
                       >
-                        Open Admin Panel
+                        {t(lang, 'openAdminPanel')}
                       </button>
                     )}
                     {onOpenSeller && (
@@ -403,7 +413,7 @@ export const CategoriesView: React.FC<Props> = ({
                         onClick={onOpenSeller}
                         className="px-4 h-9 rounded-lg bg-[#FB641B] hover:bg-[#e55812] text-white text-xs font-bold transition whitespace-nowrap"
                       >
-                        Open Seller Hub
+                        {t(lang, 'sellOnSmartBasket')}
                       </button>
                     )}
                   </div>
@@ -417,11 +427,17 @@ export const CategoriesView: React.FC<Props> = ({
                 </div>
                 <div className="space-y-1 max-w-xs mx-auto">
                   <h3 className="text-sm font-extrabold text-slate-900">
-                    No products found in {activeSidebarItem.label}
+                    {lang === 'hi'
+                      ? `${getLocalizedCategoryName(activeSidebarItem.label, lang)} में कोई प्रोडक्ट नहीं मिला`
+                      : `No products found in ${getLocalizedCategoryName(activeSidebarItem.label, lang)}`}
                   </h3>
                   <p className="text-xs text-slate-500">
                     {hasActiveFilterOrSearch
-                      ? 'Try adjusting your Sort, Filter, or search term.'
+                      ? lang === 'hi'
+                        ? 'कृपया अपना क्रम, फ़िल्टर या खोज शब्द बदलकर देखें।'
+                        : 'Try adjusting your Sort, Filter, or search term.'
+                      : lang === 'hi'
+                      ? 'इस कैटेगरी में अभी कोई प्रोडक्ट उपलब्ध नहीं है।'
                       : 'No products have been listed in this category yet.'}
                   </p>
                 </div>
@@ -432,7 +448,7 @@ export const CategoriesView: React.FC<Props> = ({
                       onClick={handleResetAllFilters}
                       className="px-4 h-9 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold transition"
                     >
-                      Clear Filters
+                      {t(lang, 'clearFilters')}
                     </button>
                   )}
                   {activeSidebarItem.key !== 'all' && (
@@ -441,7 +457,7 @@ export const CategoriesView: React.FC<Props> = ({
                       onClick={() => handleSelectSidebarCategory('all')}
                       className="px-4 h-9 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-bold transition"
                     >
-                      View All Products
+                      {t(lang, 'viewAllProducts')}
                     </button>
                   )}
                 </div>
@@ -494,7 +510,7 @@ export const CategoriesView: React.FC<Props> = ({
                         </div>
                         {isOutOfStock && (
                           <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-extrabold uppercase tracking-wide shadow-xs">
-                            Out of Stock
+                            {t(lang, 'outOfStock')}
                           </span>
                         )}
                         {onToggleWishlist && (
@@ -536,7 +552,7 @@ export const CategoriesView: React.FC<Props> = ({
                             </>
                           ) : (
                             <span className="text-[10px] sm:text-[11px] text-slate-400 font-medium">
-                              New Arrival
+                              {t(lang, 'newArrival')}
                             </span>
                           )}
                         </div>
@@ -552,7 +568,7 @@ export const CategoriesView: React.FC<Props> = ({
                           )}
                           {discount > 0 && (
                             <span className="text-[10px] sm:text-xs font-bold text-[#388E3C] tabular-nums">
-                              {discount}% off
+                              {discount}% {t(lang, 'offLabel')}
                             </span>
                           )}
                         </div>
@@ -560,11 +576,11 @@ export const CategoriesView: React.FC<Props> = ({
                         <div className="mt-auto pt-1.5">
                           {isOutOfStock ? (
                             <span className="text-[10px] sm:text-[11px] font-extrabold text-rose-600">
-                              Out of Stock
+                              {t(lang, 'outOfStock')}
                             </span>
                           ) : isLowStock ? (
                             <span className="text-[10px] sm:text-[11px] font-extrabold text-rose-600">
-                              Only {prod.stock} left
+                              {lang === 'hi' ? `केवल ${prod.stock} बचे हैं` : `Only ${prod.stock} left`}
                             </span>
                           ) : (
                             <span
@@ -573,7 +589,9 @@ export const CategoriesView: React.FC<Props> = ({
                               }`}
                             >
                               {isFreeDelivery
-                                ? 'Free Delivery'
+                                ? t(lang, 'freeDelivery')
+                                : lang === 'hi'
+                                ? `${formatINR(freeDeliveryThreshold)} से अधिक पर मुफ़्त डिलीवरी`
                                 : `Free delivery above ${formatINR(freeDeliveryThreshold)}`}
                             </span>
                           )}

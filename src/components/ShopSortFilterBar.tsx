@@ -7,6 +7,7 @@ import {
   PriceRangeBucket,
   Product,
 } from '../types';
+import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
 
 export interface ProductReviewStatSummary {
   avg: number;
@@ -14,7 +15,7 @@ export interface ProductReviewStatSummary {
 }
 
 export const SORT_OPTIONS: { id: CatalogSortOption; label: string }[] = [
-  { id: 'relevance', label: 'Popularity' },
+  { id: 'relevance', label: 'Relevance' },
   { id: 'price_asc', label: 'Price: Low to High' },
   { id: 'price_desc', label: 'Price: High to Low' },
   { id: 'top_rated', label: 'Top Rated' },
@@ -37,9 +38,15 @@ export function matchesPriceBuckets(price: number, buckets: PriceRangeBucket[]):
 }
 
 export function countActiveCatalogFilters(filters: CatalogFilterState, maxPrice = 0): number {
+  const hasCustomSliderRange =
+    (typeof filters.minPrice === 'number' && filters.minPrice > 0) ||
+    (typeof filters.maxPrice === 'number' && filters.maxPrice > 0);
+  const hasMinRating = typeof filters.minRating === 'number' && filters.minRating > 0;
   return (
     filters.priceRanges.length +
+    (hasCustomSliderRange ? 1 : 0) +
     filters.categoryIds.length +
+    (hasMinRating ? 1 : 0) +
     (filters.inStockOnly ? 1 : 0) +
     (maxPrice > 0 ? 1 : 0)
   );
@@ -62,7 +69,18 @@ export function applyCatalogFiltersAndSort(params: {
     if (filters.categoryIds.length > 0 && !filters.categoryIds.includes(p.cat_id)) return false;
     if (filters.inStockOnly && p.stock <= 0) return false;
     if (!matchesPriceBuckets(p.price, filters.priceRanges)) return false;
+    if (typeof filters.minPrice === 'number' && filters.minPrice > 0 && p.price < filters.minPrice) {
+      return false;
+    }
+    if (typeof filters.maxPrice === 'number' && filters.maxPrice > 0 && p.price > filters.maxPrice) {
+      return false;
+    }
     if (maxPrice > 0 && p.price > maxPrice) return false;
+    if (typeof filters.minRating === 'number' && filters.minRating > 0) {
+      const stat = reviewStats?.get(p.id);
+      const effectiveRating = stat && stat.count > 0 ? stat.avg : Number(p.rating || 0);
+      if (effectiveRating < filters.minRating) return false;
+    }
 
     if (q) {
       const catName = catNameById.get(p.cat_id) || '';
@@ -119,13 +137,15 @@ interface Props {
   onResetAll: () => void;
   categories: Category[];
   allProducts: Product[];
+  reviewStats?: Map<number, ProductReviewStatSummary>;
   searchQuery?: string;
   maxPrice?: number;
   stickyTopClass?: string;
   hideCategoryFilter?: boolean;
+  lang?: AppLanguage;
 }
 
-type FilterPaneTab = 'price' | 'category' | 'availability';
+type FilterPaneTab = 'price' | 'category' | 'rating' | 'availability';
 
 export const ShopSortFilterBar: React.FC<Props> = ({
   sortBy,
@@ -135,15 +155,25 @@ export const ShopSortFilterBar: React.FC<Props> = ({
   onResetAll,
   categories,
   allProducts,
+  reviewStats,
   searchQuery = '',
   maxPrice = 0,
   stickyTopClass = 'top-[96px] md:top-[56px]',
   hideCategoryFilter = false,
+  lang = 'en',
 }) => {
   const [sortSheetOpen, setSortSheetOpen] = useState(false);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [activeFilterTab, setActiveFilterTab] = useState<FilterPaneTab>('price');
   const [draftFilters, setDraftFilters] = useState<CatalogFilterState>(filters);
+
+  const catalogMaxPrice = useMemo(() => {
+    const highest = allProducts.reduce((acc, p) => Math.max(acc, Number(p.price || 0)), 0);
+    if (highest <= 0) return 10000;
+    return Math.max(1000, Math.ceil(highest / 500) * 500);
+  }, [allProducts]);
+
+  const sliderStep = catalogMaxPrice > 20000 ? 500 : catalogMaxPrice > 5000 ? 100 : 50;
 
   useEffect(() => {
     if (filterSheetOpen) {
@@ -154,8 +184,21 @@ export const ShopSortFilterBar: React.FC<Props> = ({
     }
   }, [filterSheetOpen, filters, hideCategoryFilter, activeFilterTab]);
 
+  const getSortLabel = (id: CatalogSortOption) => {
+    if (id === 'price_asc') return t(lang, 'priceLowToHigh');
+    if (id === 'price_desc') return t(lang, 'priceHighToLow');
+    if (id === 'top_rated') return t(lang, 'topRated');
+    return t(lang, 'relevance');
+  };
+
+  const getPriceBucketLabel = (id: PriceRangeBucket) => {
+    if (id === 'under_500') return lang === 'hi' ? '₹500 से कम' : 'Under ₹500';
+    if (id === '500_2000') return '₹500 – ₹2,000';
+    return lang === 'hi' ? '₹2,000 से अधिक' : 'Above ₹2,000';
+  };
+
   const activeFilterCount = countActiveCatalogFilters(filters, maxPrice);
-  const activeSortLabel = SORT_OPTIONS.find((o) => o.id === sortBy)?.label || 'Popularity';
+  const activeSortLabel = getSortLabel(sortBy);
 
   const draftMatchCount = useMemo(
     () =>
@@ -165,8 +208,9 @@ export const ShopSortFilterBar: React.FC<Props> = ({
         searchQuery,
         filters: draftFilters,
         sortBy,
+        reviewStats,
       }).length,
-    [allProducts, categories, searchQuery, draftFilters, sortBy]
+    [allProducts, categories, searchQuery, draftFilters, sortBy, reviewStats]
   );
 
   const toggleDraftPriceRange = (bucket: PriceRangeBucket) => {
@@ -187,8 +231,32 @@ export const ShopSortFilterBar: React.FC<Props> = ({
     }));
   };
 
+  const draftMinPriceVal = draftFilters.minPrice ?? 0;
+  const draftMaxPriceVal =
+    draftFilters.maxPrice && draftFilters.maxPrice > 0
+      ? Math.min(draftFilters.maxPrice, catalogMaxPrice)
+      : catalogMaxPrice;
+  const hasDraftSliderRange =
+    (typeof draftFilters.minPrice === 'number' && draftFilters.minPrice > 0) ||
+    (typeof draftFilters.maxPrice === 'number' &&
+      draftFilters.maxPrice > 0 &&
+      draftFilters.maxPrice < catalogMaxPrice);
+
+  const hasAppliedSliderRange =
+    (typeof filters.minPrice === 'number' && filters.minPrice > 0) ||
+    (typeof filters.maxPrice === 'number' && filters.maxPrice > 0);
+
   const handleApplyDraft = () => {
-    onApplyFilters(draftFilters);
+    const cleanedMax =
+      draftFilters.maxPrice && draftFilters.maxPrice >= catalogMaxPrice
+        ? 0
+        : draftFilters.maxPrice || 0;
+    const cleanedMin = draftFilters.minPrice && draftFilters.minPrice > 0 ? draftFilters.minPrice : 0;
+    onApplyFilters({
+      ...draftFilters,
+      minPrice: cleanedMin,
+      maxPrice: cleanedMax,
+    });
     setFilterSheetOpen(false);
   };
 
@@ -198,7 +266,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
 
   return (
     <>
-      {/* Authentic Flipkart Sticky Split Bar: 50% Sort | 50% Filter */}
+      {/* Clean Sticky Split Bar: 50% Sort | 50% Filter */}
       <div
         className={`sticky ${stickyTopClass} z-30 bg-white border-b border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.04)]`}
       >
@@ -210,7 +278,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
             className="h-full px-3 flex items-center justify-center gap-2 text-xs sm:text-sm font-bold text-slate-800 hover:bg-slate-50 active:bg-slate-100 transition whitespace-nowrap"
           >
             <i className="fa-solid fa-arrow-down-up-across-line text-[13px] text-slate-700"></i>
-            <span>Sort</span>
+            <span>{t(lang, 'sort')}</span>
             {sortBy !== 'relevance' && (
               <span className="hidden sm:inline text-[11px] font-semibold text-[#2874F0] truncate max-w-[140px]">
                 · {activeSortLabel}
@@ -228,7 +296,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
             className="h-full px-3 flex items-center justify-center gap-2 text-xs sm:text-sm font-bold text-slate-800 hover:bg-slate-50 active:bg-slate-100 transition whitespace-nowrap"
           >
             <i className="fa-solid fa-sliders text-[13px] text-slate-700"></i>
-            <span>Filter</span>
+            <span>{t(lang, 'filter')}</span>
             {activeFilterCount > 0 && (
               <span className="min-w-[18px] h-[18px] px-1 rounded-sm bg-[#2874F0] text-white text-[10px] font-extrabold inline-flex items-center justify-center tabular-nums">
                 {activeFilterCount}
@@ -237,13 +305,36 @@ export const ShopSortFilterBar: React.FC<Props> = ({
           </button>
         </div>
 
-        {/* Quiet Active Filter Summary Bar (only visible when filters or non-default sort are active) */}
+        {/* Quiet Active Filter Summary Bar */}
         {activeFilterCount > 0 && (
           <div className="max-w-7xl mx-auto px-3 sm:px-4 py-1.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-2 overflow-x-auto no-scrollbar text-slate-600 font-medium whitespace-nowrap">
+              {hasAppliedSliderRange && (
+                <span className="inline-flex items-center gap-1 text-slate-800 font-semibold tabular-nums">
+                  ₹{(filters.minPrice || 0).toLocaleString('en-IN')} – ₹
+                  {(filters.maxPrice && filters.maxPrice > 0
+                    ? filters.maxPrice
+                    : catalogMaxPrice
+                  ).toLocaleString('en-IN')}
+                  <button
+                    type="button"
+                    aria-label="Remove custom price range"
+                    onClick={() =>
+                      onApplyFilters({
+                        ...filters,
+                        minPrice: 0,
+                        maxPrice: 0,
+                      })
+                    }
+                    className="text-slate-400 hover:text-slate-800 ml-0.5"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
               {filters.priceRanges.map((b) => (
                 <span key={b} className="inline-flex items-center gap-1 text-slate-800 font-semibold">
-                  {PRICE_RANGE_OPTIONS.find((o) => o.id === b)?.label}
+                  {getPriceBucketLabel(b)}
                   <button
                     type="button"
                     aria-label="Remove price filter"
@@ -260,8 +351,9 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                 </span>
               ))}
               {filters.categoryIds.map((cid) => {
-                const name = categories.find((c) => c.id === cid)?.name;
-                if (!name) return null;
+                const rawName = categories.find((c) => c.id === cid)?.name;
+                if (!rawName) return null;
+                const name = getLocalizedCategoryName(rawName, lang);
                 return (
                   <span key={cid} className="inline-flex items-center gap-1 text-slate-800 font-semibold">
                     <span className="text-slate-300">·</span>
@@ -282,10 +374,24 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                   </span>
                 );
               })}
+              {typeof filters.minRating === 'number' && filters.minRating > 0 && (
+                <span className="inline-flex items-center gap-1 text-amber-700 font-semibold tabular-nums">
+                  <span className="text-slate-300">·</span>
+                  {filters.minRating}★ & {lang === 'hi' ? 'अधिक' : 'above'}
+                  <button
+                    type="button"
+                    aria-label="Remove rating filter"
+                    onClick={() => onApplyFilters({ ...filters, minRating: 0 })}
+                    className="text-slate-400 hover:text-slate-800 ml-0.5"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
               {filters.inStockOnly && (
                 <span className="inline-flex items-center gap-1 text-[#2E7D32] font-semibold">
                   <span className="text-slate-300">·</span>
-                  In Stock Only
+                  {t(lang, 'inStockOnly')}
                   <button
                     type="button"
                     aria-label="Remove availability filter"
@@ -299,7 +405,9 @@ export const ShopSortFilterBar: React.FC<Props> = ({
               {maxPrice > 0 && (
                 <span className="inline-flex items-center gap-1 text-slate-800 font-semibold">
                   <span className="text-slate-300">·</span>
-                  Under ₹{maxPrice.toLocaleString('en-IN')}
+                  {lang === 'hi'
+                    ? `₹${maxPrice.toLocaleString('en-IN')} से कम`
+                    : `Under ₹${maxPrice.toLocaleString('en-IN')}`}
                 </span>
               )}
             </div>
@@ -308,13 +416,13 @@ export const ShopSortFilterBar: React.FC<Props> = ({
               onClick={onResetAll}
               className="text-[11px] font-bold text-[#2874F0] hover:underline shrink-0 whitespace-nowrap"
             >
-              Clear All
+              {t(lang, 'clearAll')}
             </button>
           </div>
         )}
       </div>
 
-      {/* 1. Authentic Flipkart Sort Bottom Sheet */}
+      {/* 1. Sort Bottom Sheet */}
       {sortSheetOpen && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50"
@@ -329,7 +437,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
           >
             <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between">
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-                Sort By
+                {t(lang, 'sortBy')}
               </h2>
               <button
                 type="button"
@@ -359,7 +467,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                         selected ? 'font-bold text-[#2874F0]' : 'font-medium text-slate-800'
                       }`}
                     >
-                      {opt.label}
+                      {getSortLabel(opt.id)}
                     </span>
                     <span
                       className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition ${
@@ -376,7 +484,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
         </div>
       )}
 
-      {/* 2. Authentic Flipkart Split-Pane Filter Sheet */}
+      {/* 2. Split-Pane Filter Bottom Sheet */}
       {filterSheetOpen && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/55"
@@ -387,7 +495,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
             aria-modal="true"
             aria-label="Filter products"
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-xl h-[82vh] sm:h-[540px] bg-white rounded-t-xl sm:rounded-xl shadow-2xl border-t sm:border border-slate-200 flex flex-col overflow-hidden"
+            className="w-full sm:max-w-xl h-[82vh] sm:h-[560px] bg-white rounded-t-xl sm:rounded-xl shadow-2xl border-t sm:border border-slate-200 flex flex-col overflow-hidden"
           >
             {/* Filter Header */}
             <div className="px-4 h-13 border-b border-slate-200 flex items-center justify-between shrink-0">
@@ -400,18 +508,18 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                 >
                   <i className="fa-solid fa-arrow-left text-sm"></i>
                 </button>
-                <h2 className="text-base font-extrabold text-slate-900">Filters</h2>
+                <h2 className="text-base font-extrabold text-slate-900">{t(lang, 'filters')}</h2>
               </div>
               <button
                 type="button"
                 onClick={handleClearDraft}
                 className="text-xs font-bold text-[#2874F0] hover:underline px-2 py-1"
               >
-                Clear Filters
+                {t(lang, 'clearFilters')}
               </button>
             </div>
 
-            {/* Split-Pane Body: Left Tabs + Right Checkboxes */}
+            {/* Split-Pane Body: Left Tabs + Right Controls */}
             <div className="flex-1 flex min-h-0 overflow-hidden">
               {/* Left Vertical Tab Rail */}
               <div className="w-[36%] sm:w-[190px] shrink-0 bg-[#F1F3F6] border-r border-slate-200 overflow-y-auto">
@@ -419,21 +527,26 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                   [
                     {
                       id: 'price' as const,
-                      label: 'Price Range',
-                      count: draftFilters.priceRanges.length,
+                      label: t(lang, 'priceRange'),
+                      count: draftFilters.priceRanges.length + (hasDraftSliderRange ? 1 : 0),
                     },
                     ...(!hideCategoryFilter
                       ? [
                           {
                             id: 'category' as const,
-                            label: 'Category',
+                            label: t(lang, 'category'),
                             count: draftFilters.categoryIds.length,
                           },
                         ]
                       : []),
                     {
+                      id: 'rating' as const,
+                      label: t(lang, 'customerRating'),
+                      count: draftFilters.minRating && draftFilters.minRating > 0 ? 1 : 0,
+                    },
+                    {
                       id: 'availability' as const,
-                      label: 'Availability',
+                      label: t(lang, 'availability'),
                       count: draftFilters.inStockOnly ? 1 : 0,
                     },
                   ]
@@ -461,19 +574,101 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                 })}
               </div>
 
-              {/* Right Checkbox Pane */}
-              <div className="flex-1 bg-white overflow-y-auto p-4 space-y-1">
+              {/* Right Filter Controls Pane */}
+              <div className="flex-1 bg-white overflow-y-auto p-4 space-y-2">
                 {activeFilterTab === 'price' && (
                   <>
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
-                      Select Price Range
+                    {/* Interactive Price Range Slider */}
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3 mb-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          {lang === 'hi' ? 'कस्टम कीमत स्लाइडर' : 'Custom Price Slider'}
+                        </span>
+                        {hasDraftSliderRange && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraftFilters((prev) => ({ ...prev, minPrice: 0, maxPrice: 0 }))
+                            }
+                            className="text-[11px] font-bold text-[#2874F0] hover:underline"
+                          >
+                            {t(lang, 'reset')}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs font-extrabold text-slate-900 font-mono tabular-nums">
+                        <span className="px-2 py-1 rounded bg-white border border-slate-200">
+                          ₹{draftMinPriceVal.toLocaleString('en-IN')}
+                        </span>
+                        <span className="text-slate-400 font-sans font-normal">—</span>
+                        <span className="px-2 py-1 rounded bg-white border border-slate-200">
+                          ₹{draftMaxPriceVal.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
+                            <span>{lang === 'hi' ? 'न्यूनतम कीमत' : 'Min Price'}</span>
+                            <span className="font-mono tabular-nums">
+                              ₹{draftMinPriceVal.toLocaleString('en-IN')}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={Math.max(sliderStep, draftMaxPriceVal - sliderStep)}
+                            step={sliderStep}
+                            value={draftMinPriceVal}
+                            aria-label="Minimum price"
+                            onChange={(e) => {
+                              const nextMin = Number(e.target.value);
+                              setDraftFilters((prev) => ({
+                                ...prev,
+                                minPrice: nextMin,
+                              }));
+                            }}
+                            className="w-full h-1.5 bg-slate-200 rounded-lg accent-[#2874F0] cursor-pointer"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
+                            <span>{lang === 'hi' ? 'अधिकतम कीमत' : 'Max Price'}</span>
+                            <span className="font-mono tabular-nums">
+                              ₹{draftMaxPriceVal.toLocaleString('en-IN')}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={Math.min(catalogMaxPrice, draftMinPriceVal + sliderStep)}
+                            max={catalogMaxPrice}
+                            step={sliderStep}
+                            value={draftMaxPriceVal}
+                            aria-label="Maximum price"
+                            onChange={(e) => {
+                              const nextMax = Number(e.target.value);
+                              setDraftFilters((prev) => ({
+                                ...prev,
+                                maxPrice: nextMax >= catalogMaxPrice ? 0 : nextMax,
+                              }));
+                            }}
+                            className="w-full h-1.5 bg-slate-200 rounded-lg accent-[#2874F0] cursor-pointer"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pt-1 pb-1">
+                      {t(lang, 'selectPriceRange')}
                     </p>
                     {PRICE_RANGE_OPTIONS.map((opt) => {
                       const checked = draftFilters.priceRanges.includes(opt.id);
                       return (
                         <label
                           key={opt.id}
-                          className="flex items-center gap-3 py-3 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition"
+                          className="flex items-center gap-3 py-2.5 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition"
                         >
                           <input
                             type="checkbox"
@@ -482,7 +677,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                             className="w-4 h-4 rounded accent-[#2874F0] cursor-pointer"
                           />
                           <span className={`text-sm ${checked ? 'font-bold text-slate-900' : 'text-slate-700'}`}>
-                            {opt.label}
+                            {getPriceBucketLabel(opt.id)}
                           </span>
                         </label>
                       );
@@ -493,7 +688,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                 {activeFilterTab === 'category' && (
                   <>
                     <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
-                      Select Categories
+                      {t(lang, 'selectCategories')}
                     </p>
                     {categories.map((cat) => {
                       const checked = draftFilters.categoryIds.includes(cat.id);
@@ -509,9 +704,63 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                             className="w-4 h-4 rounded accent-[#2874F0] cursor-pointer"
                           />
                           <span className={`text-sm ${checked ? 'font-bold text-slate-900' : 'text-slate-700'}`}>
-                            {cat.name}
+                            {getLocalizedCategoryName(cat.name, lang)}
                           </span>
                         </label>
+                      );
+                    })}
+                  </>
+                )}
+
+                {activeFilterTab === 'rating' && (
+                  <>
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
+                      {t(lang, 'customerRating')}
+                    </p>
+                    {(
+                      [
+                        { value: 4, label: t(lang, 'fourStarsAndAbove'), stars: 4 },
+                        { value: 3, label: t(lang, 'threeStarsAndAbove'), stars: 3 },
+                        { value: 0, label: t(lang, 'allRatings'), stars: 0 },
+                      ] as const
+                    ).map((opt) => {
+                      const selected = (draftFilters.minRating || 0) === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() =>
+                            setDraftFilters((prev) => ({ ...prev, minRating: opt.value }))
+                          }
+                          className={`w-full flex items-center justify-between gap-3 py-3 px-2.5 rounded-lg border transition text-left ${
+                            selected
+                              ? 'border-[#2874F0] bg-blue-50/50'
+                              : 'border-transparent hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <span
+                              className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                selected ? 'border-[#2874F0]' : 'border-slate-300'
+                              }`}
+                            >
+                              {selected && <span className="w-2 h-2 rounded-full bg-[#2874F0]" />}
+                            </span>
+                            <span
+                              className={`text-sm ${
+                                selected ? 'font-bold text-slate-900' : 'font-medium text-slate-700'
+                              }`}
+                            >
+                              {opt.label}
+                            </span>
+                          </div>
+                          {opt.stars > 0 && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-[10px] font-bold tabular-nums">
+                              {opt.stars}
+                              <i className="fa-solid fa-star text-[8px]"></i>
+                            </span>
+                          )}
+                        </button>
                       );
                     })}
                   </>
@@ -520,33 +769,39 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                 {activeFilterTab === 'availability' && (
                   <>
                     <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
-                      Stock Availability
+                      {t(lang, 'stockAvailability')}
                     </p>
-                    <label className="flex items-start gap-3 py-3 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition">
-                      <input
-                        type="checkbox"
-                        checked={draftFilters.inStockOnly}
-                        onChange={(e) =>
+                    <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-slate-200 bg-slate-50/50">
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900">
+                          {t(lang, 'inStockOnly')}
+                        </p>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {t(lang, 'excludeOutOfStock')}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={draftFilters.inStockOnly}
+                        aria-label={t(lang, 'inStockOnly')}
+                        onClick={() =>
                           setDraftFilters((prev) => ({
                             ...prev,
-                            inStockOnly: e.target.checked,
+                            inStockOnly: !prev.inStockOnly,
                           }))
                         }
-                        className="w-4 h-4 mt-0.5 rounded accent-[#2874F0] cursor-pointer"
-                      />
-                      <div>
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                          draftFilters.inStockOnly ? 'bg-[#2874F0]' : 'bg-slate-300'
+                        }`}
+                      >
                         <span
-                          className={`block text-sm ${
-                            draftFilters.inStockOnly ? 'font-bold text-slate-900' : 'text-slate-700'
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                            draftFilters.inStockOnly ? 'translate-x-6' : 'translate-x-1'
                           }`}
-                        >
-                          In Stock Only
-                        </span>
-                        <span className="block text-xs text-slate-500 mt-0.5">
-                          Exclude currently out-of-stock products
-                        </span>
-                      </div>
-                    </label>
+                        />
+                      </button>
+                    </div>
                   </>
                 )}
               </div>
@@ -559,7 +814,9 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                   {draftMatchCount.toLocaleString('en-IN')}
                 </p>
                 <p className="text-[11px] text-slate-500">
-                  product{draftMatchCount === 1 ? '' : 's'} found
+                  {lang === 'hi'
+                    ? 'प्रोडक्ट्स मिले'
+                    : `product${draftMatchCount === 1 ? '' : 's'} found`}
                 </p>
               </div>
               <button
@@ -567,7 +824,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                 onClick={handleApplyDraft}
                 className="px-8 h-10 rounded-md bg-[#FB641B] hover:bg-[#e55812] text-white text-sm font-bold transition shadow-xs whitespace-nowrap"
               >
-                Apply
+                {t(lang, 'apply')}
               </button>
             </div>
           </div>

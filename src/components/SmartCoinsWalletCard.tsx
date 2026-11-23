@@ -5,12 +5,14 @@ import {
   formatINR,
   generateUserReferralCode,
 } from '../types';
+import { AppLanguage, t } from '../utils/i18n';
 
 interface Props {
   user: User;
   transactions: WalletTransaction[];
   onApplyReferralCode: (code: string) => Promise<{ success: boolean; message: string }>;
   onCopySuccess?: (message: string) => void;
+  lang?: AppLanguage;
 }
 
 export const SmartCoinsWalletCard: React.FC<Props> = ({
@@ -18,6 +20,7 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
   transactions,
   onApplyReferralCode,
   onCopySuccess,
+  lang = 'en',
 }) => {
   const [referralInput, setReferralInput] = useState('');
   const [applying, setApplying] = useState(false);
@@ -74,21 +77,27 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
           </div>
           <div className="min-w-0">
             <p className="text-[11px] font-bold uppercase tracking-wider text-blue-100">
-              Smart Coins &amp; Rewards Wallet
+              {lang === 'hi' ? 'स्मार्ट कॉइन्स और रिवॉर्ड्स वॉलेट' : 'Smart Coins & Rewards Wallet'}
             </p>
             <div className="flex items-baseline gap-2">
               <span className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums">
-                {coinBalance.toLocaleString('en-IN')} Coins
+                {coinBalance.toLocaleString('en-IN')} {lang === 'hi' ? 'कॉइन्स' : 'Coins'}
               </span>
               <span className="text-xs font-semibold text-blue-100 tabular-nums">
-                (= {formatINR(coinBalance)} Value)
+                (= {formatINR(coinBalance)} {lang === 'hi' ? 'मूल्य' : 'Value'})
               </span>
             </div>
           </div>
         </div>
         <div className="text-right text-[11px] text-blue-100 leading-snug">
-          <p className="font-bold text-white">1 Smart Coin = ₹1</p>
-          <p>Auto-earned on every delivered order · Use up to 20% at Checkout</p>
+          <p className="font-bold text-white">
+            {lang === 'hi' ? '1 स्मार्ट कॉइन = ₹1' : '1 Smart Coin = ₹1'}
+          </p>
+          <p>
+            {lang === 'hi'
+              ? 'हर डिलीवर ऑर्डर पर ऑटो-कमाई · चेकआउट पर 20% तक उपयोग करें'
+              : 'Auto-earned on every delivered order · Use up to 20% at Checkout'}
+          </p>
         </div>
       </div>
 
@@ -99,10 +108,10 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-extrabold text-slate-900">
-                Refer &amp; Earn +50 Smart Coins
+                {lang === 'hi' ? 'रेफ़र करें और +50 स्मार्ट कॉइन्स पाएं' : 'Refer & Earn +50 Smart Coins'}
               </p>
               <span className="text-[10px] font-bold text-[#2E7D32] uppercase tracking-wide">
-                Both Get ₹50
+                {lang === 'hi' ? 'दोनों को ₹50' : 'Both Get ₹50'}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -119,7 +128,7 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
                 }`}
               >
                 <i className={`fa-solid ${copiedCode ? 'fa-check' : 'fa-copy'} mr-1`}></i>
-                {copiedCode ? 'Copied' : 'Copy'}
+                {copiedCode ? t(lang, 'copied') : t(lang, 'copy')}
               </button>
               <a
                 href={whatsAppReferralUrl}
@@ -129,7 +138,7 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
                 className="h-9 px-3 rounded-lg bg-[#25D366] hover:bg-[#1fb857] text-white text-xs font-bold inline-flex items-center gap-1 shrink-0 transition"
               >
                 <i className="fa-brands fa-whatsapp text-sm"></i>
-                <span className="hidden sm:inline">Share</span>
+                <span className="hidden sm:inline">{lang === 'hi' ? 'शेयर' : 'Share'}</span>
               </a>
             </div>
           </div>
@@ -137,12 +146,16 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
           {/* Apply a Friend's Referral Code */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
             <p className="text-xs font-extrabold text-slate-900">
-              Have a Friend&apos;s Referral Code?
+              {lang === 'hi' ? 'क्या आपके पास दोस्त का रेफ़रल कोड है?' : "Have a Friend's Referral Code?"}
             </p>
             {user.referredBy ? (
               <div className="h-9 px-3 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center gap-2 text-xs font-bold text-[#2E7D32]">
                 <i className="fa-solid fa-circle-check"></i>
-                <span>Referral code {user.referredBy} applied (+50 Coins credited)</span>
+                <span>
+                  {lang === 'hi'
+                    ? `रेफ़रल कोड ${user.referredBy} लागू (+50 कॉइन्स जुड़े)`
+                    : `Referral code ${user.referredBy} applied (+50 Coins credited)`}
+                </span>
               </div>
             ) : (
               <form onSubmit={handleClaimReferral} className="flex items-center gap-2">
@@ -152,7 +165,7 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
                   onChange={(e) =>
                     setReferralInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12))
                   }
-                  placeholder="Enter code (e.g. SBRAJ1029)"
+                  placeholder={lang === 'hi' ? 'कोड दर्ज करें (जैसे SBRAJ1029)' : 'Enter code (e.g. SBRAJ1029)'}
                   className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-white border border-slate-300 text-xs font-mono font-bold uppercase text-slate-900 focus:border-[#2874F0] focus:outline-none"
                 />
                 <button
@@ -160,7 +173,13 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
                   disabled={applying || referralInput.trim().length < 4}
                   className="h-9 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold disabled:opacity-45 shrink-0 transition"
                 >
-                  {applying ? 'Applying...' : 'Claim +50'}
+                  {applying
+                    ? lang === 'hi'
+                      ? 'लागू हो रहा...'
+                      : 'Applying...'
+                    : lang === 'hi'
+                    ? '+50 पाएं'
+                    : 'Claim +50'}
                 </button>
               </form>
             )}
@@ -180,18 +199,24 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-              Wallet Transaction History
+              {lang === 'hi' ? 'वॉलेट लेन-देन इतिहास' : 'Wallet Transaction History'}
             </h3>
             <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-              {transactions.length} {transactions.length === 1 ? 'entry' : 'entries'}
+              {lang === 'hi'
+                ? `${transactions.length} प्रविष्टियाँ`
+                : `${transactions.length} ${transactions.length === 1 ? 'entry' : 'entries'}`}
             </span>
           </div>
 
           {transactions.length === 0 ? (
             <div className="rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-4 text-center">
-              <p className="text-xs font-semibold text-slate-600">No wallet transactions yet</p>
+              <p className="text-xs font-semibold text-slate-600">
+                {lang === 'hi' ? 'अभी तक कोई वॉलेट लेन-देन नहीं' : 'No wallet transactions yet'}
+              </p>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Complete an order delivery or share your referral code to start earning Smart Coins.
+                {lang === 'hi'
+                  ? 'स्मार्ट कॉइन्स कमाने के लिए ऑर्डर पूरा करें या अपना रेफ़रल कोड शेयर करें।'
+                  : 'Complete an order delivery or share your referral code to start earning Smart Coins.'}
               </p>
             </div>
           ) : (
@@ -256,7 +281,11 @@ export const SmartCoinsWalletCard: React.FC<Props> = ({
               className="w-full py-1.5 text-xs font-bold text-[#2874F0] hover:underline"
             >
               {showAllLedger
-                ? 'Show Recent 5'
+                ? lang === 'hi'
+                  ? 'हाल के 5 दिखाएं'
+                  : 'Show Recent 5'
+                : lang === 'hi'
+                ? `सभी ${transactions.length} लेन-देन देखें`
                 : `View All ${transactions.length} Transactions`}
             </button>
           )}

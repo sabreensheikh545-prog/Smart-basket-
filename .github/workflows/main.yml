@@ -50,6 +50,7 @@ jobs:
             let xml = fs.readFileSync(manifestPath, "utf8");
 
             const requiredPermissions = [
+              "android.permission.CAMERA",
               "android.permission.ACCESS_COARSE_LOCATION",
               "android.permission.ACCESS_FINE_LOCATION",
               "android.permission.RECORD_AUDIO",
@@ -69,6 +70,13 @@ jobs:
               }
             }
 
+            if (!xml.includes("android.hardware.camera")) {
+              xml = xml.replace(
+                "</manifest>",
+                `    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>`
+              );
+            }
+
             if (!xml.includes("android.hardware.microphone")) {
               xml = xml.replace(
                 "</manifest>",
@@ -86,6 +94,7 @@ jobs:
             fs.writeFileSync(manifestPath, xml, "utf8");
           '
 
+          grep -q 'android.permission.CAMERA' android/app/src/main/AndroidManifest.xml
           grep -q 'android.permission.RECORD_AUDIO' android/app/src/main/AndroidManifest.xml
           grep -q 'android.permission.MODIFY_AUDIO_SETTINGS' android/app/src/main/AndroidManifest.xml
 

@@ -7,6 +7,7 @@ import {
   removeRecentSearchLocal,
 } from '../store/localStore';
 import { Category, Product, formatINR } from '../types';
+import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
 
 interface Props {
   value: string;
@@ -17,6 +18,7 @@ interface Props {
   products: Product[];
   categories: Category[];
   variant?: 'desktop' | 'mobile';
+  lang?: AppLanguage;
   onNotify?: (text: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -51,6 +53,7 @@ export const SmartSearchBar: React.FC<Props> = ({
   products,
   categories,
   variant = 'desktop',
+  lang = 'en',
   onNotify,
 }) => {
   const [open, setOpen] = useState(false);
@@ -60,9 +63,13 @@ export const SmartSearchBar: React.FC<Props> = ({
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [isRequestingPermission, setIsRequestingPermission] = useState(false);
   const [isListening, setIsListening] = useState(false);
-  const [voiceLang, setVoiceLang] = useState<VoiceLang>('en-IN');
+  const [voiceLang, setVoiceLang] = useState<VoiceLang>(lang === 'hi' ? 'hi-IN' : 'en-IN');
   const [liveTranscript, setLiveTranscript] = useState('');
   const [voiceError, setVoiceError] = useState('');
+
+  useEffect(() => {
+    setVoiceLang(lang === 'hi' ? 'hi-IN' : 'en-IN');
+  }, [lang]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
@@ -453,10 +460,14 @@ export const SmartSearchBar: React.FC<Props> = ({
           }}
           placeholder={
             isRequestingPermission
-              ? 'Requesting microphone permission...'
+              ? lang === 'hi'
+                ? 'माइक्रोफ़ोन अनुमति ली जा रही है...'
+                : 'Requesting microphone permission...'
               : isListening
-              ? 'Listening... speak product name'
-              : 'Search for products, brands and more'
+              ? lang === 'hi'
+                ? 'सुन रहे हैं... प्रोडक्ट का नाम बोलें'
+                : 'Listening... speak product name'
+              : t(lang, 'searchPlaceholder')
           }
           className={`w-full h-10 rounded-md bg-white text-sm text-slate-900 placeholder-slate-400 focus:outline-none shadow-xs ${
             isMobile ? 'pl-9 pr-[80px]' : 'pl-4 pr-[88px]'
@@ -509,7 +520,9 @@ export const SmartSearchBar: React.FC<Props> = ({
           {recentSearches.length > 0 && (
             <div className="px-3.5 py-3 border-b border-slate-100">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-[11px] font-bold text-slate-500">Recent Searches</span>
+                <span className="text-[11px] font-bold text-slate-500">
+                  {t(lang, 'recentSearches')}
+                </span>
                 <button
                   type="button"
                   onClick={() => {
@@ -518,7 +531,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                   }}
                   className="text-[11px] font-bold text-[#2874F0] hover:underline"
                 >
-                  Clear All
+                  {t(lang, 'clearAll')}
                 </button>
               </div>
               <div className="flex flex-wrap gap-1.5">
@@ -555,12 +568,16 @@ export const SmartSearchBar: React.FC<Props> = ({
               {matchingProducts.length > 0 ? (
                 <>
                   <p className="px-3.5 py-1 text-[11px] font-bold text-slate-400">
-                    Matching Products
+                    {t(lang, 'matchingProducts')}
                   </p>
                   <div className="divide-y divide-slate-100">
                     {matchingProducts.map((prod) => {
-                      const catName =
+                      const rawCatName =
                         categories.find((c) => c.id === prod.cat_id)?.name || 'Smart Basket';
+                      const catName =
+                        rawCatName === 'Smart Basket'
+                          ? rawCatName
+                          : getLocalizedCategoryName(rawCatName, lang);
                       return (
                         <button
                           key={prod.docId || prod.id}
@@ -591,7 +608,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                               {prod.name}
                             </p>
                             <p className="text-[11px] text-slate-500 truncate">
-                              in {catName}
+                              {lang === 'hi' ? `${catName} में` : `in ${catName}`}
                             </p>
                           </div>
                           <span className="text-xs font-extrabold font-mono text-slate-900 tabular-nums shrink-0">
@@ -606,13 +623,16 @@ export const SmartSearchBar: React.FC<Props> = ({
                     onClick={() => commitSearch(value)}
                     className="w-full px-3.5 py-2.5 bg-slate-50 hover:bg-blue-50 text-[#2874F0] text-xs font-bold text-center border-t border-slate-100 transition"
                   >
-                    View all results for &ldquo;{value.trim()}&rdquo;
+                    {lang === 'hi'
+                      ? `"${value.trim()}" के सभी परिणाम देखें`
+                      : `View all results for "${value.trim()}"`}
                   </button>
                 </>
               ) : (
                 <div className="px-4 py-4 text-center text-xs text-slate-500">
-                  No direct product matches for &ldquo;{value.trim()}&rdquo;. Press Enter to search
-                  catalog.
+                  {lang === 'hi'
+                    ? `"${value.trim()}" के लिए कोई सीधा प्रोडक्ट नहीं मिला। कैटलॉग में खोजने के लिए Enter दबाएं।`
+                    : `No direct product matches for "${value.trim()}". Press Enter to search catalog.`}
                 </div>
               )}
             </div>
@@ -622,7 +642,7 @@ export const SmartSearchBar: React.FC<Props> = ({
           {matchingCategories.length > 0 && (
             <div className="px-3.5 py-2.5 border-t border-slate-100 bg-slate-50/50">
               <p className="text-[11px] font-bold text-slate-400 mb-2">
-                {cleanQuery ? 'Matching Categories' : 'Browse Categories'}
+                {cleanQuery ? t(lang, 'matchingCategories') : t(lang, 'browseCategories')}
               </p>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                 {matchingCategories.map((cat) => (
@@ -648,7 +668,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                       </span>
                     )}
                     <span className="text-xs font-semibold text-slate-800 truncate">
-                      {cat.name}
+                      {getLocalizedCategoryName(cat.name, lang)}
                     </span>
                   </button>
                 ))}
@@ -677,7 +697,9 @@ export const SmartSearchBar: React.FC<Props> = ({
               <div className="px-4 py-3 bg-[#2874F0] text-white flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <i className="fa-solid fa-microphone-lines text-[#FFE500] text-sm"></i>
-                  <h2 className="text-sm font-extrabold">Smart Basket Voice Search</h2>
+                  <h2 className="text-sm font-extrabold">
+                    {lang === 'hi' ? 'स्मार्ट बास्केट वॉइस सर्च' : 'Smart Basket Voice Search'}
+                  </h2>
                 </div>
                 <button
                   type="button"
@@ -807,7 +829,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                       disabled
                       className="flex-1 h-10 rounded-lg bg-slate-200 text-slate-500 text-xs font-extrabold cursor-wait"
                     >
-                      Waiting for Permission...
+                      {lang === 'hi' ? 'अनुमति की प्रतीक्षा...' : 'Waiting for Permission...'}
                     </button>
                   ) : liveTranscript.trim() ? (
                     <button
@@ -815,7 +837,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                       onClick={handleCommitSpokenNow}
                       className="flex-1 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition"
                     >
-                      Search Now
+                      {lang === 'hi' ? 'अभी खोजें' : 'Search Now'}
                     </button>
                   ) : !isListening ? (
                     <button
@@ -823,7 +845,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                       onClick={() => void startVoiceSession(voiceLang)}
                       className="flex-1 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold transition"
                     >
-                      Try Again
+                      {lang === 'hi' ? 'पुनः प्रयास करें' : 'Try Again'}
                     </button>
                   ) : (
                     <button
@@ -831,7 +853,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                       onClick={() => stopRecognition(false)}
                       className="flex-1 h-10 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold transition"
                     >
-                      Stop Listening
+                      {lang === 'hi' ? 'सुनना बंद करें' : 'Stop Listening'}
                     </button>
                   )}
 
@@ -840,7 +862,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                     onClick={closeVoiceModal}
                     className="px-4 h-10 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition"
                   >
-                    Cancel
+                    {t(lang, 'cancel')}
                   </button>
                 </div>
               </div>

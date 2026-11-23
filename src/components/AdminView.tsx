@@ -61,6 +61,7 @@ import { AdminPromosPanel } from './AdminPromosPanel';
 import { AdminSupportPanel } from './AdminSupportPanel';
 import { AdminUsersPanel } from './AdminUsersPanel';
 import { AdminWarehouseBackupPanel } from './AdminWarehouseBackupPanel';
+import { ShippingLabelModal } from './ShippingLabelModal';
 import { TaxInvoiceModal } from './TaxInvoiceModal';
 import { TwoFactorModal } from './TwoFactorModal';
 import {
@@ -251,6 +252,7 @@ export const AdminView: React.FC<Props> = ({
     getPaymentAuditLogsLocal()
   );
   const [invoiceModalOrder, setInvoiceModalOrder] = useState<Order | null>(null);
+  const [labelModalOrder, setLabelModalOrder] = useState<Order | null>(null);
 
   // Security: Admin 2FA session (memory only, never localStorage) + Fraud Protection Settings
   const [admin2faVerified, setAdmin2faVerified] = useState<boolean>(false);
@@ -2528,6 +2530,14 @@ export const AdminView: React.FC<Props> = ({
                             )}
                           <button
                             type="button"
+                            onClick={() => setLabelModalOrder(ord)}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold transition inline-flex items-center gap-1"
+                          >
+                            <i className="fa-solid fa-qrcode text-[11px] text-[#FFE500]"></i>
+                            <span>Print Shipping Label</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setInvoiceModalOrder(ord)}
                             className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition inline-flex items-center gap-1"
                           >
@@ -2713,6 +2723,14 @@ export const AdminView: React.FC<Props> = ({
                                         GPS Live
                                       </span>
                                     )}
+                                    {ord.deliveryAttempts && ord.deliveryAttempts.length > 0 && (
+                                      <span
+                                        title={ord.lastFailedAttemptReason || 'Failed delivery attempt'}
+                                        className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold"
+                                      >
+                                        Failed ×{ord.deliveryAttempts.length}: {ord.lastFailedAttemptReason || 'RTO'}
+                                      </span>
+                                    )}
                                   </div>
                                 ) : isCourierDispatched ? (
                                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -2791,6 +2809,14 @@ export const AdminView: React.FC<Props> = ({
                                   )}
                                 <button
                                   type="button"
+                                  onClick={() => setLabelModalOrder(ord)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold transition whitespace-nowrap inline-flex items-center gap-1"
+                                >
+                                  <i className="fa-solid fa-qrcode text-[11px] text-[#FFE500]"></i>
+                                  <span>Print Shipping Label</span>
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => setInvoiceModalOrder(ord)}
                                   className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition whitespace-nowrap inline-flex items-center gap-1"
                                 >
@@ -2835,6 +2861,14 @@ export const AdminView: React.FC<Props> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setLabelModalOrder(activeOrder)}
+                  className="px-3.5 py-2 rounded-lg bg-white hover:bg-slate-50 text-slate-900 border border-slate-300 text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                >
+                  <i className="fa-solid fa-qrcode text-[#0F172A]"></i>
+                  <span>Print Shipping Label</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setInvoiceModalOrder(activeOrder)}
@@ -5144,6 +5178,13 @@ export const AdminView: React.FC<Props> = ({
         order={invoiceModalOrder}
         storeSettings={storeSettings}
         onClose={() => setInvoiceModalOrder(null)}
+      />
+
+      {/* Printable Thermal Shipping Label with Scannable Parcel QR Code */}
+      <ShippingLabelModal
+        order={labelModalOrder}
+        storeSettings={storeSettings}
+        onClose={() => setLabelModalOrder(null)}
       />
     </div>
   );

@@ -14,6 +14,7 @@ import {
   getPincodeDeliveryEstimate,
   getProductGalleryImages,
 } from '../types';
+import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
 
 interface Props {
   product: Product;
@@ -49,6 +50,7 @@ interface Props {
   hasPriceDropAlert?: boolean;
   onTogglePriceDropAlert?: (product: Product) => void;
   recentlyViewedProducts?: Product[];
+  lang?: AppLanguage;
 }
 
 function getSwatchColorHex(option: string): string | null {
@@ -120,6 +122,7 @@ export const ProductDetailsView: React.FC<Props> = ({
   hasPriceDropAlert = false,
   onTogglePriceDropAlert,
   recentlyViewedProducts = [],
+  lang = 'en',
 }) => {
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [qty, setQty] = useState(1);
@@ -132,6 +135,7 @@ export const ProductDetailsView: React.FC<Props> = ({
   const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
   const [replySubmittingId, setReplySubmittingId] = useState<string | null>(null);
   const [copiedPromoCode, setCopiedPromoCode] = useState<string | null>(null);
+  const [lightboxPhoto, setLightboxPhoto] = useState<string | null>(null);
   const touchStartXRef = useRef<number | null>(null);
   const touchDeltaXRef = useRef<number>(0);
 
@@ -173,7 +177,11 @@ export const ProductDetailsView: React.FC<Props> = ({
 
   const detailMrp = getEffectiveMrp(product.price, product.mrp);
   const detailDiscount = getDiscountPercent(product.price, detailMrp);
-  const detailCategory = categories.find((c) => c.id === product.cat_id)?.name || 'Smart Basket';
+  const rawDetailCategory = categories.find((c) => c.id === product.cat_id)?.name || 'Smart Basket';
+  const detailCategory =
+    rawDetailCategory === 'Smart Basket'
+      ? rawDetailCategory
+      : getLocalizedCategoryName(rawDetailCategory, lang);
   const detailBrand = product.sellerName || product.name.split(' ').slice(0, 2).join(' ');
   const highlightBullets = useMemo(() => {
     const explicit = (product.highlights || []).map((h) => h.trim()).filter(Boolean);
@@ -184,11 +192,11 @@ export const ProductDetailsView: React.FC<Props> = ({
       .filter((s) => s.length > 6);
     const structured = [
       ...fromDesc,
-      `Category: ${detailCategory}`,
-      `Sold by: ${product.sellerName || 'Smart Basket Assured Retail'}`,
+      `${t(lang, 'category')}: ${detailCategory}`,
+      `${t(lang, 'soldBy')} ${product.sellerName || 'Smart Basket Assured Retail'}`,
     ];
     return Array.from(new Set(structured)).slice(0, 6);
-  }, [product.highlights, product.description, product.sellerName, detailCategory]);
+  }, [product.highlights, product.description, product.sellerName, detailCategory, lang]);
 
   const currentUid = currentUser ? currentUser.uid || String(currentUser.id) : '';
   const myExistingReview = currentUid
@@ -202,7 +210,7 @@ export const ProductDetailsView: React.FC<Props> = ({
 
   const isFreeDelivery = product.price >= Number(deliverySettings.freeDeliveryThreshold || 499);
   const deliveryFeeLabel = isFreeDelivery
-    ? 'Free'
+    ? t(lang, 'free')
     : formatINR(Number(deliverySettings.deliveryCharge || 40));
 
   const sellerDisplayName = product.sellerName?.trim() || 'Smart Basket Assured Retail';
@@ -223,15 +231,19 @@ export const ProductDetailsView: React.FC<Props> = ({
 
   const productSpecifications = useMemo(() => {
     const rows: { label: string; value: string }[] = [
-      { label: 'Category', value: detailCategory },
-      { label: 'Brand / Seller', value: sellerDisplayName },
+      { label: t(lang, 'category'), value: detailCategory },
+      { label: lang === 'hi' ? 'ब्रांड / विक्रेता' : 'Brand / Seller', value: sellerDisplayName },
       {
-        label: 'Availability',
+        label: t(lang, 'availability'),
         value:
           product.stock <= 0
-            ? 'Out of Stock'
+            ? t(lang, 'outOfStock')
             : product.stock <= 5
-            ? `In Stock (Only ${product.stock} left)`
+            ? lang === 'hi'
+              ? `स्टॉक में (केवल ${product.stock} बचे)`
+              : `In Stock (Only ${product.stock} left)`
+            : lang === 'hi'
+            ? `स्टॉक में (${product.stock} यूनिट)`
             : `In Stock (${product.stock} units)`,
       },
     ];
@@ -244,13 +256,28 @@ export const ProductDetailsView: React.FC<Props> = ({
       });
     }
     rows.push(
-      { label: 'Return Policy', value: '7-Day Easy Replacement / Return' },
-      { label: 'Payment Options', value: 'UPI / Cards / NetBanking (Razorpay) & Cash on Delivery' },
-      { label: 'GST Invoice', value: 'Included with every order' },
-      { label: 'Country of Origin', value: 'India' }
+      {
+        label: lang === 'hi' ? 'रिटर्न नीति' : 'Return Policy',
+        value: lang === 'hi' ? '7-दिन आसान रिप्लेसमेंट / रिटर्न' : '7-Day Easy Replacement / Return',
+      },
+      {
+        label: t(lang, 'paymentOptions'),
+        value:
+          lang === 'hi'
+            ? 'UPI / कार्ड / नेटबैंकिंग (Razorpay) और कैश ऑन डिलीवरी'
+            : 'UPI / Cards / NetBanking (Razorpay) & Cash on Delivery',
+      },
+      {
+        label: t(lang, 'gstInvoice'),
+        value: lang === 'hi' ? 'हर ऑर्डर के साथ उपलब्ध' : 'Included with every order',
+      },
+      {
+        label: lang === 'hi' ? 'उत्पत्ति का देश' : 'Country of Origin',
+        value: lang === 'hi' ? 'भारत' : 'India',
+      }
     );
     return rows;
-  }, [detailCategory, sellerDisplayName, product.stock, variantGroups]);
+  }, [detailCategory, sellerDisplayName, product.stock, variantGroups, lang]);
 
   // Similar products strictly from the same category
   const similarProducts = useMemo(() => {
@@ -343,7 +370,7 @@ export const ProductDetailsView: React.FC<Props> = ({
             className="inline-flex items-center gap-2 text-xs font-bold text-[#2874F0] hover:underline"
           >
             <i className="fa-solid fa-arrow-left"></i>
-            <span>Back to Products</span>
+            <span>{t(lang, 'backToProducts')}</span>
           </button>
           <span className="text-[11px] font-semibold text-slate-500 truncate max-w-[55%]">
             {detailCategory} / {detailBrand}
@@ -379,7 +406,7 @@ export const ProductDetailsView: React.FC<Props> = ({
 
               {product.stock <= 0 && (
                 <span className="absolute top-3 left-3 z-10 px-2.5 py-1 rounded bg-rose-600 text-white text-[11px] font-extrabold uppercase tracking-wide">
-                  Out of Stock
+                  {t(lang, 'outOfStock')}
                 </span>
               )}
 
@@ -483,13 +510,15 @@ export const ProductDetailsView: React.FC<Props> = ({
                 <span>{detailCategory}</span>
                 <span aria-hidden="true">·</span>
                 {product.stock <= 0 ? (
-                  <span className="font-bold text-rose-600">Out of Stock</span>
+                  <span className="font-bold text-rose-600">{t(lang, 'outOfStock')}</span>
                 ) : product.stock <= 5 ? (
                   <span className="font-bold text-rose-600">
-                    Only {product.stock} left in stock!
+                    {lang === 'hi'
+                      ? `स्टॉक में केवल ${product.stock} बचे हैं!`
+                      : `Only ${product.stock} left in stock!`}
                   </span>
                 ) : (
-                  <span className="font-semibold text-[#2E7D32]">In Stock</span>
+                  <span className="font-semibold text-[#2E7D32]">{t(lang, 'inStock')}</span>
                 )}
               </div>
 
@@ -507,12 +536,13 @@ export const ProductDetailsView: React.FC<Props> = ({
                       <i className="fa-solid fa-star text-[9px]"></i>
                     </span>
                     <span className="text-xs font-medium text-slate-500 tabular-nums">
-                      {reviewCount.toLocaleString('en-IN')} Verified{' '}
-                      {reviewCount === 1 ? 'Rating' : 'Ratings'}
+                      {lang === 'hi'
+                        ? `${reviewCount.toLocaleString('en-IN')} सत्यापित रेटिंग`
+                        : `${reviewCount.toLocaleString('en-IN')} Verified ${reviewCount === 1 ? 'Rating' : 'Ratings'}`}
                     </span>
                   </>
                 ) : (
-                  <span className="text-xs text-slate-400">No verified ratings yet</span>
+                  <span className="text-xs text-slate-400">{t(lang, 'noVerifiedRatingsYet')}</span>
                 )}
               </div>
 
@@ -529,11 +559,11 @@ export const ProductDetailsView: React.FC<Props> = ({
                   )}
                   {detailDiscount > 0 && (
                     <span className="text-sm font-extrabold text-[#2E7D32] tabular-nums">
-                      {detailDiscount}% off
+                      {detailDiscount}% {t(lang, 'offLabel')}
                     </span>
                   )}
                 </div>
-                <p className="text-[11px] text-slate-500">Inclusive of all taxes</p>
+                <p className="text-[11px] text-slate-500">{t(lang, 'inclusiveOfTaxes')}</p>
 
                 {/* Quick Utility Row: Price Drop Alert & Compare Toggle */}
                 {(onTogglePriceDropAlert || onToggleCompare) && (
@@ -553,7 +583,9 @@ export const ProductDetailsView: React.FC<Props> = ({
                             hasPriceDropAlert ? 'fa-solid fa-bell text-amber-600' : 'fa-regular fa-bell'
                           } text-xs`}
                         ></i>
-                        <span>{hasPriceDropAlert ? 'Price Alert Active' : 'Price Drop Alert'}</span>
+                        <span>
+                          {hasPriceDropAlert ? t(lang, 'priceAlertActive') : t(lang, 'priceDropAlert')}
+                        </span>
                       </button>
                     )}
 
@@ -568,7 +600,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                         }`}
                       >
                         <i className="fa-solid fa-code-compare text-xs"></i>
-                        <span>{isCompared ? 'Added to Compare' : 'Compare'}</span>
+                        <span>{isCompared ? t(lang, 'addedToCompare') : t(lang, 'compare')}</span>
                       </button>
                     )}
                   </div>
@@ -633,11 +665,13 @@ export const ProductDetailsView: React.FC<Props> = ({
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="text-xs sm:text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
                       <i className="fa-solid fa-tags text-[#2E7D32] text-xs"></i>
-                      <span>Available Offers</span>
+                      <span>{t(lang, 'availableOffers')}</span>
                     </h2>
                     {activeFirestorePromos.length > 0 && (
                       <span className="text-[10px] font-extrabold text-[#2E7D32] uppercase tracking-wide">
-                        {activeFirestorePromos.length} Active {activeFirestorePromos.length === 1 ? 'Coupon' : 'Coupons'}
+                        {lang === 'hi'
+                          ? `${activeFirestorePromos.length} सक्रिय कूपन`
+                          : `${activeFirestorePromos.length} Active ${activeFirestorePromos.length === 1 ? 'Coupon' : 'Coupons'}`}
                       </span>
                     )}
                   </div>
@@ -646,7 +680,9 @@ export const ProductDetailsView: React.FC<Props> = ({
                     {activeFirestorePromos.map((promo) => {
                       const valueText =
                         promo.discountType === 'percent'
-                          ? `${promo.discountValue}% off${promo.maxDiscount ? ` (up to ${formatINR(promo.maxDiscount)})` : ''}`
+                          ? `${promo.discountValue}% ${t(lang, 'offLabel')}${promo.maxDiscount ? (lang === 'hi' ? ` (${formatINR(promo.maxDiscount)} तक)` : ` (up to ${formatINR(promo.maxDiscount)})`) : ''}`
+                          : lang === 'hi'
+                          ? `सीधे ${formatINR(promo.discountValue)} की छूट`
                           : `Flat ${formatINR(promo.discountValue)} off`;
                       const isCopied = copiedPromoCode === promo.code;
                       return (
@@ -663,7 +699,11 @@ export const ProductDetailsView: React.FC<Props> = ({
                               {': '}
                               {valueText}
                               {promo.minOrderValue > 0
-                                ? ` on orders above ${formatINR(promo.minOrderValue)}`
+                                ? lang === 'hi'
+                                  ? ` (${formatINR(promo.minOrderValue)} से ऊपर के ऑर्डर पर)`
+                                  : ` on orders above ${formatINR(promo.minOrderValue)}`
+                                : lang === 'hi'
+                                ? ' सभी ऑर्डर पर'
                                 : ' on all orders'}
                               {promo.description ? ` — ${promo.description}` : ''}
                             </span>
@@ -677,7 +717,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                                 : 'bg-blue-50 text-[#2874F0] hover:bg-blue-100'
                             }`}
                           >
-                            {isCopied ? 'Copied' : 'Copy'}
+                            {isCopied ? t(lang, 'copied') : t(lang, 'copy')}
                           </button>
                         </li>
                       );
@@ -686,9 +726,12 @@ export const ProductDetailsView: React.FC<Props> = ({
                     <li className="flex items-start gap-2 text-xs text-slate-700 leading-relaxed px-1">
                       <i className="fa-solid fa-truck-fast text-[#2E7D32] text-xs mt-0.5 shrink-0"></i>
                       <span>
-                        <strong className="font-bold text-slate-900">Delivery Offer:</strong>{' '}
-                        Free doorstep delivery on orders above{' '}
-                        {formatINR(deliverySettings.freeDeliveryThreshold || 499)} · Cash on Delivery available
+                        <strong className="font-bold text-slate-900">
+                          {lang === 'hi' ? 'डिलीवरी ऑफ़र:' : 'Delivery Offer:'}
+                        </strong>{' '}
+                        {lang === 'hi'
+                          ? `${formatINR(deliverySettings.freeDeliveryThreshold || 499)} से ऊपर के ऑर्डर पर मुफ़्त होम डिलीवरी · कैश ऑन डिलीवरी उपलब्ध`
+                          : `Free doorstep delivery on orders above ${formatINR(deliverySettings.freeDeliveryThreshold || 499)} · Cash on Delivery available`}
                       </span>
                     </li>
                   </ul>
@@ -703,7 +746,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                   </span>
                   <div className="min-w-0">
                     <p className="text-xs text-slate-500">
-                      Sold by{' '}
+                      {t(lang, 'soldBy')}{' '}
                       <strong className="text-sm font-extrabold text-[#2874F0]">
                         {sellerDisplayName}
                       </strong>
@@ -711,12 +754,12 @@ export const ProductDetailsView: React.FC<Props> = ({
                     <p className="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                       <span className="inline-flex items-center gap-1 text-[#2E7D32] font-semibold">
                         <i className="fa-solid fa-circle-check text-[10px]"></i>
-                        <span>Verified Seller</span>
+                        <span>{t(lang, 'verifiedSeller')}</span>
                       </span>
                       <span>·</span>
-                      <span>7-Day Replacement Policy</span>
+                      <span>{t(lang, 'sevenDayReplacement')}</span>
                       <span>·</span>
-                      <span>GST Invoice Available</span>
+                      <span>{lang === 'hi' ? 'बिल उपलब्ध' : 'GST Invoice Available'}</span>
                     </p>
                   </div>
                 </div>
@@ -729,7 +772,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                     <i className="fa-solid fa-location-dot text-slate-500 text-sm mt-0.5 shrink-0"></i>
                     <div className="min-w-0 space-y-0.5">
                       <p className="text-xs text-slate-600">
-                        Deliver to{' '}
+                        {t(lang, 'deliverTo')}{' '}
                         <strong className="font-mono font-extrabold text-slate-900 tabular-nums">
                           {deliveryPincode}
                         </strong>
@@ -771,7 +814,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                     }}
                     className="px-3 py-1.5 rounded-md border border-slate-200 text-xs font-bold text-[#2874F0] hover:bg-blue-50 shrink-0 whitespace-nowrap"
                   >
-                    {editingPincode ? 'Cancel' : 'Change'}
+                    {editingPincode ? t(lang, 'cancel') : t(lang, 'change')}
                   </button>
                 </div>
 
@@ -785,7 +828,11 @@ export const ProductDetailsView: React.FC<Props> = ({
                       onChange={(e) =>
                         setPincodeDraft(e.target.value.replace(/\D/g, '').slice(0, 6))
                       }
-                      placeholder="Enter 6-digit Indian pincode (e.g. 110039)"
+                      placeholder={
+                        lang === 'hi'
+                          ? '6-अंकों का पिनकोड दर्ज करें (जैसे 110039)'
+                          : 'Enter 6-digit Indian pincode (e.g. 110039)'
+                      }
                       className="flex-1 h-9 px-3 rounded-md bg-slate-50 border border-slate-300 text-xs sm:text-sm font-mono focus:bg-white focus:border-[#2874F0] focus:outline-none"
                     />
                     <button
@@ -793,7 +840,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                       disabled={pincodeDraft.replace(/\D/g, '').length !== 6}
                       className="px-4 h-9 rounded-md bg-[#2874F0] text-white text-xs font-bold disabled:opacity-50 whitespace-nowrap"
                     >
-                      Check
+                      {t(lang, 'check')}
                     </button>
                   </form>
                 )}
@@ -805,7 +852,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                       <i className="fa-solid fa-rotate-left text-xs"></i>
                     </span>
                     <span className="text-[11px] font-bold text-slate-800 leading-tight">
-                      7-Day Replacement
+                      {t(lang, 'sevenDayReplacement')}
                     </span>
                   </div>
                   <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2 py-2.5 text-center flex flex-col items-center gap-1">
@@ -813,7 +860,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                       <i className="fa-solid fa-indian-rupee-sign text-xs"></i>
                     </span>
                     <span className="text-[11px] font-bold text-slate-800 leading-tight">
-                      Cash on Delivery Available
+                      {t(lang, 'codAvailable')}
                     </span>
                   </div>
                   <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2 py-2.5 text-center flex flex-col items-center gap-1">
@@ -821,7 +868,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                       <i className="fa-solid fa-shield-halved text-xs"></i>
                     </span>
                     <span className="text-[11px] font-bold text-slate-800 leading-tight">
-                      Smart Basket Assured
+                      {t(lang, 'smartBasketAssured')}
                     </span>
                   </div>
                 </div>
@@ -831,7 +878,9 @@ export const ProductDetailsView: React.FC<Props> = ({
               <div className="pt-3 border-t border-slate-100 space-y-3">
                 {product.stock > 0 ? (
                   <div className="flex items-center justify-between">
-                    <span className="text-xs sm:text-sm font-bold text-slate-700">Quantity</span>
+                    <span className="text-xs sm:text-sm font-bold text-slate-700">
+                      {t(lang, 'quantity')}
+                    </span>
                     <div className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50">
                       <button
                         type="button"
@@ -856,7 +905,9 @@ export const ProductDetailsView: React.FC<Props> = ({
                   </div>
                 ) : (
                   <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700">
-                    Currently Out of Stock — unavailable for purchase until restocked.
+                    {lang === 'hi'
+                      ? 'अभी स्टॉक समाप्त है — पुनः उपलब्ध होने पर खरीदें।'
+                      : 'Currently Out of Stock — unavailable for purchase until restocked.'}
                   </div>
                 )}
 
@@ -871,10 +922,10 @@ export const ProductDetailsView: React.FC<Props> = ({
                     <i className="fa-solid fa-cart-shopping text-xs"></i>
                     <span>
                       {product.stock <= 0
-                        ? 'Out of Stock'
+                        ? t(lang, 'outOfStock')
                         : currentSelectionInCart
-                        ? 'Go to Cart'
-                        : 'Add to Cart'}
+                        ? t(lang, 'goToCart')
+                        : t(lang, 'addToCart')}
                     </span>
                   </button>
                   <button
@@ -884,7 +935,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                     className="h-12 rounded-md bg-[#FFC200] hover:bg-[#f2b800] text-slate-950 text-sm font-extrabold disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
                   >
                     <i className="fa-solid fa-bolt text-xs"></i>
-                    <span>Buy Now</span>
+                    <span>{t(lang, 'buyNow')}</span>
                   </button>
                 </div>
               </div>
@@ -893,7 +944,7 @@ export const ProductDetailsView: React.FC<Props> = ({
             {/* Product Highlights & Description */}
             <section className="bg-white sm:rounded-xl border-y sm:border border-slate-200/80 p-4 sm:p-5 space-y-3">
               <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                Product Highlights
+                {t(lang, 'productHighlights')}
               </h2>
               {highlightBullets.length > 0 && (
                 <ul className="space-y-1.5">
@@ -907,7 +958,7 @@ export const ProductDetailsView: React.FC<Props> = ({
               )}
               <div className="pt-2.5 border-t border-slate-100">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                  Description
+                  {t(lang, 'description')}
                 </p>
                 <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
                   {product.description}
@@ -919,7 +970,7 @@ export const ProductDetailsView: React.FC<Props> = ({
             <section className="bg-white sm:rounded-xl border-y sm:border border-slate-200/80 overflow-hidden">
               <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 bg-slate-50/60">
                 <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                  Product Specifications
+                  {t(lang, 'productSpecifications')}
                 </h2>
               </div>
               <dl className="divide-y divide-slate-100 px-4 sm:px-5">
@@ -944,7 +995,7 @@ export const ProductDetailsView: React.FC<Props> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                    Ratings &amp; Reviews
+                    {t(lang, 'ratingsAndReviews')}
                   </h2>
                   {reviewCount > 0 && (
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-xs font-bold tabular-nums">
@@ -966,20 +1017,32 @@ export const ProductDetailsView: React.FC<Props> = ({
                     }
                     className="px-3 py-1.5 rounded-md bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold transition"
                   >
-                    {myExistingReview ? 'Edit Your Review' : 'Write Verified Review'}
+                    {myExistingReview
+                      ? lang === 'hi'
+                        ? 'समीक्षा संपादित करें'
+                        : 'Edit Your Review'
+                      : lang === 'hi'
+                      ? 'सत्यापित समीक्षा लिखें'
+                      : 'Write Verified Review'}
                   </button>
                 ) : (
                   <span className="text-[11px] font-medium text-slate-400">
-                    Verified buyers only (after delivery)
+                    {lang === 'hi'
+                      ? 'केवल सत्यापित खरीदारों के लिए (डिलीवरी के बाद)'
+                      : 'Verified buyers only (after delivery)'}
                   </span>
                 )}
               </div>
 
               {verifiedReviews.length === 0 ? (
                 <div className="py-4 px-3 rounded-lg bg-slate-50 border border-slate-100 text-center space-y-1">
-                  <p className="text-xs font-bold text-slate-700">No verified reviews yet</p>
+                  <p className="text-xs font-bold text-slate-700">
+                    {lang === 'hi' ? 'अभी तक कोई सत्यापित समीक्षा नहीं' : 'No verified reviews yet'}
+                  </p>
                   <p className="text-[11px] text-slate-500">
-                    Ratings appear here once verified buyers receive their delivered order.
+                    {lang === 'hi'
+                      ? 'खरीदारों को ऑर्डर डिलीवर होने के बाद उनकी रेटिंग यहाँ दिखाई देगी।'
+                      : 'Ratings appear here once verified buyers receive their delivered order.'}
                   </p>
                 </div>
               ) : (
@@ -1001,11 +1064,27 @@ export const ProductDetailsView: React.FC<Props> = ({
                         <span className="text-xs font-bold text-slate-900">{rev.title}</span>
                       </div>
                       <p className="text-xs text-slate-600 leading-relaxed">{rev.comment}</p>
+                      {rev.photoUrl && (
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setLightboxPhoto(rev.photoUrl || null)}
+                            aria-label="View review photo"
+                            className="group relative inline-block rounded-lg overflow-hidden border border-slate-200 hover:border-[#2874F0] transition"
+                          >
+                            <img
+                              src={rev.photoUrl}
+                              alt={`Review photo by ${rev.userName}`}
+                              className="w-16 h-16 object-cover bg-slate-50 group-hover:scale-105 transition"
+                            />
+                          </button>
+                        </div>
+                      )}
                       <p className="text-[11px] text-slate-400 flex items-center gap-1.5 flex-wrap">
                         <span className="font-semibold text-slate-600">{rev.userName}</span>
                         <span className="inline-flex items-center gap-1 text-[#2E7D32] font-semibold">
                           <i className="fa-solid fa-circle-check text-[10px]"></i>
-                          <span>Verified Purchase</span>
+                          <span>{t(lang, 'verifiedBuyer')}</span>
                         </span>
                         <span>·</span>
                         <span>
@@ -1027,10 +1106,12 @@ export const ProductDetailsView: React.FC<Props> = ({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                    Questions &amp; Answers
+                    {lang === 'hi' ? 'प्रश्न और उत्तर' : 'Questions & Answers'}
                   </h2>
                   <p className="text-[11px] text-slate-500">
-                    Ask about sizing, warranty, authenticity, or delivery
+                    {lang === 'hi'
+                      ? 'साइज़, वारंटी, असलियत या डिलीवरी के बारे में पूछें'
+                      : 'Ask about sizing, warranty, authenticity, or delivery'}
                   </p>
                 </div>
                 <span className="text-xs font-bold text-slate-500 tabular-nums">
@@ -1045,7 +1126,11 @@ export const ProductDetailsView: React.FC<Props> = ({
                   value={questionDraft}
                   onChange={(e) => setQuestionDraft(e.target.value)}
                   maxLength={220}
-                  placeholder="Have a question about this product? Ask Seller/Admin..."
+                  placeholder={
+                    lang === 'hi'
+                      ? 'इस प्रोडक्ट के बारे में कोई सवाल है? विक्रेता से पूछें...'
+                      : 'Have a question about this product? Ask Seller/Admin...'
+                  }
                   className="flex-1 min-w-0 h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
                 />
                 <button
@@ -1053,15 +1138,25 @@ export const ProductDetailsView: React.FC<Props> = ({
                   disabled={!questionDraft.trim() || questionSubmitting}
                   className="h-10 px-3.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold disabled:opacity-50 shrink-0 whitespace-nowrap transition"
                 >
-                  {questionSubmitting ? 'Posting...' : 'Post Question'}
+                  {questionSubmitting
+                    ? lang === 'hi'
+                      ? 'भेजा जा रहा...'
+                      : 'Posting...'
+                    : lang === 'hi'
+                    ? 'सवाल पूछें'
+                    : 'Post Question'}
                 </button>
               </form>
 
               {questions.length === 0 ? (
                 <div className="py-4 px-3 rounded-lg bg-slate-50 border border-slate-100 text-center space-y-1">
-                  <p className="text-xs font-bold text-slate-700">No questions yet</p>
+                  <p className="text-xs font-bold text-slate-700">
+                    {lang === 'hi' ? 'अभी तक कोई सवाल नहीं' : 'No questions yet'}
+                  </p>
                   <p className="text-[11px] text-slate-500">
-                    Be the first to ask a question — verified sellers and Smart Basket Admin reply directly here.
+                    {lang === 'hi'
+                      ? 'पहला सवाल पूछें — सत्यापित विक्रेता और स्मार्ट बास्केट टीम सीधे जवाब देंगे।'
+                      : 'Be the first to ask a question — verified sellers and Smart Basket Admin reply directly here.'}
                   </p>
                 </div>
               ) : (
@@ -1162,12 +1257,14 @@ export const ProductDetailsView: React.FC<Props> = ({
             <div className="flex items-center justify-between mb-3">
               <div>
                 <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                  Similar Products
+                  {lang === 'hi' ? 'मिलते-जुलते प्रोडक्ट्स' : 'Similar Products'}
                 </h2>
-                <p className="text-[11px] text-slate-500">More from {detailCategory}</p>
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'hi' ? `${detailCategory} में और देखें` : `More from ${detailCategory}`}
+                </p>
               </div>
               <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-                {similarProducts.length} items
+                {similarProducts.length} {lang === 'hi' ? 'आइटम' : 'items'}
               </span>
             </div>
 
@@ -1195,7 +1292,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                       />
                       {simOut && (
                         <span className="absolute bottom-2 left-2 right-2 text-center py-0.5 rounded bg-slate-900/85 text-white text-[9px] font-bold">
-                          Out of Stock
+                          {t(lang, 'outOfStock')}
                         </span>
                       )}
                     </div>
@@ -1220,7 +1317,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                         </span>
                         {simDiscount > 0 && (
                           <span className="text-[10px] font-bold text-[#2E7D32] tabular-nums">
-                            {simDiscount}% off
+                            {simDiscount}% {t(lang, 'offLabel')}
                           </span>
                         )}
                       </div>
@@ -1238,12 +1335,12 @@ export const ProductDetailsView: React.FC<Props> = ({
             <div className="flex items-center justify-between mb-3">
               <div>
                 <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                  Recently Viewed Products
+                  {t(lang, 'recentlyViewedProducts')}
                 </h2>
-                <p className="text-[11px] text-slate-500">Pick up where you left off</p>
+                <p className="text-[11px] text-slate-500">{t(lang, 'pickUpWhereYouLeftOff')}</p>
               </div>
               <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-                {otherRecentlyViewed.length} items
+                {otherRecentlyViewed.length} {lang === 'hi' ? 'आइटम' : 'items'}
               </span>
             </div>
 
@@ -1276,7 +1373,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                         </span>
                         {rvDiscount > 0 && (
                           <span className="text-[10px] font-bold text-[#2E7D32] tabular-nums">
-                            {rvDiscount}% off
+                            {rvDiscount}% {t(lang, 'offLabel')}
                           </span>
                         )}
                       </div>
@@ -1301,10 +1398,10 @@ export const ProductDetailsView: React.FC<Props> = ({
             <i className="fa-solid fa-cart-shopping text-xs"></i>
             <span>
               {product.stock <= 0
-                ? 'Out of Stock'
+                ? t(lang, 'outOfStock')
                 : currentSelectionInCart
-                ? 'Go to Cart'
-                : 'Add to Cart'}
+                ? t(lang, 'goToCart')
+                : t(lang, 'addToCart')}
             </span>
           </button>
           <button
@@ -1314,10 +1411,37 @@ export const ProductDetailsView: React.FC<Props> = ({
             className="h-full bg-[#FFC200] hover:bg-[#f2b800] text-slate-950 text-sm font-extrabold active:brightness-95 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
           >
             <i className="fa-solid fa-bolt text-xs"></i>
-            <span>Buy Now</span>
+            <span>{t(lang, 'buyNow')}</span>
           </button>
         </div>
       </div>
+
+      {/* Review Photo Lightbox Modal */}
+      {lightboxPhoto && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/85 flex items-center justify-center p-4"
+          onClick={() => setLightboxPhoto(null)}
+        >
+          <div
+            className="relative max-w-lg w-full bg-white rounded-xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxPhoto(null)}
+              aria-label="Close photo preview"
+              className="absolute top-2.5 right-2.5 w-9 h-9 rounded-full bg-slate-900/75 text-white flex items-center justify-center hover:bg-slate-900"
+            >
+              <i className="fa-solid fa-xmark"></i>
+            </button>
+            <img
+              src={lightboxPhoto}
+              alt="Customer review photo"
+              className="w-full max-h-[75vh] object-contain bg-slate-100"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

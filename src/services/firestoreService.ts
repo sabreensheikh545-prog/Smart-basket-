@@ -95,8 +95,10 @@ import {
   DEFAULT_STORE_SETTINGS,
   DEFAULT_WAREHOUSES,
   DEFAULT_WAREHOUSE_HUB_ID,
+  DeliveryAttemptLog,
   DeliveryBoy,
   DeliverySettings,
+  FailedDeliveryReason,
   FraudReviewStatus,
   Order,
   OrderItem,
@@ -528,6 +530,45 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
       typeof data.fulfilledWarehouseName === 'string' && data.fulfilledWarehouseName.trim()
         ? data.fulfilledWarehouseName.trim()
         : undefined,
+    pickupScannedAt: typeof data.pickupScannedAt === 'string' ? data.pickupScannedAt : undefined,
+    pickupScannedCode:
+      typeof data.pickupScannedCode === 'string' && data.pickupScannedCode.trim()
+        ? data.pickupScannedCode.trim()
+        : undefined,
+    doorstepScannedAt: typeof data.doorstepScannedAt === 'string' ? data.doorstepScannedAt : undefined,
+    codCollectionMode:
+      data.codCollectionMode === 'Cash' || data.codCollectionMode === 'UPI'
+        ? data.codCollectionMode
+        : undefined,
+    deliveryAttempts: Array.isArray(data.deliveryAttempts)
+      ? (data.deliveryAttempts as Record<string, unknown>[])
+          .filter((a) => a && typeof a === 'object' && typeof a.reason === 'string')
+          .map((a, idx) => ({
+            attemptNumber:
+              typeof a.attemptNumber === 'number' && Number.isFinite(a.attemptNumber)
+                ? a.attemptNumber
+                : idx + 1,
+            reason: String(a.reason) as FailedDeliveryReason,
+            note: typeof a.note === 'string' && a.note.trim() ? a.note.trim() : undefined,
+            riderId: typeof a.riderId === 'string' ? a.riderId : undefined,
+            riderName: typeof a.riderName === 'string' ? a.riderName : undefined,
+            attemptedAt:
+              typeof a.attemptedAt === 'string'
+                ? a.attemptedAt
+                : typeof a.timestamp === 'string'
+                ? a.timestamp
+                : new Date().toISOString(),
+            lat: typeof a.lat === 'number' && Number.isFinite(a.lat) ? a.lat : undefined,
+            lng: typeof a.lng === 'number' && Number.isFinite(a.lng) ? a.lng : undefined,
+          }))
+      : undefined,
+    lastFailedAttemptReason:
+      typeof data.lastFailedAttemptReason === 'string' && data.lastFailedAttemptReason.trim()
+        ? data.lastFailedAttemptReason.trim()
+        : undefined,
+    lastFailedAttemptAt:
+      typeof data.lastFailedAttemptAt === 'string' ? data.lastFailedAttemptAt : undefined,
+    otpAlertSentAt: typeof data.otpAlertSentAt === 'string' ? data.otpAlertSentAt : undefined,
   };
 }
 
@@ -3398,20 +3439,27 @@ export function subscribeRiderOrdersFirestore(
 
 export async function markOrderOutForDeliveryFirestore(
   order: Order,
-  coords?: { lat: number; lng: number } | null
+  coords?: { lat: number; lng: number } | null,
+  options?: { pickupScannedCode?: string }
 ): Promise<{ success: boolean; message: string }> {
   const localRes = markOrderOutForDeliveryLocal(order.id, coords);
   if (!order.docId) return localRes;
 
   const nowIso = new Date().toISOString();
+  const ensuredOtp = (order.deliveryOtp || '').trim() || generateDeliveryOtp();
   const updatePayload: Record<string, unknown> = {
     status: 'Out for Delivery',
     deliveryOutForDeliveryAt: nowIso,
+    deliveryOtp: ensuredOtp,
     trackingNote: order.deliveryBoyName
-      ? `Out for Delivery with ${order.deliveryBoyName}`
-      : 'Out for Delivery',
+      ? `Picked up from Bawana Hub & Out for Delivery with ${order.deliveryBoyName}`
+      : 'Picked up & Out for Delivery',
     updatedAt: nowIso,
   };
+  if (options?.pickupScannedCode) {
+    updatePayload.pickupScannedAt = nowIso;
+    updatePayload.pickupScannedCode = options.pickupScannedCode;
+  }
   if (coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
     updatePayload.riderLiveLat = coords.lat;
     updatePayload.riderLiveLng = coords.lng;
@@ -3425,13 +3473,15 @@ export async function markOrderOutForDeliveryFirestore(
         userId: order.userId,
         type: 'out_for_delivery',
         title: `Order #${order.id} Out for Delivery`,
-        body: `${order.deliveryBoyName || 'Your delivery partner'} is on the way! Share OTP ${order.deliveryOtp || ''} at delivery.`,
+        body: `${order.deliveryBoyName || 'Your delivery partner'} picked up your parcel and is on the way! Share OTP ${ensuredOtp} at your doorstep.`,
         orderId: order.id,
       }).catch(() => {});
     }
     return {
       success: true,
-      message: coords
+      message: options?.pickupScannedCode
+        ? `Parcel ${options.pickupScannedCode} scanned! Order #${order.id} is now Out for Delivery.`
+        : coords
         ? `Order #${order.id} marked Out for Delivery with Live GPS tracking active!`
         : `Order #${order.id} marked Out for Delivery.`,
     };
@@ -3467,7 +3517,11 @@ export async function verifyAndDeliverOrderFirestore(
   order: Order,
   enteredOtp: string,
   rider?: DeliveryBoy | null,
-  options?: { codConfirmed?: boolean }
+  options?: {
+    codConfirmed?: boolean;
+    codCollectionMode?: 'Cash' | 'UPI';
+    doorstepScannedAt?: string;
+  }
 ): Promise<{ success: boolean; message: string; codCollected?: number }> {
   const cleanEntered = enteredOtp.replace(/\D/g, '').slice(0, 4);
   if (cleanEntered.length !== 4) {
@@ -3487,14 +3541,22 @@ export async function verifyAndDeliverOrderFirestore(
 
   const wasAlreadyDelivered = order.status === 'Delivered';
   const isCod = !isOnlinePaidOrder(order);
+  const collectionMode: 'Cash' | 'UPI' | undefined = isCod
+    ? options?.codCollectionMode === 'UPI'
+      ? 'UPI'
+      : 'Cash'
+    : undefined;
+
   if (isCod && options?.codConfirmed === false) {
     return {
       success: false,
-      message: 'Please confirm COD cash collection from the customer before marking Delivered.',
+      message: 'Please confirm COD Cash or Store UPI payment collection before marking Delivered.',
     };
   }
 
-  const codAmount = !wasAlreadyDelivered && isCod ? Math.max(0, Number(order.total_amount ?? order.total ?? 0)) : 0;
+  const totalCodAmount = !wasAlreadyDelivered && isCod ? Math.max(0, Number(order.total_amount ?? order.total ?? 0)) : 0;
+  // Only physical cash goes into rider's COD Cash-in-Hand ledger; Store UPI goes directly to merchant account
+  const cashInHandAmount = collectionMode === 'Cash' ? totalCodAmount : 0;
   const riderDocId = rider?.docId || rider?.id || order.deliveryBoyId;
   const payoutAmount = rider?.perOrderPayout || order.riderPayoutAmount || DEFAULT_RIDER_PER_ORDER_PAYOUT;
 
@@ -3503,7 +3565,7 @@ export async function verifyAndDeliverOrderFirestore(
     cleanEntered,
     expectedOtp,
     riderDocId,
-    codAmount
+    cashInHandAmount
   );
   if (!localRes.success) return localRes;
 
@@ -3511,17 +3573,30 @@ export async function verifyAndDeliverOrderFirestore(
 
   if (order.docId) {
     try {
-      await updateDoc(doc(db, 'orders', order.docId), {
+      const orderPatch: Record<string, unknown> = {
         status: 'Delivered',
         deliveryOtpVerified: true,
         codCashCollected: isCod,
         riderPayoutAmount: payoutAmount,
         deliveredAt: nowIso,
         trackingNote: order.deliveryBoyName
-          ? `Delivered by ${order.deliveryBoyName} (OTP Verified)`
+          ? `Delivered by ${order.deliveryBoyName} (Parcel Scan + OTP Verified${
+              collectionMode === 'UPI' ? ' · Paid via Store UPI' : ''
+            })`
           : 'Delivered (OTP Verified)',
         updatedAt: nowIso,
-      });
+      };
+      if (options?.doorstepScannedAt) {
+        orderPatch.doorstepScannedAt = options.doorstepScannedAt;
+      }
+      if (collectionMode) {
+        orderPatch.codCollectionMode = collectionMode;
+        if (collectionMode === 'UPI') {
+          orderPatch.paymentStatus = 'PAID';
+          orderPatch.paymentVerified = true;
+        }
+      }
+      await updateDoc(doc(db, 'orders', order.docId), orderPatch);
       if (!wasAlreadyDelivered && !order.coinsAwarded && order.userId) {
         awardOrderSmartCoinsFirestore(order).catch(() => {});
       }
@@ -3530,7 +3605,7 @@ export async function verifyAndDeliverOrderFirestore(
           userId: order.userId,
           type: 'delivered',
           title: `Order #${order.id} Delivered`,
-          body: `Your order #${order.id} was delivered and verified via 4-digit OTP. Smart Coins credited to your wallet!`,
+          body: `Your order #${order.id} was delivered and verified via parcel scan & 4-digit OTP. Smart Coins credited to your wallet!`,
           orderId: order.id,
         }).catch(() => {});
       }
@@ -3539,8 +3614,8 @@ export async function verifyAndDeliverOrderFirestore(
     }
   }
 
-  // Auto-increment rider's COD Cash in Hand in Firestore when COD order is delivered
-  if (codAmount > 0 && riderDocId) {
+  // Auto-increment rider's COD Cash in Hand in Firestore when physical Cash COD order is delivered
+  if (cashInHandAmount > 0 && riderDocId) {
     try {
       const riderRef = doc(db, 'deliveryBoys', riderDocId);
       let currentCash = Number(rider?.codCashInHand || 0);
@@ -3555,7 +3630,7 @@ export async function verifyAndDeliverOrderFirestore(
       } catch {
         // use local/known balance
       }
-      const nextCash = Math.round((currentCash + codAmount) * 100) / 100;
+      const nextCash = Math.round((currentCash + cashInHandAmount) * 100) / 100;
       const cashPatch = {
         codCashInHand: nextCash,
         updatedAt: nowIso,
@@ -3566,7 +3641,7 @@ export async function verifyAndDeliverOrderFirestore(
         await setDoc(doc(db, 'riders', rider.uid), cashPatch, { merge: true });
       }
       if (!localRes.codCollected) {
-        recordRiderCodCollectionLocal(riderDocId, codAmount);
+        recordRiderCodCollectionLocal(riderDocId, cashInHandAmount);
       }
     } catch {
       // Local store already updated
@@ -3575,12 +3650,108 @@ export async function verifyAndDeliverOrderFirestore(
 
   return {
     success: true,
-    codCollected: codAmount,
+    codCollected: totalCodAmount,
     message:
-      codAmount > 0
-        ? `Order #${order.id} delivered! ₹${codAmount.toLocaleString('en-IN')} COD collected & ₹${payoutAmount} delivery payout earned.`
+      totalCodAmount > 0
+        ? collectionMode === 'UPI'
+          ? `Order #${order.id} delivered! ₹${totalCodAmount.toLocaleString('en-IN')} received via Store UPI & ₹${payoutAmount} payout earned.`
+          : `Order #${order.id} delivered! ₹${totalCodAmount.toLocaleString('en-IN')} COD cash collected & ₹${payoutAmount} payout earned.`
         : `Order #${order.id} verified & marked Delivered! ₹${payoutAmount} delivery payout earned.`,
   };
+}
+
+export async function sendDeliveryOtpAlertFirestore(
+  order: Order
+): Promise<{ success: boolean; otp?: string; message: string }> {
+  const nowIso = new Date().toISOString();
+  const otp = (order.deliveryOtp || '').trim() || generateDeliveryOtp();
+  try {
+    if (order.docId) {
+      await updateDoc(doc(db, 'orders', order.docId), {
+        deliveryOtp: otp,
+        otpAlertSentAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+    if (order.userId) {
+      await createNotificationFirestore({
+        userId: order.userId,
+        type: 'out_for_delivery',
+        title: `Doorstep Delivery OTP for Order #${order.id}`,
+        body: `Your delivery partner is at your doorstep. Share 4-digit Delivery OTP: ${otp} (also visible in My Orders).`,
+        orderId: order.id,
+      }).catch(() => {});
+    }
+    return {
+      success: true,
+      otp,
+      message: `OTP alert sent to ${order.name}. Ask customer to check My Orders or Notifications.`,
+    };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
+export async function logFailedDeliveryAttemptFirestore(
+  order: Order,
+  payload: {
+    reason: FailedDeliveryReason;
+    note?: string;
+    rider?: DeliveryBoy | null;
+    coords?: { lat: number; lng: number } | null;
+  }
+): Promise<{ success: boolean; attemptCount: number; message: string }> {
+  const nowIso = new Date().toISOString();
+  const existing = Array.isArray(order.deliveryAttempts) ? order.deliveryAttempts : [];
+  const nextAttemptNumber = existing.length + 1;
+
+  const newAttempt: DeliveryAttemptLog = {
+    attemptNumber: nextAttemptNumber,
+    reason: payload.reason,
+    ...(payload.note?.trim() ? { note: payload.note.trim() } : {}),
+    ...(payload.rider?.riderId ? { riderId: payload.rider.riderId } : {}),
+    ...(payload.rider?.name ? { riderName: payload.rider.name } : {}),
+    attemptedAt: nowIso,
+    ...(payload.coords && Number.isFinite(payload.coords.lat) && Number.isFinite(payload.coords.lng)
+      ? { lat: payload.coords.lat, lng: payload.coords.lng }
+      : {}),
+  };
+
+  const updatedAttempts = [...existing, newAttempt];
+  const cleanNote = payload.note?.trim() ? ` — ${payload.note.trim()}` : '';
+  const trackingNote = `Delivery Attempt #${nextAttemptNumber} Failed: ${payload.reason}${cleanNote}`;
+
+  try {
+    if (order.docId) {
+      await updateDoc(doc(db, 'orders', order.docId), {
+        deliveryAttempts: updatedAttempts,
+        lastFailedAttemptReason: payload.reason,
+        lastFailedAttemptAt: nowIso,
+        trackingNote,
+        updatedAt: nowIso,
+      });
+    }
+    if (order.userId) {
+      createNotificationFirestore({
+        userId: order.userId,
+        type: 'order_update',
+        title: `Delivery Attempt #${nextAttemptNumber} Unsuccessful (Order #${order.id})`,
+        body: `Reason: ${payload.reason}.${payload.note?.trim() ? ` Note: ${payload.note.trim()}.` : ''} Our hub team will coordinate the next delivery attempt.`,
+        orderId: order.id,
+      }).catch(() => {});
+    }
+    return {
+      success: true,
+      attemptCount: nextAttemptNumber,
+      message: `Attempt #${nextAttemptNumber} logged (${payload.reason}) for Order #${order.id}.`,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      attemptCount: existing.length,
+      message: getFirestoreErrorMessage(err),
+    };
+  }
 }
 
 // ==================== DELIVERY SETTINGS (settings/delivery) ====================
@@ -3974,7 +4145,7 @@ export async function incrementPromoCodeUsageFirestore(promoCode?: string): Prom
   }
 }
 
-// ==================== WISHLISTS (wishlists/{uid}) ====================
+// ==================== WISHLISTS (users/{uid}/wishlist + legacy mirror) ====================
 
 export function subscribeUserWishlistFirestore(
   uid: string | undefined,
@@ -3985,18 +4156,52 @@ export function subscribeUserWishlistFirestore(
   if (!uid) {
     return () => {};
   }
-  const ref = doc(db, 'wishlists', uid);
+  const subColRef = collection(db, 'users', uid, 'wishlist');
+  let migratedLegacy = false;
+
   return onSnapshot(
-    ref,
-    (snap) => {
-      if (snap.exists()) {
-        const data = snap.data() as Record<string, unknown>;
-        const raw = Array.isArray(data.productIds) ? data.productIds : [];
-        const clean = Array.from(
-          new Set(raw.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0))
-        );
+    subColRef,
+    (snapshot) => {
+      if (!snapshot.empty) {
+        const docsWithTs = snapshot.docs
+          .map((d) => {
+            const data = d.data() as Record<string, unknown>;
+            const pid = Number(data.productId ?? d.id);
+            const ts = typeof data.addedAt === 'string' ? Date.parse(data.addedAt) : 0;
+            return { pid, ts: Number.isFinite(ts) ? ts : 0 };
+          })
+          .filter((item) => Number.isFinite(item.pid) && item.pid > 0)
+          .sort((a, b) => b.ts - a.ts);
+        const clean = Array.from(new Set(docsWithTs.map((item) => item.pid)));
         saveWishlistIdsLocal(clean);
         onData(clean);
+      } else if (!migratedLegacy) {
+        migratedLegacy = true;
+        // Hydrate gracefully from legacy wishlists/{uid} doc or offline cache if present
+        getDoc(doc(db, 'wishlists', uid))
+          .then((legacySnap) => {
+            const legacyRaw =
+              legacySnap.exists() && Array.isArray((legacySnap.data() as Record<string, unknown>).productIds)
+                ? ((legacySnap.data() as Record<string, unknown>).productIds as unknown[])
+                : [];
+            const legacyIds = legacyRaw
+              .map((id) => Number(id))
+              .filter((id) => Number.isFinite(id) && id > 0);
+            const fallbackIds = legacyIds.length > 0 ? legacyIds : getWishlistIdsLocal();
+            if (fallbackIds.length > 0) {
+              void setUserWishlistFirestore(uid, fallbackIds);
+              onData(fallbackIds);
+            } else {
+              saveWishlistIdsLocal([]);
+              onData([]);
+            }
+          })
+          .catch(() => {
+            onData(getWishlistIdsLocal());
+          });
+      } else {
+        saveWishlistIdsLocal([]);
+        onData([]);
       }
     },
     () => {
@@ -4016,16 +4221,44 @@ export async function setUserWishlistFirestore(
   if (!uid) {
     return { success: true, ids: clean };
   }
+  const nowIso = new Date().toISOString();
   try {
-    await setDoc(
+    const subColRef = collection(db, 'users', uid, 'wishlist');
+    const existingSnap = await getDocs(subColRef);
+    const batch = writeBatch(db);
+    const desiredSet = new Set(clean.map((id) => String(id)));
+
+    existingSnap.docs.forEach((d) => {
+      if (!desiredSet.has(d.id)) {
+        batch.delete(d.ref);
+      }
+    });
+
+    clean.forEach((pid, idx) => {
+      batch.set(
+        doc(db, 'users', uid, 'wishlist', String(pid)),
+        {
+          userId: uid,
+          productId: pid,
+          addedAt: new Date(Date.now() - idx * 10).toISOString(),
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    });
+
+    // Mirror compact array to legacy wishlists/{uid} for backwards compatibility
+    batch.set(
       doc(db, 'wishlists', uid),
       {
         userId: uid,
         productIds: clean,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       },
       { merge: true }
     );
+
+    await batch.commit();
     return { success: true, ids: clean };
   } catch {
     return { success: true, ids: clean };
@@ -4041,7 +4274,40 @@ export async function toggleWishlistItemFirestore(
   const nextIds = exists
     ? currentIds.filter((id) => id !== productId)
     : [productId, ...currentIds];
-  await setUserWishlistFirestore(uid, nextIds);
+  saveWishlistIdsLocal(nextIds);
+
+  if (uid) {
+    const nowIso = new Date().toISOString();
+    try {
+      const itemRef = doc(db, 'users', uid, 'wishlist', String(productId));
+      if (exists) {
+        await deleteDoc(itemRef);
+      } else {
+        await setDoc(
+          itemRef,
+          {
+            userId: uid,
+            productId,
+            addedAt: nowIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+      }
+      await setDoc(
+        doc(db, 'wishlists', uid),
+        {
+          userId: uid,
+          productIds: nextIds,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      ).catch(() => {});
+    } catch {
+      // Fallback to batch sync if needed
+    }
+  }
+
   return { added: !exists, ids: nextIds };
 }
 
@@ -4164,6 +4430,8 @@ function mapReviewDoc(docId: string, data: Record<string, unknown>): ProductRevi
     rating: Math.min(5, Math.max(1, Math.round(Number(data.rating || 5)))),
     title: String(data.title || '').trim(),
     comment: String(data.comment || '').trim(),
+    photoUrl:
+      typeof data.photoUrl === 'string' && data.photoUrl.trim() ? data.photoUrl.trim() : undefined,
     verifiedPurchase: data.verifiedPurchase !== false,
     created_at: typeof data.created_at === 'string' ? data.created_at : new Date().toISOString(),
   };
@@ -4196,6 +4464,7 @@ export async function submitProductReviewFirestore(input: {
   rating: number;
   title: string;
   comment: string;
+  photoUrl?: string;
   existingReviews: ProductReview[];
 }): Promise<{ success: boolean; message: string; review?: ProductReview }> {
   if (input.order.status !== 'Delivered') {
@@ -4225,6 +4494,10 @@ export async function submitProductReviewFirestore(input: {
   if (cleanComment.length < 5) {
     return { success: false, message: 'Please write at least 5 characters in your review.' };
   }
+  const cleanPhotoUrl =
+    typeof input.photoUrl === 'string' && input.photoUrl.trim().length > 0 && input.photoUrl.length <= 220000
+      ? input.photoUrl.trim()
+      : undefined;
 
   const uid = input.user.uid || String(input.user.id);
   const reviewDocId = `rev_${input.product.id}_${uid}`;
@@ -4244,6 +4517,7 @@ export async function submitProductReviewFirestore(input: {
       input.title.trim() ||
       (cleanRating >= 4 ? 'Great product!' : cleanRating === 3 ? 'Decent quality' : 'Could be better'),
     comment: cleanComment,
+    ...(cleanPhotoUrl ? { photoUrl: cleanPhotoUrl } : {}),
     verifiedPurchase: true,
     created_at: nowIso,
   };
@@ -4279,6 +4553,7 @@ export async function submitProductReviewFirestore(input: {
         rating: review.rating,
         title: review.title,
         comment: review.comment,
+        photoUrl: cleanPhotoUrl || '',
         verifiedPurchase: true,
         created_at: review.created_at,
         updatedAt: nowIso,
@@ -5126,7 +5401,7 @@ function serializeCartEntriesForFirestore(entries: CartEntry[]): Record<string, 
 
 export function subscribeUserCartFirestore(
   uid: string | undefined,
-  onData: (payload: { cart: CartEntry[]; savedForLater: CartEntry[] }) => void
+  onData: (payload: { cart: CartEntry[]; savedForLater: CartEntry[]; updatedAt?: string }) => void
 ): () => void {
   if (!uid) {
     onData({ cart: getCartLocal(), savedForLater: getSavedForLaterLocal() });
@@ -5140,9 +5415,10 @@ export function subscribeUserCartFirestore(
         const data = snap.data() as Record<string, unknown>;
         const cart = sanitizeCartEntries(data.items);
         const savedForLater = sanitizeCartEntries(data.savedForLater);
+        const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined;
         saveCart(cart);
         saveSavedForLaterLocal(savedForLater);
-        onData({ cart, savedForLater });
+        onData({ cart, savedForLater, updatedAt });
       } else {
         // Hydrate new cloud cart doc from offline cache if guest added items before sign-in
         const offlineCart = getCartLocal();
@@ -5173,6 +5449,7 @@ export async function saveUserCartFirestore(
     const payload: Record<string, unknown> = {
       userId: uid,
       items: serializeCartEntriesForFirestore(cart),
+      abandoned: cart.length > 0,
       updatedAt: new Date().toISOString(),
     };
     if (savedForLater !== undefined) {

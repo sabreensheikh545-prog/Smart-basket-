@@ -137,12 +137,18 @@ export interface CatalogFilterState {
   priceRanges: PriceRangeBucket[];
   categoryIds: number[];
   inStockOnly: boolean;
+  minPrice?: number;
+  maxPrice?: number;
+  minRating?: number;
 }
 
 export const EMPTY_CATALOG_FILTERS: CatalogFilterState = {
   priceRanges: [],
   categoryIds: [],
   inStockOnly: false,
+  minPrice: undefined,
+  maxPrice: undefined,
+  minRating: 0,
 };
 
 export interface PincodeDeliveryEstimate {
@@ -503,6 +509,7 @@ export interface ProductReview {
   rating: number;
   title: string;
   comment: string;
+  photoUrl?: string;
   verifiedPurchase: boolean;
   created_at: string;
 }
@@ -705,6 +712,26 @@ export const CANCEL_REASONS = [
   'Other reason',
 ] as const;
 
+export const FAILED_DELIVERY_REASONS = [
+  'Customer Unreachable',
+  'Door Locked',
+  'Customer Refused',
+  'Reschedule Requested',
+] as const;
+
+export type FailedDeliveryReason = (typeof FAILED_DELIVERY_REASONS)[number];
+
+export interface DeliveryAttemptLog {
+  attemptNumber: number;
+  reason: FailedDeliveryReason;
+  note?: string;
+  attemptedAt: string;
+  riderId?: string;
+  riderName?: string;
+  lat?: number;
+  lng?: number;
+}
+
 export interface ReturnRequest {
   id: string;
   docId?: string;
@@ -812,6 +839,33 @@ export interface Order {
   riderLocationUpdatedAt?: string;
   fulfilledWarehouseId?: string;
   fulfilledWarehouseName?: string;
+  pickupScannedAt?: string;
+  pickupScannedCode?: string;
+  doorstepScannedAt?: string;
+  codCollectionMode?: 'Cash' | 'UPI';
+  deliveryAttempts?: DeliveryAttemptLog[];
+  lastFailedAttemptReason?: string;
+  lastFailedAttemptAt?: string;
+  otpAlertSentAt?: string;
+}
+
+export function getOrderParcelCode(order: Pick<Order, 'id'>): string {
+  return `SB-ORDER-${order.id}`;
+}
+
+export function matchesOrderParcelCode(
+  rawInput: string,
+  order: Pick<Order, 'id' | 'docId'>
+): boolean {
+  const cleaned = (rawInput || '').trim().toUpperCase();
+  if (!cleaned) return false;
+  const expected = getOrderParcelCode(order).toUpperCase();
+  if (cleaned === expected) return true;
+  if (cleaned === String(order.id) || cleaned === `#${order.id}`) return true;
+  if (order.docId && cleaned === order.docId.trim().toUpperCase()) return true;
+  // Also tolerate scanned strings containing the exact parcel code token
+  if (cleaned.includes(expected)) return true;
+  return false;
 }
 
 export interface CartEntry {
