@@ -8,6 +8,8 @@ import {
 
 interface AdminBroadcastPanelProps {
   broadcasts: AppNotification[];
+  isMasterAdmin?: boolean;
+  masterAdminEmail?: string;
   onToast: (text: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -34,6 +36,8 @@ const QUICK_TEMPLATES: { label: string; title: string; body: string; type: AppNo
 
 export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
   broadcasts,
+  isMasterAdmin = true,
+  masterAdminEmail = 'sabreensheikh545@gmail.com',
   onToast,
 }) => {
   const [title, setTitle] = useState('');
@@ -44,6 +48,10 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
 
   const handleSendBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isMasterAdmin) {
+      onToast(`Only Master Admin (${masterAdminEmail}) can send app-wide broadcasts.`, 'error');
+      return;
+    }
     if (!title.trim() || !body.trim()) {
       onToast('Enter both a notification title and message.', 'error');
       return;
@@ -68,6 +76,10 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
   };
 
   const handleDelete = async (item: AppNotification) => {
+    if (!isMasterAdmin) {
+      onToast(`Only Master Admin (${masterAdminEmail}) can delete broadcasts.`, 'error');
+      return;
+    }
     if (!item.docId) return;
     setDeletingId(item.docId);
     try {
@@ -100,6 +112,12 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
         </span>
       </div>
 
+      {!isMasterAdmin && (
+        <div className="rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900 font-semibold">
+          Broadcast publishing is locked to Master Admin ({masterAdminEmail}).
+        </div>
+      )}
+
       {/* Quick Templates */}
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wide">
@@ -125,9 +143,14 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
       {/* Composer Form */}
       <form onSubmit={handleSendBroadcast} className="grid grid-cols-1 md:grid-cols-12 gap-3">
         <div className="md:col-span-8">
-          <label className="text-xs font-bold text-slate-700 block mb-1">
-            Broadcast Headline *
-          </label>
+          <div className="flex items-center justify-between mb-1">
+            <label className="text-xs font-bold text-slate-700">
+              Broadcast Headline *
+            </label>
+            <span className="text-[10px] text-slate-400 font-mono tabular-nums">
+              {title.length}/90
+            </span>
+          </div>
           <input
             type="text"
             value={title}
@@ -135,7 +158,7 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
             maxLength={90}
             required
             placeholder="e.g. Weekend Mega Offer — Flat ₹100 OFF on ₹499+"
-            className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-[#2874F0]"
+            className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:bg-white focus:outline-none focus:border-[#2874F0]"
           />
         </div>
         <div className="md:col-span-4">
@@ -143,7 +166,7 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
           <select
             value={type}
             onChange={(e) => setType(e.target.value as AppNotificationType)}
-            className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-[#2874F0]"
+            className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:bg-white focus:outline-none focus:border-[#2874F0]"
           >
             <option value="promo">Promo / Offer Alert</option>
             <option value="order_update">Store / Delivery Notice</option>
@@ -151,17 +174,22 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
           </select>
         </div>
         <div className="md:col-span-12">
-          <label className="text-xs font-bold text-slate-700 block mb-1">
-            Notification Message *
-          </label>
+          <div className="flex items-center justify-between mb-1">
+            <label className="text-xs font-bold text-slate-700">
+              Notification Message *
+            </label>
+            <span className="text-[10px] text-slate-400 font-mono tabular-nums">
+              {body.length}/240
+            </span>
+          </div>
           <textarea
             value={body}
             onChange={(e) => setBody(e.target.value)}
             rows={2}
             maxLength={240}
             required
-            placeholder="Write a concise message that shoppers will see inside the Notification Bell & Web Push alert..."
-            className="w-full px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-[#2874F0]"
+            placeholder="Write a concise message that shoppers will see inside the Notification Bell..."
+            className="w-full px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:bg-white focus:outline-none focus:border-[#2874F0]"
           />
         </div>
         <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-3">
@@ -170,8 +198,8 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
           </p>
           <button
             type="submit"
-            disabled={sending}
-            className="px-5 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] disabled:opacity-60 transition inline-flex items-center gap-1.5 min-h-[40px]"
+            disabled={!isMasterAdmin || sending || !title.trim() || !body.trim()}
+            className="px-5 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] disabled:opacity-50 transition inline-flex items-center gap-1.5 min-h-[40px]"
           >
             <Send className="w-3.5 h-3.5" />
             {sending ? 'Broadcasting...' : 'Push Offer Broadcast Now'}
@@ -216,9 +244,9 @@ export const AdminBroadcastPanel: React.FC<AdminBroadcastPanelProps> = ({
                 </div>
                 <button
                   type="button"
-                  disabled={deletingId === item.docId}
+                  disabled={!isMasterAdmin || deletingId === item.docId}
                   onClick={() => handleDelete(item)}
-                  className="p-2 rounded-lg text-rose-600 hover:bg-rose-50 transition shrink-0"
+                  className="p-2 rounded-lg text-rose-600 hover:bg-rose-50 disabled:opacity-40 transition shrink-0"
                   title="Delete broadcast"
                 >
                   <Trash2 className="w-4 h-4" />

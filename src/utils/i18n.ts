@@ -57,6 +57,20 @@ const TRANSLATIONS: Record<string, { en: string; hi: string }> = {
   recentlyViewed: { en: 'Recently Viewed', hi: 'हाल ही में देखे गए' },
   recentlyViewedProducts: { en: 'Recently Viewed Products', hi: 'हाल ही में देखे गए प्रोडक्ट्स' },
   pickUpWhereYouLeftOff: { en: 'Pick up where you left off', hi: 'जहाँ आपने छोड़ा था वहीं से शुरू करें' },
+  recommendedForYou: { en: 'Recommended For You', hi: 'आपके लिए अनुशंसित' },
+  recommendedPersonalizedSub: {
+    en: 'Based on your browsing, wishlist & orders',
+    hi: 'आपकी पसंद, विशलिस्ट और ऑर्डर के आधार पर',
+  },
+  recommendedCatalogSub: {
+    en: 'Top picks from our live store catalog',
+    hi: 'हमारे लाइव स्टोर कैटलॉग से चुनिंदा प्रोडक्ट्स',
+  },
+  similarProducts: { en: 'Similar Products', hi: 'मिलते-जुलते प्रोडक्ट्स' },
+  relatedCatalogPicks: {
+    en: 'Related picks from our live catalog',
+    hi: 'हमारे लाइव कैटलॉग से संबंधित प्रोडक्ट्स',
+  },
   dealsOfTheDay: { en: 'Deals of the Day', hi: 'आज के खास ऑफ़र' },
   newlyAdded: { en: 'Newly Added', hi: 'नए जोड़े गए प्रोडक्ट्स' },
   newArrival: { en: 'New Arrival', hi: 'नया प्रोडक्ट' },
@@ -213,6 +227,9 @@ const TRANSLATIONS: Record<string, { en: string; hi: string }> = {
     hi: 'Visa, Mastercard, RuPay और 50+ भारतीय बैंक (Razorpay)',
   },
   smartCoinsWallet: { en: 'Smart Coins Wallet', hi: 'स्मार्ट कॉइन्स वॉलेट' },
+  referAndEarn: { en: 'Refer & Earn', hi: 'रेफ़र करें और कमाएं' },
+  smartBasketPlus: { en: 'Smart Basket Plus', hi: 'स्मार्ट बास्केट प्लस' },
+  smartBasketPlusMember: { en: 'Plus Member', hi: 'प्लस सदस्य' },
   abandonedCartTitle: {
     en: 'Complete Your Order — Items Waiting in Cart',
     hi: 'अपना ऑर्डर पूरा करें — कार्ट में आइटम इंतज़ार कर रहे हैं',
@@ -250,7 +267,9 @@ const TRANSLATIONS: Record<string, { en: string; hi: string }> = {
     en: 'Share this 4-digit OTP with your delivery partner upon receiving your parcel.',
     hi: 'पार्सल प्राप्त करते समय यह 4-अंकों का OTP अपने डिलीवरी पार्टनर को बताएं।',
   },
+  stepPending: { en: 'Pending', hi: 'पेंडिंग' },
   stepConfirmed: { en: 'Confirmed', hi: 'कन्फर्म' },
+  stepProcessing: { en: 'Processing', hi: 'प्रोसेसिंग' },
   stepPacked: { en: 'Packed', hi: 'पैक' },
   stepShipped: { en: 'Shipped', hi: 'शिप किया' },
   stepOutForDelivery: { en: 'Out for Delivery', hi: 'रास्ते में' },
@@ -379,8 +398,10 @@ const TRANSLATIONS: Record<string, { en: string; hi: string }> = {
 };
 
 const ORDER_STATUS_HI: Record<OrderStatus, string> = {
+  Pending: 'पेंडिंग',
   Placed: 'ऑर्डर दर्ज',
   Confirmed: 'ऑर्डर कन्फर्म',
+  Processing: 'प्रोसेसिंग',
   Packed: 'पैक किया गया',
   Shipped: 'शिप किया गया',
   Dispatched: 'डिस्पैच किया गया',
@@ -490,7 +511,9 @@ export function getLocalizedOrderStatus(status: OrderStatus, lang: AppLanguage):
   if (lang === 'hi') {
     return ORDER_STATUS_HI[status] || status;
   }
-  return status === 'Placed' ? 'Order Confirmed' : status;
+  if (status === 'Placed') return 'Confirmed';
+  if (status === 'Dispatched') return 'Shipped';
+  return status;
 }
 
 export function getStoredLanguage(userKey?: string): AppLanguage {

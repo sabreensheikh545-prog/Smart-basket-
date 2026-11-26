@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   BellRing,
   CheckCheck,
   PackageCheck,
   ShieldAlert,
   Sparkles,
+  Store,
   Tag,
   Truck,
   X,
@@ -24,6 +26,7 @@ interface NotificationBellProps {
   isSignedIn: boolean;
   onOpenOrder?: (orderId: number) => void;
   onOpenCoupons?: () => void;
+  onOpenProducts?: () => void;
   onNotify?: (text: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -47,6 +50,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   isSignedIn,
   onOpenOrder,
   onOpenCoupons,
+  onOpenProducts,
   onNotify,
 }) => {
   const [open, setOpen] = useState(false);
@@ -196,6 +200,11 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
       onOpenCoupons?.();
       return;
     }
+    if (item.type === 'low_stock' && onOpenProducts) {
+      setOpen(false);
+      onOpenProducts();
+      return;
+    }
     if (item.orderId && onOpenOrder) {
       setOpen(false);
       onOpenOrder(item.orderId);
@@ -208,6 +217,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
         return <Truck className="w-4 h-4 text-orange-600" />;
       case 'delivered':
         return <PackageCheck className="w-4 h-4 text-emerald-600" />;
+      case 'low_stock':
+        return <AlertTriangle className="w-4 h-4 text-amber-600" />;
+      case 'seller_status':
+        return <Store className="w-4 h-4 text-emerald-700" />;
       case 'promo':
         return <Tag className="w-4 h-4 text-[#2874F0]" />;
       case 'security':

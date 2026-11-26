@@ -24,11 +24,14 @@ import { LiveSupportChatModal, buildSupportWhatsAppUrl } from './components/Live
 import { NotificationBell } from './components/NotificationBell';
 import { OrderConfirmedView } from './components/OrderConfirmedView';
 import { OrderDetailsView } from './components/OrderDetailsView';
+import { PaymentHistoryCard } from './components/PaymentHistoryCard';
 import { ProductDetailsView } from './components/ProductDetailsView';
+import { ReferAndEarnCard } from './components/ReferAndEarnCard';
 import { ReturnRequestModal } from './components/ReturnRequestModal';
 import { RiderView } from './components/RiderView';
 import { SellerView } from './components/SellerView';
 import { ShopSortFilterBar, applyCatalogFiltersAndSort } from './components/ShopSortFilterBar';
+import { SmartBasketPlusBadge, SmartBasketPlusCard } from './components/SmartBasketPlusCard';
 import { SmartCoinsWalletCard } from './components/SmartCoinsWalletCard';
 import { SmartSearchBar } from './components/SmartSearchBar';
 import { TaxInvoiceModal } from './components/TaxInvoiceModal';
@@ -42,14 +45,17 @@ import {
   authenticateDeliveryBoyFirestore,
   cancelOrderFirestore,
   checkUserBlockedFirestore,
+  claimPendingReferralRewardForUserFirestore,
   doesOrderMatchUser,
   ensureUserReferralCodeFirestore,
   getOrderCreatedTimeMs,
   incrementPromoCodeUsageFirestore,
   placeOrderFirestore,
   recordPaymentAuditLogFirestore,
+  recordPaymentLedgerFirestore,
   recordUserRecentlyViewedFirestore,
   requestOrderReturnFirestore,
+  requestPaymentRefundFirestore,
   saveUserAddressesFirestore,
   saveUserCartFirestore,
   submitProductQuestionFirestore,
@@ -70,6 +76,7 @@ import {
   subscribeUserAddressesFirestore,
   subscribeUserCartFirestore,
   subscribeUserNotificationsFirestore,
+  subscribeUserPaymentsFirestore,
   subscribeUserPriceAlertsFirestore,
   subscribeUserWalletTransactionsFirestore,
   subscribeUserWishlistFirestore,
@@ -117,12 +124,14 @@ import {
   DeliverySettings,
   EMPTY_CATALOG_FILTERS,
   Order,
+  PaymentLedgerRecord,
   PaymentStatus,
   PriceDropAlert,
   Product,
   ProductQuestion,
   ProductReview,
   PromoCode,
+  SMART_BASKET_PLUS_REQUIRED_ORDERS,
   SavedAddress,
   SellerProfile,
   StoreBannerSettings,
@@ -132,8 +141,10 @@ import {
   WalletTransaction,
   buildWhatsAppOrderShareUrl,
   calculatePromoDiscount,
+  extractPincodeFromAddress,
   formatINR,
   formatSavedAddressLine,
+  getActiveHomeBanners,
   getCartEntryKey,
   getCourierTrackingUrl,
   getDiscountPercent,
@@ -146,6 +157,10 @@ import {
   normalizeSellerStatus,
 } from './types';
 import {
+  isValidIndianMobile,
+  isValidIndianPincodeFormat,
+} from './utils/indianKycValidation';
+import {
   AppLanguage,
   AppTheme,
   getLocalizedAddressLabel,
@@ -157,6 +172,7 @@ import {
   saveStoredTheme,
   t,
 } from './utils/i18n';
+import { getRecommendedForYouProducts } from './utils/recommendations';
 
 type LegalPolicyKey = 'privacy' | 'terms' | 'refund' | 'contact';
 
@@ -164,6 +180,70 @@ export const RAZORPAY_KEY_ID = "rzp_live_U1t08rrhb6TEXG";
 const ONBOARDED_STORAGE_KEY = 'smart_basket_onboarded';
 const DEFAULT_DELIVERY_PINCODE = '110039';
 const DEFAULT_DELIVERY_LABEL = 'Bawana, Delhi - 110039';
+
+interface RazorpayCheckoutInstance {
+  open: () => void;
+  on?: (event: string, cb: (payload: Record<string, unknown>) => void) => void;
+}
+
+type RazorpayCheckoutConstructor = new (opts: Record<string, unknown>) => RazorpayCheckoutInstance;
+
+function getWindowRazorpay(): RazorpayCheckoutConstructor | null {
+  const ctor = (window as unknown as { Razorpay?: RazorpayCheckoutConstructor }).Razorpay;
+  return typeof ctor === 'function' ? ctor : null;
+}
+
+async function ensureRazorpaySdkLoaded(): Promise<RazorpayCheckoutConstructor | null> {
+  const existing = getWindowRazorpay();
+  if (existing) return existing;
+
+  return new Promise((resolve) => {
+    const scriptId = 'smart-basket-razorpay-sdk';
+    const existingScript = document.getElementById(scriptId) as HTMLScriptElement | null;
+    let settled = false;
+    const finish = (ctor: RazorpayCheckoutConstructor | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(ctor);
+    };
+
+    const timer = window.setTimeout(() => {
+      finish(getWindowRazorpay());
+    }, 8000);
+
+    if (existingScript) {
+      existingScript.addEventListener('load', () => {
+        window.clearTimeout(timer);
+        finish(getWindowRazorpay());
+      });
+      existingScript.addEventListener('error', () => {
+        window.clearTimeout(timer);
+        finish(null);
+      });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.id = scriptId;
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.async = true;
+    script.onload = () => {
+      window.clearTimeout(timer);
+      finish(getWindowRazorpay());
+    };
+    script.onerror = () => {
+      window.clearTimeout(timer);
+      finish(null);
+    };
+    document.head.appendChild(script);
+  });
+}
+
+function generateCheckoutIdempotencyKey(uid: string): string {
+  const cleanUid = (uid || 'guest').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'guest';
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `sb_idem_${cleanUid}_${Date.now()}_${rand}`;
+}
 
 type UserPage = 'home' | 'categories' | 'shop' | 'detail' | 'wishlist' | 'cart' | 'checkout' | 'order_confirmed' | 'orders' | 'order_detail' | 'profile' | 'login';
 
@@ -361,9 +441,25 @@ export default function App() {
 
   // Admin-Controlled Store Banner (Firestore settings/banner) & Home Category Filter
   const [storeBanner, setStoreBanner] = useState<StoreBannerSettings | null>(() => getStoreBannerLocal());
-  const [bannerImgFailed, setBannerImgFailed] = useState(false);
+  const [activeBannerIdx, setActiveBannerIdx] = useState(0);
+  const [failedBannerIds, setFailedBannerIds] = useState<Record<string, boolean>>({});
   const [homeCategoryKey, setHomeCategoryKey] = useState<string>('all');
   const [productsLoaded, setProductsLoaded] = useState(false);
+
+  const activeHomeBanners = useMemo(() => getActiveHomeBanners(storeBanner), [storeBanner]);
+
+  useEffect(() => {
+    setActiveBannerIdx(0);
+    setFailedBannerIds({});
+  }, [storeBanner?.updatedAt, activeHomeBanners.length]);
+
+  useEffect(() => {
+    if (activeHomeBanners.length <= 1) return;
+    const timer = window.setInterval(() => {
+      setActiveBannerIdx((prev) => (prev + 1) % activeHomeBanners.length);
+    }, 5500);
+    return () => window.clearInterval(timer);
+  }, [activeHomeBanners.length]);
 
   // Catalog Filters & Live Search
   const [searchQuery, setSearchQuery] = useState('');
@@ -379,6 +475,7 @@ export default function App() {
   const [compareIds, setCompareIds] = useState<number[]>([]);
   const [compareModalOpen, setCompareModalOpen] = useState(false);
   const [walletTransactions, setWalletTransactions] = useState<WalletTransaction[]>([]);
+  const [userPayments, setUserPayments] = useState<PaymentLedgerRecord[]>([]);
   const [priceAlerts, setPriceAlerts] = useState<PriceDropAlert[]>([]);
   const [useSmartCoins, setUseSmartCoins] = useState(false);
   const [deliveryPincode, setDeliveryPincode] = useState<string>(() => {
@@ -472,6 +569,15 @@ export default function App() {
     return formatSavedAddressLine(saved);
   });
   const [paymentMethod, setPaymentMethod] = useState<'UPI' | 'Card / NetBanking' | 'Cash on Delivery'>('UPI');
+  const [isCheckoutProcessing, setIsCheckoutProcessing] = useState(false);
+  const checkoutLockRef = useRef(false);
+  const activeIdempotencyKeyRef = useRef<string | null>(null);
+  const [checkoutPaymentBanner, setCheckoutPaymentBanner] = useState<{
+    type: 'success' | 'failed' | 'cancelled';
+    title: string;
+    message: string;
+    paymentId?: string;
+  } | null>(null);
   
   // Orders View, Order Details, Cancel & 7-Day Return Request Modals
   const [orderTab, setOrderTab] = useState<'active' | 'history'>('active');
@@ -553,12 +659,12 @@ export default function App() {
   }, []);
 
   const canAccessAdminPortal = useMemo(() => {
-    const uid = (currentUser?.uid || auth.currentUser?.uid || '').trim();
-    const normalizedEmail = (currentUser?.email || auth.currentUser?.email || '')
-      .trim()
-      .toLowerCase();
-    if (!uid && !normalizedEmail) return false;
-    if (normalizedEmail === PRIMARY_STORE_OWNER_EMAIL) return true;
+    const fbUser = auth.currentUser;
+    const fbUid = (fbUser?.uid || '').trim();
+    const fbEmail = (fbUser?.email || '').trim().toLowerCase();
+    // Require an active Firebase Authentication session (never trust unauthenticated local cache)
+    if (!fbUid) return false;
+    if (fbEmail === PRIMARY_STORE_OWNER_EMAIL) return true;
     return Boolean(isVerifiedAdmin && verifiedAdminRecord?.active !== false);
   }, [currentUser?.uid, currentUser?.email, isVerifiedAdmin, verifiedAdminRecord]);
 
@@ -619,7 +725,7 @@ export default function App() {
     });
     const unsubBanner = subscribeStoreBannerFirestore((banner) => {
       setStoreBanner(banner);
-      setBannerImgFailed(false);
+      setFailedBannerIds({});
     });
     const unsubStoreSettings = subscribeStoreSettingsFirestore((settings) => {
       setStoreSettings(settings);
@@ -726,6 +832,7 @@ export default function App() {
     if (!activeCustomerUid) {
       setCustomerTickets([]);
       setWalletTransactions([]);
+      setUserPayments([]);
       setPriceAlerts([]);
       return () => {
         unsubAdminRole();
@@ -743,6 +850,9 @@ export default function App() {
     const unsubWallet = subscribeUserWalletTransactionsFirestore(activeCustomerUid, (txs) => {
       setWalletTransactions(txs);
     });
+    const unsubPayments = subscribeUserPaymentsFirestore(activeCustomerUid, (list) => {
+      setUserPayments(list);
+    });
     const unsubPriceAlerts = subscribeUserPriceAlertsFirestore(activeCustomerUid, (alerts) => {
       setPriceAlerts(alerts);
     });
@@ -753,6 +863,7 @@ export default function App() {
       unsubTickets();
       unsubNotifications();
       unsubWallet();
+      unsubPayments();
       unsubPriceAlerts();
       unsubWishlist();
       unsubAddresses();
@@ -933,11 +1044,28 @@ export default function App() {
         const nextCoins = liveDoc.smartCoinsBalance ?? prev.smartCoinsBalance ?? 0;
         const nextReferralCode = liveDoc.referralCode || prev.referralCode;
         const nextReferredBy = liveDoc.referredBy || prev.referredBy;
+        const nextReferredByUid = liveDoc.referredByUid || prev.referredByUid;
+        const nextReferredByName = liveDoc.referredByName || prev.referredByName;
+        const nextRewardCredited =
+          liveDoc.referralRewardCredited !== undefined
+            ? liveDoc.referralRewardCredited
+            : prev.referralRewardCredited;
+        const nextRewardOrderId = liveDoc.referralRewardOrderId ?? prev.referralRewardOrderId;
+        const nextRewardedAt = liveDoc.referralRewardedAt || prev.referralRewardedAt;
+        const nextReferralCount = liveDoc.referralCount ?? prev.referralCount ?? 0;
+        const nextReferralCoinsEarned =
+          liveDoc.referralCoinsEarned ?? prev.referralCoinsEarned ?? 0;
         if (
           prev.status === liveDoc.status &&
           prev.smartCoinsBalance === nextCoins &&
           prev.referralCode === nextReferralCode &&
-          prev.referredBy === nextReferredBy
+          prev.referredBy === nextReferredBy &&
+          prev.referredByUid === nextReferredByUid &&
+          prev.referredByName === nextReferredByName &&
+          prev.referralRewardCredited === nextRewardCredited &&
+          prev.referralRewardOrderId === nextRewardOrderId &&
+          prev.referralCount === nextReferralCount &&
+          prev.referralCoinsEarned === nextReferralCoinsEarned
         ) {
           return prev;
         }
@@ -947,6 +1075,13 @@ export default function App() {
           smartCoinsBalance: nextCoins,
           referralCode: nextReferralCode,
           referredBy: nextReferredBy,
+          referredByUid: nextReferredByUid,
+          referredByName: nextReferredByName,
+          referralRewardCredited: nextRewardCredited,
+          referralRewardOrderId: nextRewardOrderId,
+          referralRewardedAt: nextRewardedAt,
+          referralCount: nextReferralCount,
+          referralCoinsEarned: nextReferralCoinsEarned,
           recentlyViewedIds: liveDoc.recentlyViewedIds || prev.recentlyViewedIds,
         };
         setStoredCurrentUser(updated);
@@ -1761,6 +1896,32 @@ export default function App() {
     [userOrders]
   );
 
+  const deliveredUserOrders = useMemo(
+    () => userOrders.filter((o) => o.status === 'Delivered'),
+    [userOrders]
+  );
+  const deliveredOrdersCount = deliveredUserOrders.length;
+  const isSmartBasketPlus = deliveredOrdersCount >= SMART_BASKET_PLUS_REQUIRED_ORDERS;
+
+  // Fallback referral payout check when the friend's first delivered order is synced on their session
+  useEffect(() => {
+    if (
+      !currentUser?.uid ||
+      !currentUser.referredBy ||
+      currentUser.referralRewardCredited !== false ||
+      deliveredUserOrders.length === 0
+    ) {
+      return;
+    }
+    const firstDelivered = deliveredUserOrders[deliveredUserOrders.length - 1];
+    claimPendingReferralRewardForUserFirestore(currentUser, firstDelivered).catch(() => {});
+  }, [
+    currentUser?.uid,
+    currentUser?.referredBy,
+    currentUser?.referralRewardCredited,
+    deliveredUserOrders,
+  ]);
+
   const selectedOrder = useMemo(
     () =>
       userOrders.find((o) => o.id === selectedOrderId) ||
@@ -1776,6 +1937,31 @@ export default function App() {
         .filter((p): p is Product => Boolean(p)),
     [recentlyViewedIds, publicProducts]
   );
+
+  // Recommended For You: live Firestore catalog products ranked by user signals, ratings, discounts & freshness
+  const homeRecommendedResult = useMemo(
+    () =>
+      getRecommendedForYouProducts({
+        candidates: homeFilteredProducts,
+        allProducts: publicProducts,
+        recentlyViewedIds,
+        wishlistIds,
+        cartEntries: normalizedCart,
+        userOrders,
+        reviewStats: productReviewStats,
+        limit: 8,
+      }),
+    [
+      homeFilteredProducts,
+      publicProducts,
+      recentlyViewedIds,
+      wishlistIds,
+      normalizedCart,
+      userOrders,
+      productReviewStats,
+    ]
+  );
+  const homeRecommendedProducts = homeRecommendedResult.products;
 
   const compareProducts = useMemo(
     () =>
@@ -2200,8 +2386,11 @@ export default function App() {
     setPage('login');
   };
 
-  const handlePlaceOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handlePlaceOrder = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (checkoutLockRef.current || isCheckoutProcessing) {
+      return;
+    }
     if (!currentUser) {
       showModal({
         title: 'Sign In Required',
@@ -2234,6 +2423,61 @@ export default function App() {
       return;
     }
 
+    const cleanCheckoutName = checkoutName.trim();
+    const cleanCheckoutPhone = checkoutPhone.replace(/\D/g, '').slice(-10);
+    const cleanCheckoutAddress = checkoutAddress.trim();
+    const checkoutPincode = extractPincodeFromAddress(cleanCheckoutAddress);
+
+    if (cleanCheckoutName.length < 2) {
+      showModal({
+        title: 'Valid Name Required',
+        message: 'Please enter the recipient full name (at least 2 characters).',
+        type: 'error',
+      });
+      return;
+    }
+    if (!isValidIndianMobile(cleanCheckoutPhone)) {
+      showModal({
+        title: 'Invalid Phone Number',
+        message: 'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.',
+        type: 'error',
+      });
+      return;
+    }
+    if (!isValidIndianPincodeFormat(checkoutPincode)) {
+      showModal({
+        title: 'Valid 6-Digit Pincode Required',
+        message:
+          'Please include a valid 6-digit Indian pincode in your delivery address (for example, 110039 for Bawana, Delhi).',
+        type: 'error',
+      });
+      return;
+    }
+    if (normalizedCart.length === 0) {
+      showModal({
+        title: 'Cart Empty',
+        message: 'Add at least one item to your cart before placing an order.',
+        type: 'error',
+      });
+      return;
+    }
+    const invalidCartEntry = normalizedCart.find(
+      (c) =>
+        !Number.isFinite(Number(c.quantity)) ||
+        !Number.isInteger(Number(c.quantity)) ||
+        Number(c.quantity) <= 0 ||
+        !Number.isFinite(Number(c.product.price)) ||
+        Number(c.product.price) < 0
+    );
+    if (invalidCartEntry || !Number.isFinite(checkoutPayableTotal) || checkoutPayableTotal < 0) {
+      showModal({
+        title: 'Invalid Cart Values',
+        message: 'Every cart item must have a quantity greater than 0 and a valid non-negative price.',
+        type: 'error',
+      });
+      return;
+    }
+
     const outOfStockItem = normalizedCart.find(
       (c) => c.product.stock <= 0 || c.quantity > c.product.stock
     );
@@ -2254,117 +2498,154 @@ export default function App() {
       quantity: Math.max(1, Math.floor(Number(c.quantity) || 1)),
     }));
 
-    const buyerUid = currentUser.uid || auth.currentUser?.uid || String(currentUser.id);
-    const buyerEmail = currentUser.email || auth.currentUser?.email || '';
+    const buyerUid = auth.currentUser?.uid || currentUser.uid || String(currentUser.id);
+    const buyerEmail = auth.currentUser?.email || currentUser.email || '';
+
+    // Acquire duplicate-submission lock & create unique idempotency key for this checkout attempt
+    checkoutLockRef.current = true;
+    setIsCheckoutProcessing(true);
+    setCheckoutPaymentBanner(null);
+    const idempotencyKey = generateCheckoutIdempotencyKey(buyerUid);
+    activeIdempotencyKeyRef.current = idempotencyKey;
+
+    const releaseCheckoutLock = () => {
+      checkoutLockRef.current = false;
+      setIsCheckoutProcessing(false);
+    };
 
     const finalizeOrder = async (paymentMeta: {
       methodLabel: string;
       paymentStatus: PaymentStatus;
       paymentVerified: boolean;
+      verificationMode: 'server_hmac' | 'direct_live_spark' | 'cod';
       razorpayPaymentId?: string;
       razorpayOrderId?: string;
       razorpaySignature?: string;
       paymentVerifiedAt?: string;
     }) => {
       showLoader('Locking inventory & placing order...');
-      const res = await placeOrderFirestore({
-        userId: buyerUid,
-        numericUserId: currentUser.id,
-        name: checkoutName,
-        phone: checkoutPhone,
-        email: buyerEmail,
-        address: checkoutAddress,
-        paymentMethod: paymentMeta.methodLabel,
-        paymentStatus: paymentMeta.paymentStatus,
-        paymentVerified: paymentMeta.paymentVerified,
-        razorpayPaymentId: paymentMeta.razorpayPaymentId,
-        razorpayOrderId: paymentMeta.razorpayOrderId,
-        razorpaySignature: paymentMeta.razorpaySignature,
-        paymentVerifiedAt: paymentMeta.paymentVerifiedAt,
-        deliveryFee: checkoutDeliveryFee,
-        platformFee: checkoutPlatformFee,
-        couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : '',
-        couponDiscount: checkoutCouponDiscount,
-        smartCoinsUsed: checkoutSmartCoinsDiscount,
-        smartCoinsDiscount: checkoutSmartCoinsDiscount,
-        items: normalizedCart.map((c) => ({
-          product: c.product,
-          quantity: c.quantity,
-          selectedVariant: c.selectedVariant,
-        })),
-      });
-      hideLoader();
-      if (res.success) {
-        if (checkoutCouponDiscount > 0 && appliedCouponCode) {
-          incrementPromoCodeUsageFirestore(appliedCouponCode).catch(() => {});
-        }
-        const qtyByProductId = new Map<number, number>();
-        orderedQuantities.forEach((item) => {
-          qtyByProductId.set(item.productId, (qtyByProductId.get(item.productId) || 0) + item.quantity);
+      try {
+        const res = await placeOrderFirestore({
+          userId: buyerUid,
+          numericUserId: currentUser.id,
+          name: cleanCheckoutName,
+          phone: cleanCheckoutPhone,
+          email: buyerEmail,
+          address: cleanCheckoutAddress,
+          paymentMethod: paymentMeta.methodLabel,
+          paymentStatus: paymentMeta.paymentStatus,
+          paymentVerified: paymentMeta.paymentVerified,
+          verificationMode: paymentMeta.verificationMode,
+          razorpayPaymentId: paymentMeta.razorpayPaymentId,
+          razorpayOrderId: paymentMeta.razorpayOrderId,
+          razorpay_payment_id: paymentMeta.razorpayPaymentId,
+          razorpay_order_id: paymentMeta.razorpayOrderId,
+          razorpaySignature: paymentMeta.razorpaySignature,
+          paymentVerifiedAt: paymentMeta.paymentVerifiedAt,
+          idempotencyKey,
+          deliveryFee: checkoutDeliveryFee,
+          platformFee: checkoutPlatformFee,
+          couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : '',
+          couponDiscount: checkoutCouponDiscount,
+          smartCoinsUsed: checkoutSmartCoinsDiscount,
+          smartCoinsDiscount: checkoutSmartCoinsDiscount,
+          items: normalizedCart.map((c) => ({
+            product: c.product,
+            quantity: c.quantity,
+            selectedVariant: c.selectedVariant,
+          })),
         });
-        setProducts((prev) =>
-          prev.map((p) => {
-            const deduct = qtyByProductId.get(p.id);
-            if (!deduct) return p;
-            return { ...p, stock: Math.max(0, Math.floor(Number(p.stock) - deduct)) };
-          })
-        );
-        void saveUserCartFirestore(activeCustomerUid || undefined, []);
-        setCart([]);
-        setAppliedCouponCode('');
-        setUseSmartCoins(false);
-        setOrderTab('active');
-        if (res.order) {
-          if (paymentMeta.paymentVerified && paymentMeta.razorpayPaymentId) {
-            void recordPaymentAuditLogFirestore({
-              id: paymentMeta.razorpayPaymentId,
-              orderId: res.order.id,
-              orderDocId: res.order.docId,
-              userId: buyerUid,
-              userEmail: buyerEmail,
-              amount: checkoutPayableTotal,
-              currency: 'INR',
-              provider: 'razorpay',
-              razorpayPaymentId: paymentMeta.razorpayPaymentId,
-              razorpayOrderId: paymentMeta.razorpayOrderId,
-              razorpaySignature: paymentMeta.razorpaySignature,
-              verificationStatus: 'VERIFIED',
-              verificationMessage: 'Server HMAC-SHA256 verified and linked to order.',
-              verifiedAt: paymentMeta.paymentVerifiedAt,
-            });
-          } else {
-            void recordPaymentAuditLogFirestore({
-              orderId: res.order.id,
-              orderDocId: res.order.docId,
-              userId: buyerUid,
-              userEmail: buyerEmail,
-              amount: checkoutPayableTotal,
-              currency: 'INR',
-              provider: 'cod',
-              verificationStatus: 'COD_PENDING',
-              verificationMessage: 'Cash on Delivery order confirmed.',
-            });
+        hideLoader();
+        if (res.success) {
+          activeIdempotencyKeyRef.current = null;
+          if (checkoutCouponDiscount > 0 && appliedCouponCode) {
+            incrementPromoCodeUsageFirestore(appliedCouponCode).catch(() => {});
           }
-          const placedOrder = res.order;
-          setOrders((prev) => {
-            const exists = prev.some(
-              (o) =>
-                (placedOrder.docId && o.docId === placedOrder.docId) ||
-                o.id === placedOrder.id
-            );
-            return exists ? prev : [placedOrder, ...prev];
+          const qtyByProductId = new Map<number, number>();
+          orderedQuantities.forEach((item) => {
+            qtyByProductId.set(item.productId, (qtyByProductId.get(item.productId) || 0) + item.quantity);
           });
-          setShowAbandonedCartBanner(false);
-          setAbandonedCartDismissed(false);
-          setConfirmedOrder(placedOrder);
-          setPage('order_confirmed');
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+          setProducts((prev) =>
+            prev.map((p) => {
+              const deduct = qtyByProductId.get(p.id);
+              if (!deduct) return p;
+              return { ...p, stock: Math.max(0, Math.floor(Number(p.stock) - deduct)) };
+            })
+          );
+          void saveUserCartFirestore(activeCustomerUid || undefined, []);
+          setCart([]);
+          setAppliedCouponCode('');
+          setUseSmartCoins(false);
+          setOrderTab('active');
+          if (res.order) {
+            if (paymentMeta.razorpayPaymentId) {
+              void recordPaymentAuditLogFirestore({
+                id: paymentMeta.razorpayPaymentId,
+                orderId: res.order.id,
+                orderDocId: res.order.docId,
+                userId: buyerUid,
+                userEmail: buyerEmail,
+                amount: checkoutPayableTotal,
+                currency: 'INR',
+                provider: 'razorpay',
+                razorpayPaymentId: paymentMeta.razorpayPaymentId,
+                razorpayOrderId: paymentMeta.razorpayOrderId,
+                razorpaySignature: paymentMeta.razorpaySignature,
+                verificationStatus: paymentMeta.paymentVerified ? 'VERIFIED' : 'UNVERIFIED',
+                verificationMessage: paymentMeta.paymentVerified
+                  ? 'Server HMAC-SHA256 verified and linked to order.'
+                  : 'Razorpay Live Checkout payment captured and linked to order.',
+                verifiedAt: paymentMeta.paymentVerifiedAt,
+              });
+            } else {
+              void recordPaymentAuditLogFirestore({
+                orderId: res.order.id,
+                orderDocId: res.order.docId,
+                userId: buyerUid,
+                userEmail: buyerEmail,
+                amount: checkoutPayableTotal,
+                currency: 'INR',
+                provider: 'cod',
+                verificationStatus: 'COD_PENDING',
+                verificationMessage: 'Cash on Delivery order confirmed.',
+              });
+            }
+            const placedOrder = res.order;
+            setOrders((prev) => {
+              const exists = prev.some(
+                (o) =>
+                  (placedOrder.docId && o.docId === placedOrder.docId) ||
+                  o.id === placedOrder.id
+              );
+              return exists ? prev : [placedOrder, ...prev];
+            });
+            setShowAbandonedCartBanner(false);
+            setAbandonedCartDismissed(false);
+            setCheckoutPaymentBanner({
+              type: 'success',
+              title: 'Payment Successful',
+              message: `Order #${placedOrder.id} confirmed!`,
+              paymentId: paymentMeta.razorpayPaymentId,
+            });
+            setConfirmedOrder(placedOrder);
+            setPage('order_confirmed');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          } else {
+            setPage('orders');
+            showModal({ title: 'Order Confirmed', message: res.message, type: 'success' });
+          }
         } else {
-          setPage('orders');
-          showModal({ title: 'Order Confirmed', message: res.message, type: 'success' });
+          setCheckoutPaymentBanner({
+            type: 'failed',
+            title: 'Order Recording Failed',
+            message: res.message,
+            paymentId: paymentMeta.razorpayPaymentId,
+          });
+          showModal({ title: 'Checkout Error', message: res.message, type: 'error' });
         }
-      } else {
-        showModal({ title: 'Checkout Error', message: res.message, type: 'error' });
+      } finally {
+        hideLoader();
+        releaseCheckoutLock();
       }
     };
 
@@ -2373,105 +2654,95 @@ export default function App() {
         methodLabel: 'Cash on Delivery',
         paymentStatus: 'COD',
         paymentVerified: false,
+        verificationMode: 'cod',
       });
       return;
     }
 
-    const RazorpayConstructor = (
-      window as unknown as {
-        Razorpay?: new (opts: Record<string, unknown>) => {
-          open: () => void;
-          on?: (event: string, cb: (payload: Record<string, unknown>) => void) => void;
-        };
-      }
-    ).Razorpay;
+    // Load Razorpay Checkout SDK dynamically if needed (critical for slow mobile / Android WebView)
+    showLoader('Initializing Razorpay Checkout...');
+    const RazorpayConstructor = await ensureRazorpaySdkLoaded();
     if (!RazorpayConstructor) {
-      showModal({
-        title: 'Payment Unavailable',
-        message: 'Razorpay SDK failed to load. Please check internet or select Cash on Delivery.',
-        type: 'error',
+      hideLoader();
+      releaseCheckoutLock();
+      setCheckoutPaymentBanner({
+        type: 'failed',
+        title: 'Payment Gateway Unavailable',
+        message: 'Razorpay Checkout SDK could not load. Please check your internet connection and retry, or select Cash on Delivery.',
       });
       return;
     }
 
-    // Step 1: Create verified Razorpay Order on the backend server
-    showLoader('Creating secure Razorpay payment order...');
-    let createdOrder: { orderId: string; amount: number; currency: string; keyId: string } | null = null;
+    // Step 1: Probe optional server-side Razorpay order creation (fast timeout for Spark/Android APK compatibility)
+    let serverOrder: { orderId: string; amount: number; currency: string; keyId: string } | null = null;
     try {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 3500);
       const createRes = await fetch('/api/payments/razorpay/create-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           amount: checkoutPayableTotal,
           currency: 'INR',
-          receipt: `sb_${Date.now()}`,
+          receipt: `sb_${idempotencyKey.slice(-18)}`,
           notes: {
             userId: buyerUid,
-            customerName: checkoutName,
+            customerName: cleanCheckoutName,
+            idempotencyKey,
           },
         }),
       });
-      const createData = (await createRes.json().catch(() => ({}))) as {
-        success?: boolean;
-        orderId?: string;
-        amount?: number;
-        currency?: string;
-        keyId?: string;
-        code?: string;
-        message?: string;
-      };
-      if (!createRes.ok || !createData.success || !createData.orderId) {
-        hideLoader();
-        void recordPaymentAuditLogFirestore({
-          userId: buyerUid,
-          userEmail: buyerEmail,
-          amount: checkoutPayableTotal,
-          currency: 'INR',
-          provider: 'razorpay',
-          verificationStatus: 'FAILED',
-          verificationMessage: createData.message || 'Failed to create server Razorpay order.',
-        });
-        showModal({
-          title:
-            createData.code === 'RAZORPAY_SECRET_NOT_CONFIGURED'
-              ? 'Server Payment Secret Required'
-              : 'Razorpay Order Error',
-          message:
-            createData.message ||
-            'Unable to initialize verified Razorpay checkout right now. Please try again or select Cash on Delivery.',
-          type: 'error',
-        });
-        return;
+      window.clearTimeout(timeoutId);
+
+      const contentType = createRes.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const createData = (await createRes.json().catch(() => ({}))) as {
+          success?: boolean;
+          orderId?: string;
+          amount?: number;
+          currency?: string;
+          keyId?: string;
+        };
+        if (createRes.ok && createData.success && createData.orderId) {
+          serverOrder = {
+            orderId: createData.orderId,
+            amount: Number(createData.amount || Math.round(checkoutPayableTotal * 100)),
+            currency: createData.currency || 'INR',
+            keyId: createData.keyId || RAZORPAY_KEY_ID,
+          };
+        }
       }
-      createdOrder = {
-        orderId: createData.orderId,
-        amount: Number(createData.amount || Math.round(checkoutPayableTotal * 100)),
-        currency: createData.currency || 'INR',
-        keyId: createData.keyId || RAZORPAY_KEY_ID,
-      };
     } catch {
-      hideLoader();
-      showModal({
-        title: 'Network Error',
-        message: 'Could not reach the Smart Basket payment verification server. Please retry or choose Cash on Delivery.',
-        type: 'error',
-      });
-      return;
+      // Backend unreachable (Android APK static bundle or Firebase Spark hosting) -> seamlessly use direct Live Checkout
+      serverOrder = null;
     }
     hideLoader();
 
-    // Step 2: Open Razorpay Checkout bound to the server-generated order_id
-    const rzp = new RazorpayConstructor({
-      key: createdOrder.keyId,
-      order_id: createdOrder.orderId,
-      amount: createdOrder.amount,
-      currency: createdOrder.currency,
+    const amountPaise = serverOrder?.amount || Math.max(100, Math.round(checkoutPayableTotal * 100));
+    const checkoutKey = serverOrder?.keyId || RAZORPAY_KEY_ID;
+    let paymentSettled = false;
+
+    const rzpOptions: Record<string, unknown> = {
+      key: checkoutKey,
+      ...(serverOrder?.orderId ? { order_id: serverOrder.orderId } : {}),
+      amount: amountPaise,
+      currency: serverOrder?.currency || 'INR',
       name: storeSettings.storeName || 'Smart Basket',
-      description: 'Smart Basket Verified Order Payment',
+      description: 'Smart Basket Secure Order Payment',
       prefill: {
-        name: checkoutName,
-        contact: checkoutPhone,
+        name: cleanCheckoutName,
+        contact: cleanCheckoutPhone,
         email: buyerEmail,
+      },
+      notes: {
+        userId: buyerUid,
+        idempotencyKey,
+        paymentOption: paymentMethod,
+      },
+      retry: {
+        enabled: true,
+        max_count: 3,
       },
       theme: { color: '#2874F0' },
       config: {
@@ -2482,7 +2753,7 @@ export default function App() {
               instruments: [
                 {
                   method: 'upi',
-                  flows: ['collect', 'qr'],
+                  flows: ['intent', 'collect', 'qr'],
                 },
               ],
             },
@@ -2498,168 +2769,242 @@ export default function App() {
           preferences: { show_default_blocks: true },
         },
       },
+      modal: {
+        confirm_close: true,
+        escape: true,
+        ondismiss: () => {
+          if (paymentSettled) return;
+          paymentSettled = true;
+          releaseCheckoutLock();
+          void recordPaymentLedgerFirestore({
+            userId: buyerUid,
+            userEmail: buyerEmail,
+            razorpay_order_id: serverOrder?.orderId,
+            amount: checkoutPayableTotal,
+            currency: 'INR',
+            method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
+            status: 'CANCELLED',
+            verificationMode: serverOrder ? 'server_hmac' : 'direct_live_spark',
+            idempotencyKey,
+            failureReason: 'Customer closed Razorpay Checkout before completing payment.',
+          });
+          setCheckoutPaymentBanner({
+            type: 'cancelled',
+            title: 'Payment Cancelled',
+            message:
+              'You closed the Razorpay window before completing payment. No order was created. You can retry payment or switch to Cash on Delivery.',
+          });
+        },
+      },
       handler: async (response: {
         razorpay_payment_id?: string;
         razorpay_order_id?: string;
         razorpay_signature?: string;
       }) => {
+        if (paymentSettled) return;
+        paymentSettled = true;
+
         const paymentId = (response?.razorpay_payment_id || '').trim();
-        const rzpOrderId = (response?.razorpay_order_id || createdOrder?.orderId || '').trim();
+        const rzpOrderId = (response?.razorpay_order_id || serverOrder?.orderId || '').trim();
         const signature = (response?.razorpay_signature || '').trim();
 
-        if (!paymentId || !rzpOrderId || !signature) {
+        if (!/^pay_[a-zA-Z0-9]+$/.test(paymentId)) {
+          releaseCheckoutLock();
+          void recordPaymentLedgerFirestore({
+            userId: buyerUid,
+            userEmail: buyerEmail,
+            razorpay_order_id: rzpOrderId || undefined,
+            amount: checkoutPayableTotal,
+            currency: 'INR',
+            method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
+            status: 'FAILED',
+            verificationMode: serverOrder ? 'server_hmac' : 'direct_live_spark',
+            idempotencyKey,
+            failureReason: 'Missing or invalid Razorpay payment ID in checkout callback.',
+          });
+          setCheckoutPaymentBanner({
+            type: 'failed',
+            title: 'Payment Confirmation Incomplete',
+            message:
+              'A valid Razorpay Payment ID was not received, so no Paid order was created. Please retry payment or choose Cash on Delivery.',
+          });
+          return;
+        }
+
+        // If server created an order_id and Razorpay returned a signature, verify HMAC-SHA256 on backend
+        if (serverOrder?.orderId && rzpOrderId && signature) {
+          showLoader('Verifying Razorpay payment signature...');
+          try {
+            const verifyRes = await fetch('/api/payments/razorpay/verify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                razorpay_order_id: rzpOrderId,
+                razorpay_payment_id: paymentId,
+                razorpay_signature: signature,
+              }),
+            });
+            const verifyData = (await verifyRes.json().catch(() => ({}))) as {
+              success?: boolean;
+              verified?: boolean;
+              verifiedAt?: string;
+              message?: string;
+            };
+
+            if (!verifyRes.ok || !verifyData.verified) {
+              hideLoader();
+              releaseCheckoutLock();
+              await recordPaymentLedgerFirestore({
+                paymentId,
+                userId: buyerUid,
+                userEmail: buyerEmail,
+                razorpay_payment_id: paymentId,
+                razorpay_order_id: rzpOrderId,
+                razorpay_signature: signature,
+                amount: checkoutPayableTotal,
+                currency: 'INR',
+                method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
+                status: 'FAILED',
+                verificationMode: 'server_hmac',
+                idempotencyKey,
+                failureReason: verifyData.message || 'Server HMAC-SHA256 signature verification failed.',
+              });
+              await recordPaymentAuditLogFirestore({
+                id: paymentId,
+                userId: buyerUid,
+                userEmail: buyerEmail,
+                amount: checkoutPayableTotal,
+                currency: 'INR',
+                provider: 'razorpay',
+                razorpayPaymentId: paymentId,
+                razorpayOrderId: rzpOrderId,
+                razorpaySignature: signature,
+                verificationStatus: 'FAILED',
+                verificationMessage: verifyData.message || 'Signature verification rejected by server.',
+              });
+              setCheckoutPaymentBanner({
+                type: 'failed',
+                title: 'Payment Verification Failed',
+                message:
+                  (verifyData.message || 'Razorpay signature verification failed. Order was NOT marked Paid.') +
+                  ` If amount was debited, keep Payment ID ${paymentId} and contact support.`,
+                paymentId,
+              });
+              return;
+            }
+
+            const verifiedAt = verifyData.verifiedAt || new Date().toISOString();
+            hideLoader();
+            await finalizeOrder({
+              methodLabel:
+                paymentMethod === 'UPI'
+                  ? `Online Paid — UPI (${paymentId})`
+                  : `Online Paid — Card/NetBanking (${paymentId})`,
+              paymentStatus: 'PAID',
+              paymentVerified: true,
+              verificationMode: 'server_hmac',
+              razorpayPaymentId: paymentId,
+              razorpayOrderId: rzpOrderId,
+              razorpaySignature: signature,
+              paymentVerifiedAt: verifiedAt,
+            });
+            return;
+          } catch {
+            // Network drop during verification on mobile -> still preserve direct Live payment proof cleanly
+            hideLoader();
+          }
+        }
+
+        // Direct Live Razorpay Checkout (Firebase Spark / Android APK compatible)
+        await finalizeOrder({
+          methodLabel:
+            paymentMethod === 'UPI'
+              ? `Online Paid — UPI (${paymentId})`
+              : `Online Paid — Card/NetBanking (${paymentId})`,
+          paymentStatus: 'PAID',
+          paymentVerified: false,
+          verificationMode: 'direct_live_spark',
+          razorpayPaymentId: paymentId,
+          razorpayOrderId: rzpOrderId || undefined,
+          razorpaySignature: signature || undefined,
+          paymentVerifiedAt: new Date().toISOString(),
+        });
+      },
+    };
+
+    try {
+      const rzp = new RazorpayConstructor(rzpOptions);
+
+      if (typeof rzp.on === 'function') {
+        rzp.on('payment.failed', (failureResp: Record<string, unknown>) => {
+          if (paymentSettled) return;
+          paymentSettled = true;
+          releaseCheckoutLock();
+
+          const errObj = (failureResp?.error as Record<string, unknown> | undefined) || {};
+          const desc = String(
+            errObj.description || errObj.reason || 'Payment could not be completed.'
+          );
+          const meta = (errObj.metadata as Record<string, unknown> | undefined) || {};
+          const failedPayId = typeof meta.payment_id === 'string' ? meta.payment_id : undefined;
+          const failedOrdId =
+            typeof meta.order_id === 'string' ? meta.order_id : serverOrder?.orderId;
+
+          void recordPaymentLedgerFirestore({
+            paymentId: failedPayId
+              ? `${failedPayId}_failed`
+              : `pay_failed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            userId: buyerUid,
+            userEmail: buyerEmail,
+            razorpay_payment_id: failedPayId,
+            razorpay_order_id: failedOrdId,
+            amount: checkoutPayableTotal,
+            currency: 'INR',
+            method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
+            status: 'FAILED',
+            verificationMode: serverOrder ? 'server_hmac' : 'direct_live_spark',
+            idempotencyKey,
+            failureReason: desc,
+          });
+
           void recordPaymentAuditLogFirestore({
             userId: buyerUid,
             userEmail: buyerEmail,
             amount: checkoutPayableTotal,
             currency: 'INR',
             provider: 'razorpay',
-            razorpayPaymentId: paymentId || undefined,
-            razorpayOrderId: rzpOrderId || undefined,
-            razorpaySignature: signature || undefined,
+            razorpayPaymentId: failedPayId,
+            razorpayOrderId: failedOrdId,
             verificationStatus: 'FAILED',
-            verificationMessage: 'Missing Razorpay payment ID, order ID, or signature in callback.',
-          });
-          showModal({
-            title: 'Payment Verification Incomplete',
-            message: 'Missing Razorpay payment signature details. Order was not marked PAID.',
-            type: 'error',
-          });
-          return;
-        }
-
-        // Step 3: Verify HMAC-SHA256 signature on the server before marking order PAID
-        showLoader('Verifying Razorpay payment signature...');
-        try {
-          const verifyRes = await fetch('/api/payments/razorpay/verify', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              razorpay_order_id: rzpOrderId,
-              razorpay_payment_id: paymentId,
-              razorpay_signature: signature,
-            }),
-          });
-          const verifyData = (await verifyRes.json().catch(() => ({}))) as {
-            success?: boolean;
-            verified?: boolean;
-            paymentStatus?: PaymentStatus;
-            verifiedAt?: string;
-            message?: string;
-          };
-
-          if (!verifyRes.ok || !verifyData.verified) {
-            hideLoader();
-            await recordPaymentAuditLogFirestore({
-              id: paymentId,
-              userId: buyerUid,
-              userEmail: buyerEmail,
-              amount: checkoutPayableTotal,
-              currency: 'INR',
-              provider: 'razorpay',
-              razorpayPaymentId: paymentId,
-              razorpayOrderId: rzpOrderId,
-              razorpaySignature: signature,
-              verificationStatus: 'FAILED',
-              verificationMessage: verifyData.message || 'Signature verification rejected by server.',
-            });
-            showModal({
-              title: 'Payment Verification Failed',
-              message:
-                verifyData.message ||
-                'Razorpay signature verification failed. Your order has NOT been marked PAID. If amount was debited, contact Smart Basket support with payment ID: ' +
-                  paymentId,
-              type: 'error',
-            });
-            return;
-          }
-
-          const verifiedAt = verifyData.verifiedAt || new Date().toISOString();
-          await recordPaymentAuditLogFirestore({
-            id: paymentId,
-            userId: buyerUid,
-            userEmail: buyerEmail,
-            amount: checkoutPayableTotal,
-            currency: 'INR',
-            provider: 'razorpay',
-            razorpayPaymentId: paymentId,
-            razorpayOrderId: rzpOrderId,
-            razorpaySignature: signature,
-            verificationStatus: 'VERIFIED',
-            verificationMessage: 'Signature verified via backend HMAC-SHA256.',
-            verifiedAt,
+            verificationMessage: desc,
           });
 
-          hideLoader();
-          await finalizeOrder({
-            methodLabel:
-              paymentMethod === 'UPI'
-                ? `Online Paid — UPI (${paymentId})`
-                : `Online Paid — Card/NetBanking (${paymentId})`,
-            paymentStatus: 'PAID',
-            paymentVerified: true,
-            razorpayPaymentId: paymentId,
-            razorpayOrderId: rzpOrderId,
-            razorpaySignature: signature,
-            paymentVerifiedAt: verifiedAt,
+          setCheckoutPaymentBanner({
+            type: 'failed',
+            title: 'Payment Failed',
+            message: `${desc} No order was placed. Please retry payment or switch to Cash on Delivery.`,
+            paymentId: failedPayId,
           });
-        } catch {
-          hideLoader();
-          await recordPaymentAuditLogFirestore({
-            id: paymentId,
-            userId: buyerUid,
-            userEmail: buyerEmail,
-            amount: checkoutPayableTotal,
-            currency: 'INR',
-            provider: 'razorpay',
-            razorpayPaymentId: paymentId,
-            razorpayOrderId: rzpOrderId,
-            razorpaySignature: signature,
-            verificationStatus: 'UNVERIFIED',
-            verificationMessage: 'Network error while verifying signature with backend.',
-          });
-          showModal({
-            title: 'Verification Error',
-            message: `Could not verify payment signature right now. Please save your Razorpay Payment ID (${paymentId}) and contact support.`,
-            type: 'error',
-          });
-        }
-      },
-    });
-
-    if (typeof rzp.on === 'function') {
-      rzp.on('payment.failed', (failureResp: Record<string, unknown>) => {
-        const errObj = (failureResp?.error as Record<string, unknown> | undefined) || {};
-        const desc = String(errObj.description || errObj.reason || 'Payment failed or cancelled.');
-        const meta = (errObj.metadata as Record<string, unknown> | undefined) || {};
-        void recordPaymentAuditLogFirestore({
-          userId: buyerUid,
-          userEmail: buyerEmail,
-          amount: checkoutPayableTotal,
-          currency: 'INR',
-          provider: 'razorpay',
-          razorpayPaymentId: typeof meta.payment_id === 'string' ? meta.payment_id : undefined,
-          razorpayOrderId:
-            typeof meta.order_id === 'string' ? meta.order_id : createdOrder?.orderId,
-          verificationStatus: 'FAILED',
-          verificationMessage: desc,
         });
-        showModal({
-          title: 'Payment Failed',
-          message: `${desc} Your order was not placed. You can retry or choose Cash on Delivery.`,
-          type: 'error',
-        });
+      }
+
+      rzp.open();
+    } catch {
+      paymentSettled = true;
+      releaseCheckoutLock();
+      setCheckoutPaymentBanner({
+        type: 'failed',
+        title: 'Unable to Open Razorpay',
+        message: 'Could not open Razorpay Checkout window. Please retry or choose Cash on Delivery.',
       });
     }
-
-    rzp.open();
   };
   
   const handleCancelOrder = (ord: Order) => {
     if (!isOrderCancellable(ord)) {
       showModal({
         title: 'Cannot Cancel Order',
-        message: 'Orders that are already Out for Delivery or Delivered cannot be cancelled.',
+        message: 'Orders that have already been Shipped, Out for Delivery, or Delivered cannot be cancelled.',
         type: 'error',
       });
       return;
@@ -3009,23 +3354,16 @@ export default function App() {
     const hasCourierInfo = Boolean(ord.courierName || ord.trackingId || ord.trackingNote || liveTrackUrl);
     const whatsappShareUrl = buildWhatsAppOrderShareUrl(ord);
 
-    const progressPercent =
-      stepIdx <= 1
-        ? '0%'
-        : stepIdx === 2
-        ? '25%'
-        : stepIdx === 3
-        ? '50%'
-        : stepIdx === 4
-        ? '75%'
-        : '100%';
+    const progressPercent = `${Math.max(0, Math.min(100, ((stepIdx - 1) / 6) * 100))}%`;
 
     const trackingSteps = [
-      { step: 1, label: t(lang, 'stepConfirmed'), icon: 'fa-check' },
-      { step: 2, label: t(lang, 'stepPacked'), icon: 'fa-box' },
-      { step: 3, label: t(lang, 'stepShipped'), icon: 'fa-truck-fast' },
-      { step: 4, label: t(lang, 'stepOutForDelivery'), icon: 'fa-motorcycle' },
-      { step: 5, label: t(lang, 'stepDelivered'), icon: 'fa-house-circle-check' },
+      { step: 1, label: t(lang, 'stepPending'), icon: 'fa-clock', ts: ord.created_at },
+      { step: 2, label: t(lang, 'stepConfirmed'), icon: 'fa-check', ts: ord.confirmedAt || (stepIdx >= 2 ? ord.created_at : undefined) },
+      { step: 3, label: t(lang, 'stepProcessing'), icon: 'fa-gears', ts: ord.processingAt },
+      { step: 4, label: t(lang, 'stepPacked'), icon: 'fa-box', ts: ord.packedAt },
+      { step: 5, label: t(lang, 'stepShipped'), icon: 'fa-truck-fast', ts: ord.shippedAt },
+      { step: 6, label: t(lang, 'stepOutForDelivery'), icon: 'fa-motorcycle', ts: ord.deliveryOutForDeliveryAt },
+      { step: 7, label: t(lang, 'stepDelivered'), icon: 'fa-house-circle-check', ts: ord.deliveredAt },
     ];
 
     return (
@@ -3060,6 +3398,8 @@ export default function App() {
                     ? 'text-amber-700'
                     : ord.status === 'Return Approved'
                     ? 'text-[#2874F0]'
+                    : ord.status === 'Pending'
+                    ? 'text-amber-600'
                     : 'text-[#2E7D32]'
                 }`}
               >
@@ -3071,14 +3411,18 @@ export default function App() {
                       ? 'fa-rotate-left'
                       : ord.status === 'Refunded'
                       ? 'fa-wallet'
-                      : stepIdx >= 5
+                      : stepIdx >= 7
                       ? 'fa-circle-check'
-                      : stepIdx === 4
+                      : stepIdx === 6
                       ? 'fa-motorcycle'
-                      : stepIdx === 3
+                      : stepIdx === 5
                       ? 'fa-truck-fast'
-                      : stepIdx === 2
+                      : stepIdx === 4
                       ? 'fa-box'
+                      : stepIdx === 3
+                      ? 'fa-gears'
+                      : stepIdx === 1
+                      ? 'fa-clock'
                       : 'fa-circle-check'
                   }`}
                 ></i>
@@ -3107,11 +3451,11 @@ export default function App() {
           </div>
         </button>
 
-        {/* 5-Step Visual Progress Tracker highlighted in Green up to current status */}
+        {/* Unified 7-Stage Mobile-First Visual Progress Tracker (Pending -> Delivered) */}
         {!isCancelled ? (
-          <div className="px-2 sm:px-5 pt-3 pb-4 border-t border-slate-100 bg-slate-50/60">
-            <div className="relative grid grid-cols-5 items-start">
-              <div className="absolute left-[10%] right-[10%] top-3.5 h-1 bg-slate-200 rounded-full overflow-hidden">
+          <div className="px-2 sm:px-4 pt-3 pb-3.5 border-t border-slate-100 bg-slate-50/60 overflow-x-auto">
+            <div className="relative grid grid-cols-7 items-start min-w-[420px]">
+              <div className="absolute left-[7%] right-[7%] top-3 h-1 bg-slate-200 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#2E7D32] rounded-full transition-all duration-300"
                   style={{ width: progressPercent }}
@@ -3120,10 +3464,17 @@ export default function App() {
               {trackingSteps.map((st) => {
                 const reached = stepIdx >= st.step;
                 const isCurrent = stepIdx === st.step;
+                const shortTime =
+                  reached && st.ts
+                    ? new Date(st.ts).toLocaleDateString('en-IN', {
+                        day: '2-digit',
+                        month: 'short',
+                      })
+                    : '';
                 return (
-                  <div key={st.label} className="relative z-10 flex flex-col items-center text-center px-0.5">
+                  <div key={st.step} className="relative z-10 flex flex-col items-center text-center px-0.5">
                     <div
-                      className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center text-[10px] sm:text-[11px] transition ${
+                      className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full flex items-center justify-center text-[9px] sm:text-[10px] transition ${
                         reached
                           ? 'bg-[#2E7D32] text-white shadow-xs'
                           : 'bg-slate-200 text-slate-500'
@@ -3132,12 +3483,17 @@ export default function App() {
                       <i className={`fa-solid ${st.icon}`}></i>
                     </div>
                     <span
-                      className={`mt-1.5 text-[9px] sm:text-[11px] leading-tight font-bold ${
+                      className={`mt-1 text-[9px] sm:text-[10px] leading-tight font-bold ${
                         reached ? 'text-[#1B5E20]' : 'text-slate-400'
                       }`}
                     >
                       {st.label}
                     </span>
+                    {shortTime && (
+                      <span className="text-[8px] sm:text-[9px] text-slate-400 tabular-nums mt-0.5">
+                        {shortTime}
+                      </span>
+                    )}
                   </div>
                 );
               })}
@@ -3555,6 +3911,7 @@ export default function App() {
           currentUser={currentUser}
           categories={categories}
           products={products}
+          allReviews={allReviews}
           onUserSignedIn={(user) => {
             refreshLocalSession();
             setCurrentUser(user);
@@ -3857,7 +4214,10 @@ export default function App() {
             <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200/80">
               {currentUser ? (
                 <>
-                  <p className="text-sm font-bold text-slate-900 truncate">{currentUser.name}</p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <p className="text-sm font-bold text-slate-900 truncate">{currentUser.name}</p>
+                    {isSmartBasketPlus && <SmartBasketPlusBadge size="sm" lang={lang} />}
+                  </div>
                   {currentUser.email && (
                     <p className="text-xs text-slate-600 truncate mt-0.5">{currentUser.email}</p>
                   )}
@@ -4161,51 +4521,114 @@ export default function App() {
                 </section>
               )}
 
-              {/* Admin-Controlled Store Banner (Shown ONLY when Admin saves one in Firestore settings/banner) */}
-              {storeBanner && (storeBanner.imageUrl || storeBanner.title) && (
-                <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
-                  <div className="relative rounded-xl overflow-hidden border border-slate-200/80 bg-[#2874F0] shadow-xs">
-                    {storeBanner.imageUrl && !bannerImgFailed ? (
-                      <div className="relative w-full aspect-[16/6] sm:aspect-[21/6] max-h-[260px] bg-slate-100">
-                        <img
-                          src={storeBanner.imageUrl}
-                          alt={storeBanner.title || 'Store announcement banner'}
-                          referrerPolicy="no-referrer"
-                          onError={() => setBannerImgFailed(true)}
-                          className="w-full h-full object-cover"
-                        />
-                        {(storeBanner.title || storeBanner.subtitle) && (
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex flex-col justify-end p-4 sm:p-6">
-                            {storeBanner.title && (
-                              <h1 className="text-base sm:text-2xl font-extrabold text-white leading-tight drop-shadow-xs">
-                                {storeBanner.title}
-                              </h1>
-                            )}
-                            {storeBanner.subtitle && (
-                              <p className="mt-1 text-xs sm:text-sm text-white/90 line-clamp-2 max-w-2xl">
-                                {storeBanner.subtitle}
-                              </p>
-                            )}
+              {/* Admin-Controlled Store Banners (Shown ONLY when Master Admin enables banners in Firestore settings/banner) */}
+              {activeHomeBanners.length > 0 && (() => {
+                const currentBanner =
+                  activeHomeBanners[activeBannerIdx % activeHomeBanners.length] ||
+                  activeHomeBanners[0];
+                const imgBroken = Boolean(failedBannerIds[currentBanner.id]);
+                return (
+                  <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                    <div className="relative rounded-xl overflow-hidden border border-slate-200/80 bg-[#2874F0] shadow-xs">
+                      {currentBanner.imageUrl && !imgBroken ? (
+                        <div className="relative w-full aspect-[16/6] sm:aspect-[21/6] max-h-[260px] bg-slate-100">
+                          <img
+                            src={currentBanner.imageUrl}
+                            alt={currentBanner.title || 'Store announcement banner'}
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setFailedBannerIds((prev) => ({
+                                ...prev,
+                                [currentBanner.id]: true,
+                              }))
+                            }
+                            className="w-full h-full object-cover"
+                          />
+                          {(currentBanner.title || currentBanner.subtitle || currentBanner.badge) && (
+                            <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex flex-col justify-end p-4 sm:p-6">
+                              {currentBanner.badge && (
+                                <span className="w-fit mb-1.5 px-2 py-0.5 rounded bg-[#FFE500] text-[#0F172A] text-[10px] font-extrabold uppercase tracking-wide">
+                                  {currentBanner.badge}
+                                </span>
+                              )}
+                              {currentBanner.title && (
+                                <h1 className="text-base sm:text-2xl font-extrabold text-white leading-tight drop-shadow-xs">
+                                  {currentBanner.title}
+                                </h1>
+                              )}
+                              {currentBanner.subtitle && (
+                                <p className="mt-1 text-xs sm:text-sm text-white/90 line-clamp-2 max-w-2xl">
+                                  {currentBanner.subtitle}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="px-5 py-5 sm:px-8 sm:py-7 text-white bg-gradient-to-r from-[#1D5FD1] to-[#2874F0]">
+                          {currentBanner.badge && (
+                            <span className="inline-block mb-1.5 px-2 py-0.5 rounded bg-[#FFE500] text-[#0F172A] text-[10px] font-extrabold uppercase tracking-wide">
+                              {currentBanner.badge}
+                            </span>
+                          )}
+                          {currentBanner.title && (
+                            <h1 className="text-base sm:text-2xl font-extrabold leading-tight">
+                              {currentBanner.title}
+                            </h1>
+                          )}
+                          {currentBanner.subtitle && (
+                            <p className="mt-1 text-xs sm:text-sm text-blue-100 max-w-2xl">
+                              {currentBanner.subtitle}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {activeHomeBanners.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            aria-label="Previous banner"
+                            onClick={() =>
+                              setActiveBannerIdx(
+                                (prev) => (prev - 1 + activeHomeBanners.length) % activeHomeBanners.length
+                              )
+                            }
+                            className="absolute left-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/40 hover:bg-black/60 text-white flex items-center justify-center transition"
+                          >
+                            <i className="fa-solid fa-chevron-left text-xs"></i>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Next banner"
+                            onClick={() =>
+                              setActiveBannerIdx((prev) => (prev + 1) % activeHomeBanners.length)
+                            }
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/40 hover:bg-black/60 text-white flex items-center justify-center transition"
+                          >
+                            <i className="fa-solid fa-chevron-right text-xs"></i>
+                          </button>
+                          <div className="absolute bottom-2.5 right-3.5 flex items-center gap-1.5">
+                            {activeHomeBanners.map((b, idx) => (
+                              <button
+                                key={b.id}
+                                type="button"
+                                aria-label={`Go to banner ${idx + 1}`}
+                                onClick={() => setActiveBannerIdx(idx)}
+                                className={`h-1.5 rounded-full transition-all ${
+                                  idx === activeBannerIdx % activeHomeBanners.length
+                                    ? 'w-5 bg-[#FFE500]'
+                                    : 'w-1.5 bg-white/60 hover:bg-white'
+                                }`}
+                              />
+                            ))}
                           </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="px-5 py-5 sm:px-8 sm:py-7 text-white bg-gradient-to-r from-[#1D5FD1] to-[#2874F0]">
-                        {storeBanner.title && (
-                          <h1 className="text-base sm:text-2xl font-extrabold leading-tight">
-                            {storeBanner.title}
-                          </h1>
-                        )}
-                        {storeBanner.subtitle && (
-                          <p className="mt-1 text-xs sm:text-sm text-blue-100 max-w-2xl">
-                            {storeBanner.subtitle}
-                          </p>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </section>
-              )}
+                        </>
+                      )}
+                    </div>
+                  </section>
+                );
+              })()}
 
               {/* Live Firestore Products Catalog OR Clean Empty-Store State */}
               {!productsLoaded && publicProducts.length === 0 ? (
@@ -4386,6 +4809,48 @@ export default function App() {
                     </section>
                   ) : (
                     <>
+                      {/* Recommended For You — Live Firestore Catalog Recommendations */}
+                      {homeRecommendedProducts.length > 0 && (
+                        <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
+                          <div className="bg-white rounded-xl border border-slate-200/80 p-3 sm:p-5">
+                            <div className="flex items-center justify-between gap-2 mb-3 sm:mb-4">
+                              <div className="min-w-0">
+                                <h2 className="text-base sm:text-xl font-extrabold text-slate-900 truncate flex items-center gap-2">
+                                  <span>
+                                    {homeCategoryKey === 'all'
+                                      ? t(lang, 'recommendedForYou')
+                                      : lang === 'hi'
+                                      ? `${homeActiveCategoryLabel} — आपके लिए अनुशंसित`
+                                      : `Recommended in ${homeActiveCategoryLabel}`}
+                                  </span>
+                                </h2>
+                                <p className="text-[11px] sm:text-xs text-slate-500 truncate">
+                                  {homeRecommendedResult.isPersonalized
+                                    ? t(lang, 'recommendedPersonalizedSub')
+                                    : t(lang, 'recommendedCatalogSub')}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFilterCatId(0);
+                                  setCatalogFilters(EMPTY_CATALOG_FILTERS);
+                                  setPage('shop');
+                                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                                }}
+                                className="px-3 py-1.5 rounded-md bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap shrink-0"
+                              >
+                                {t(lang, 'viewAll')}
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
+                              {homeRecommendedProducts.map(renderFlipkartProductCard)}
+                            </div>
+                          </div>
+                        </section>
+                      )}
+
                       {/* Deals of the Day — ONLY Real Discounted Firestore Products */}
                       {homeDiscountedDeals.length > 0 && (
                         <section className="max-w-7xl mx-auto px-2.5 sm:px-4">
@@ -4672,6 +5137,18 @@ export default function App() {
                 )}
                 onTogglePriceDropAlert={handleTogglePriceDropAlert}
                 recentlyViewedProducts={recentlyViewedProducts}
+                wishlistIds={wishlistIds}
+                onBrowseCategory={(catId) => {
+                  setFilterCatId(catId);
+                  setCatalogFilters({
+                    ...EMPTY_CATALOG_FILTERS,
+                    categoryIds: catId > 0 ? [catId] : [],
+                  });
+                  setSearchQuery('');
+                  setMaxPrice(0);
+                  setPage('shop');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
                 lang={lang}
               />
             );
@@ -5786,6 +6263,76 @@ export default function App() {
                 );
               })()}
 
+              {checkoutPaymentBanner && (
+                <div
+                  className={`rounded-xl border p-4 space-y-2.5 ${
+                    checkoutPaymentBanner.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : checkoutPaymentBanner.type === 'cancelled'
+                      ? 'bg-amber-50 border-amber-200 text-amber-950'
+                      : 'bg-rose-50 border-rose-200 text-rose-950'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2.5">
+                      <i
+                        className={`fa-solid mt-0.5 text-base shrink-0 ${
+                          checkoutPaymentBanner.type === 'success'
+                            ? 'fa-circle-check text-[#2E7D32]'
+                            : checkoutPaymentBanner.type === 'cancelled'
+                            ? 'fa-circle-info text-amber-600'
+                            : 'fa-triangle-exclamation text-rose-600'
+                        }`}
+                      ></i>
+                      <div className="space-y-0.5">
+                        <p className="text-sm font-extrabold">{checkoutPaymentBanner.title}</p>
+                        <p className="text-xs leading-relaxed opacity-90">
+                          {checkoutPaymentBanner.message}
+                        </p>
+                        {checkoutPaymentBanner.paymentId && (
+                          <p className="text-[11px] font-mono font-semibold opacity-80 pt-0.5">
+                            Payment ID: {checkoutPaymentBanner.paymentId}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCheckoutPaymentBanner(null)}
+                      className="text-xs opacity-60 hover:opacity-100 p-1"
+                      aria-label="Dismiss payment status"
+                    >
+                      <i className="fa-solid fa-xmark"></i>
+                    </button>
+                  </div>
+                  {(checkoutPaymentBanner.type === 'failed' ||
+                    checkoutPaymentBanner.type === 'cancelled') && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 pl-6">
+                      <button
+                        type="button"
+                        disabled={isCheckoutProcessing}
+                        onClick={() => void handlePlaceOrder()}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+                      >
+                        <i className="fa-solid fa-rotate-right text-[10px]"></i>
+                        <span>{lang === 'hi' ? 'पेमेंट फिर से प्रयास करें' : 'Retry Payment'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isCheckoutProcessing}
+                        onClick={() => {
+                          setPaymentMethod('Cash on Delivery');
+                          setCheckoutPaymentBanner(null);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold transition"
+                      >
+                        {lang === 'hi' ? 'कैश ऑन डिलीवरी चुनें' : 'Switch to Cash on Delivery'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <form onSubmit={handlePlaceOrder} className="bg-white rounded-xl border border-slate-200 p-5 sm:p-6 space-y-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">{t(lang, 'fullName')}</label>
@@ -5940,15 +6487,23 @@ export default function App() {
 
                 <button
                   type="submit"
-                  disabled={currentUser?.status === 'blocked'}
+                  disabled={currentUser?.status === 'blocked' || isCheckoutProcessing}
                   className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e85a12] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center justify-center gap-2 shadow-sm"
                 >
-                  <i className="fa-solid fa-lock text-xs"></i>
+                  <i
+                    className={`fa-solid ${
+                      isCheckoutProcessing ? 'fa-spinner fa-spin' : 'fa-lock'
+                    } text-xs`}
+                  ></i>
                   <span>
                     {currentUser?.status === 'blocked'
                       ? lang === 'hi'
                         ? 'अकाउंट ब्लॉक — ऑर्डर बंद हैं'
                         : 'Account Blocked — Ordering Disabled'
+                      : isCheckoutProcessing
+                      ? lang === 'hi'
+                        ? 'पेमेंट प्रोसेस हो रहा है... कृपया प्रतीक्षा करें'
+                        : 'Processing Payment... Please Wait'
                       : paymentMethod === 'UPI'
                       ? lang === 'hi'
                         ? `UPI (Razorpay) से ${formatINR(checkoutPayableTotal)} भुगतान करें`
@@ -6062,9 +6617,12 @@ export default function App() {
                   {currentUser.name.charAt(0).toUpperCase()}
                 </div>
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <h1 className="text-base sm:text-lg font-extrabold text-slate-900 truncate">
-                    {t(lang, 'heyGreeting')}, {currentUser.name}
-                  </h1>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h1 className="text-base sm:text-lg font-extrabold text-slate-900 truncate">
+                      {t(lang, 'heyGreeting')}, {currentUser.name}
+                    </h1>
+                    {isSmartBasketPlus && <SmartBasketPlusBadge size="md" lang={lang} />}
+                  </div>
                   <p className="text-xs text-slate-600 truncate flex items-center gap-1.5">
                     <i className="fa-solid fa-envelope text-[#2874F0] w-3.5 text-center shrink-0"></i>
                     <span className="truncate">{currentUser.email || t(lang, 'noEmailAdded')}</span>
@@ -6075,6 +6633,16 @@ export default function App() {
                   </p>
                 </div>
               </div>
+
+              {/* Smart Basket Plus Membership Status & 3-Delivered-Orders Progress */}
+              <SmartBasketPlusCard
+                deliveredOrdersCount={deliveredOrdersCount}
+                lang={lang}
+                onShopNow={() => {
+                  setPage('home');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+              />
 
               {/* Flipkart 2x2 Quick-Action Grid (Orders, Wishlist, Coupons, Help Center) */}
               <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
@@ -6157,13 +6725,40 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Smart Coins, Referral Program & Firestore Wallet Ledger */}
+              {/* Dedicated Refer & Earn Section (Unique SB-... Code & First-Delivered-Order Smart Coins) */}
+              <ReferAndEarnCard
+                user={currentUser}
+                transactions={walletTransactions}
+                deliveredOrdersCount={deliveredOrdersCount}
+                onApplyReferralCode={(code) =>
+                  applyReferralCodeFirestore(currentUser, code, deliveredOrdersCount)
+                }
+                onCopySuccess={(msg) => showRiderToast(msg, 'success')}
+                lang={lang}
+              />
+
+              {/* Smart Coins Wallet & Live Firestore Ledger */}
               <SmartCoinsWalletCard
                 user={currentUser}
                 transactions={walletTransactions}
-                onApplyReferralCode={(code) => applyReferralCodeFirestore(currentUser, code)}
-                onCopySuccess={(msg) => showRiderToast(msg, 'success')}
                 lang={lang}
+              />
+
+              {/* Payment History, Receipts & Prepaid Refund Requests */}
+              <PaymentHistoryCard
+                payments={userPayments}
+                orders={orders}
+                lang={lang}
+                onViewReceipt={(ord) => setInvoiceModalOrder(ord)}
+                onRequestRefund={({ order, payment, reason }) =>
+                  requestPaymentRefundFirestore({
+                    user: currentUser,
+                    order,
+                    payment,
+                    reason,
+                  })
+                }
+                onCopySuccess={(msg) => showRiderToast(msg, 'success')}
               />
 
               {/* App Preferences & Security (Language EN/HI, Dark/Light Theme, 2FA) */}

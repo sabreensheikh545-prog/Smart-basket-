@@ -102,7 +102,7 @@ export const OrderDetailsView: React.FC<Props> = ({
     }
   };
 
-  // Vertical Flipkart-style tracking steps
+  // Vertical Flipkart-style unified 8-stage live tracking timeline
   const timelineSteps: {
     key: string;
     title: string;
@@ -113,9 +113,9 @@ export const OrderDetailsView: React.FC<Props> = ({
     tone?: 'green' | 'red' | 'amber' | 'blue';
   }[] = [
     {
-      key: 'placed',
-      title: 'Order Placed',
-      subtitle: `Order #${order.id} confirmed (${order.paymentMethod || 'Cash on Delivery'})`,
+      key: 'pending',
+      title: 'Order Pending',
+      subtitle: `Order #${order.id} received (${order.paymentMethod || 'Cash on Delivery'})`,
       timestamp: formatDateTime(order.created_at),
       completed: true,
       current: !isCancelled && stepIdx === 1,
@@ -128,7 +128,7 @@ export const OrderDetailsView: React.FC<Props> = ({
             title: 'Order Cancelled',
             subtitle: order.cancelReason
               ? `Reason: ${order.cancelReason}`
-              : 'Cancelled before delivery · Item stock restored',
+              : 'Cancelled before shipment · Item stock restored',
             timestamp: formatDateTime(order.cancelledAt || order.created_at),
             completed: true,
             current: true,
@@ -137,19 +137,55 @@ export const OrderDetailsView: React.FC<Props> = ({
         ]
       : [
           {
-            key: 'packed',
-            title: 'Packed by Seller',
+            key: 'confirmed',
+            title: 'Order Confirmed',
             subtitle:
-              stepIdx >= 3 && (order.courierName || order.trackingId)
+              stepIdx >= 2
+                ? 'Order verified & accepted by Smart Basket Bawana Hub'
+                : 'Awaiting order confirmation',
+            timestamp: formatDateTime(order.confirmedAt || (stepIdx >= 2 ? order.created_at : undefined)),
+            completed: stepIdx >= 2,
+            current: stepIdx === 2,
+            tone: 'green' as const,
+          },
+          {
+            key: 'processing',
+            title: 'Processing',
+            subtitle:
+              stepIdx >= 3
+                ? 'Seller is picking, quality-checking, and invoicing your items'
+                : 'Queued for seller fulfillment & quality check',
+            timestamp: formatDateTime(order.processingAt),
+            completed: stepIdx >= 3,
+            current: stepIdx === 3,
+            tone: 'green' as const,
+          },
+          {
+            key: 'packed',
+            title: 'Packed',
+            subtitle:
+              stepIdx >= 4
+                ? 'Parcel sealed with QR shipping label & ready for handover'
+                : 'Awaiting seller packing and barcode label',
+            timestamp: formatDateTime(order.packedAt),
+            completed: stepIdx >= 4,
+            current: stepIdx === 4,
+            tone: 'green' as const,
+          },
+          {
+            key: 'shipped',
+            title: 'Shipped',
+            subtitle:
+              stepIdx >= 5 && (order.courierName || order.trackingId)
                 ? `Shipped via ${order.courierName || 'Courier Partner'}${
                     order.trackingId ? ` · AWB ${order.trackingId}` : ''
                   }`
-                : stepIdx >= 2
-                ? 'Seller has packed your items and prepared for dispatch'
-                : 'Awaiting seller packing and handover',
-            timestamp: formatDateTime(order.packedAt || order.shippedAt),
-            completed: stepIdx >= 2,
-            current: stepIdx === 2 || stepIdx === 3,
+                : stepIdx >= 5
+                ? 'Parcel dispatched from Bawana hub for transit'
+                : 'Awaiting hub dispatch / courier pickup',
+            timestamp: formatDateTime(order.shippedAt),
+            completed: stepIdx >= 5,
+            current: stepIdx === 5,
             tone: 'green' as const,
           },
           {
@@ -161,26 +197,26 @@ export const OrderDetailsView: React.FC<Props> = ({
                 }`
               : order.courierName
               ? `In final mile transit with ${order.courierName}`
-              : stepIdx >= 4
+              : stepIdx >= 6
               ? 'Our delivery partner is on the way to your address'
               : 'Delivery partner will be assigned before doorstep dispatch',
             timestamp: formatDateTime(order.deliveryOutForDeliveryAt || order.deliveryAssignedAt),
-            completed: stepIdx >= 4,
-            current: stepIdx === 4,
+            completed: stepIdx >= 6,
+            current: stepIdx === 6,
             tone: 'green' as const,
           },
           {
             key: 'delivered',
             title: 'Delivered',
             subtitle:
-              stepIdx >= 5
+              stepIdx >= 7
                 ? order.deliveryOtpVerified
-                  ? 'Delivered securely with 4-digit OTP verification'
+                  ? 'Delivered securely with QR scan & 4-digit OTP verification'
                   : 'Order delivered to your address'
                 : 'Pending doorstep handover',
             timestamp: formatDateTime(order.deliveredAt),
-            completed: stepIdx >= 5,
-            current: stepIdx >= 5 && !isReturnState,
+            completed: stepIdx >= 7,
+            current: stepIdx >= 7 && !isReturnState,
             tone: 'green' as const,
           },
         ]),
@@ -684,9 +720,9 @@ export const OrderDetailsView: React.FC<Props> = ({
               </span>
             )}
           </p>
-          {order.razorpayPaymentId && (
+          {(order.razorpay_payment_id || order.razorpayPaymentId) && (
             <p className="text-[11px] font-mono text-slate-500">
-              Razorpay Payment ID: {order.razorpayPaymentId}
+              Razorpay Payment ID: {order.razorpay_payment_id || order.razorpayPaymentId}
             </p>
           )}
         </section>

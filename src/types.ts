@@ -239,6 +239,13 @@ export interface User {
   smartCoinsBalance?: number;
   referralCode?: string;
   referredBy?: string;
+  referredByUid?: string;
+  referredByName?: string;
+  referralRewardCredited?: boolean;
+  referralRewardOrderId?: number;
+  referralRewardedAt?: string;
+  referralCount?: number;
+  referralCoinsEarned?: number;
   recentlyViewedIds?: number[];
 }
 
@@ -314,11 +321,86 @@ export const DEFAULT_DELIVERY_SETTINGS: DeliverySettings = {
   platformFee: 10,
 };
 
+export interface PromoBannerItem {
+  id: string;
+  title: string;
+  subtitle?: string;
+  imageUrl: string;
+  badge?: string;
+  active: boolean;
+  createdAt: string;
+}
+
 export interface StoreBannerSettings {
   title: string;
   subtitle?: string;
   imageUrl: string;
+  active?: boolean;
+  banners?: PromoBannerItem[];
   updatedAt?: string;
+}
+
+export function normalizePromoBanners(
+  rawBanners: unknown,
+  legacy?: { title?: string; subtitle?: string; imageUrl?: string; active?: boolean; updatedAt?: string }
+): PromoBannerItem[] {
+  const list: PromoBannerItem[] = [];
+  if (Array.isArray(rawBanners)) {
+    rawBanners.forEach((item, idx) => {
+      if (!item || typeof item !== 'object') return;
+      const obj = item as Record<string, unknown>;
+      const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+      const subtitle = typeof obj.subtitle === 'string' ? obj.subtitle.trim() : '';
+      const imageUrl = typeof obj.imageUrl === 'string' ? obj.imageUrl.trim() : '';
+      const badge = typeof obj.badge === 'string' ? obj.badge.trim() : '';
+      if (!title && !imageUrl) return;
+      list.push({
+        id:
+          typeof obj.id === 'string' && obj.id.trim()
+            ? obj.id.trim()
+            : `banner_${idx + 1}`,
+        title,
+        subtitle: subtitle || undefined,
+        imageUrl,
+        badge: badge || undefined,
+        active: obj.active !== false,
+        createdAt:
+          typeof obj.createdAt === 'string' && obj.createdAt
+            ? obj.createdAt
+            : new Date().toISOString(),
+      });
+    });
+  }
+
+  if (list.length === 0 && legacy) {
+    const title = (legacy.title || '').trim();
+    const subtitle = (legacy.subtitle || '').trim();
+    const imageUrl = (legacy.imageUrl || '').trim();
+    if (title || imageUrl) {
+      list.push({
+        id: 'banner_primary',
+        title,
+        subtitle: subtitle || undefined,
+        imageUrl,
+        active: legacy.active !== false,
+        createdAt: legacy.updatedAt || new Date().toISOString(),
+      });
+    }
+  }
+
+  return list;
+}
+
+export function getActiveHomeBanners(settings: StoreBannerSettings | null): PromoBannerItem[] {
+  if (!settings) return [];
+  const list = normalizePromoBanners(settings.banners, {
+    title: settings.title,
+    subtitle: settings.subtitle,
+    imageUrl: settings.imageUrl,
+    active: settings.active,
+    updatedAt: settings.updatedAt,
+  });
+  return list.filter((b) => b.active && (b.title.trim() || b.imageUrl.trim()));
 }
 
 export interface StoreSettings {
@@ -327,8 +409,11 @@ export interface StoreSettings {
   supportPhone: string;
   gstin: string;
   businessAddress: string;
+  defaultSellerCommissionPercent?: number;
   updatedAt?: string;
 }
+
+export const DEFAULT_SELLER_COMMISSION_PERCENT = 0;
 
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   storeName: 'Smart Basket',
@@ -336,6 +421,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   supportPhone: '+91 9876543210',
   gstin: '',
   businessAddress: 'JJ Colony, Bawana, New Delhi - 110039, India',
+  defaultSellerCommissionPercent: DEFAULT_SELLER_COMMISSION_PERCENT,
 };
 
 export interface SecuritySettings {
@@ -347,15 +433,57 @@ export interface SecuritySettings {
 
 export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
   blockedPincodes: [],
-  requireAdmin2FA: true,
+  requireAdmin2FA: false,
   requireSellerPayout2FA: true,
 };
+
+export type AdminAuditCategory =
+  | 'seller'
+  | 'payout'
+  | 'order'
+  | 'settings'
+  | 'promo'
+  | 'security';
+
+export type AdminAuditAction =
+  | 'seller_approved'
+  | 'seller_rejected'
+  | 'seller_suspended'
+  | 'seller_reactivated'
+  | 'payout_approved'
+  | 'payout_rejected'
+  | 'order_cancelled'
+  | 'order_refunded'
+  | 'store_settings_updated'
+  | 'promo_code_created'
+  | 'promo_code_updated'
+  | 'promo_code_deleted'
+  | 'admin_role_updated'
+  | 'security_updated'
+  | 'banner_updated'
+  | 'broadcast_sent';
+
+export interface AdminAuditLog {
+  id: string;
+  docId?: string;
+  action: AdminAuditAction;
+  category: AdminAuditCategory;
+  adminEmail: string;
+  adminUid?: string;
+  summary: string;
+  targetId?: string;
+  timestamp: string;
+}
+
+export const LOW_STOCK_THRESHOLD = 5;
 
 export type AppNotificationType =
   | 'order_placed'
   | 'out_for_delivery'
   | 'delivered'
   | 'order_update'
+  | 'low_stock'
+  | 'seller_status'
   | 'promo'
   | 'security'
   | 'chat';
@@ -432,6 +560,27 @@ export interface PriceDropAlert {
   updatedAt?: string;
 }
 
+export const REFERRAL_BONUS_COINS = 50;
+export const SMART_BASKET_PLUS_REQUIRED_ORDERS = 3;
+
+export function normalizeReferralCode(raw?: string | null): string {
+  const cleaned = (raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '');
+  if (!cleaned) return '';
+  if (cleaned.startsWith('SB-')) {
+    const body = cleaned.slice(3).replace(/-/g, '').slice(0, 10);
+    return body ? `SB-${body}` : '';
+  }
+  if (cleaned.startsWith('SB') && cleaned.length > 2) {
+    const body = cleaned.slice(2).replace(/-/g, '').slice(0, 10);
+    return body ? `SB-${body}` : '';
+  }
+  const plain = cleaned.replace(/-/g, '').slice(0, 10);
+  return plain ? `SB-${plain}` : '';
+}
+
 export function generateUserReferralCode(user?: Pick<User, 'uid' | 'id' | 'name'> | null): string {
   const seed = (user?.uid || String(user?.id || 'SB')).replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
   const prefix = (user?.name || 'SB')
@@ -440,7 +589,7 @@ export function generateUserReferralCode(user?: Pick<User, 'uid' | 'id' | 'name'
     .slice(0, 3)
     .padEnd(2, 'S');
   const suffix = (seed.slice(-4) || '1001').padStart(4, '7');
-  return `SB${prefix}${suffix}`;
+  return `SB-${prefix}${suffix}`;
 }
 
 export function calculateOrderSmartCoinsReward(orderTotal: number): number {
@@ -463,6 +612,36 @@ export interface AdminRecord {
 }
 
 export type PaymentStatus = 'PAID' | 'PENDING' | 'COD' | 'FAILED' | 'REFUNDED';
+
+export type PaymentRefundStatus = 'none' | 'requested' | 'processing' | 'refunded' | 'rejected';
+
+export type PaymentLedgerStatus = 'PAID' | 'VERIFIED' | 'FAILED' | 'CANCELLED' | 'COD' | 'REFUNDED';
+
+export interface PaymentLedgerRecord {
+  id: string;
+  docId?: string;
+  userId: string;
+  userEmail?: string;
+  orderId?: number;
+  orderDocId?: string;
+  razorpay_payment_id?: string;
+  razorpay_order_id?: string;
+  razorpay_signature?: string;
+  amount: number;
+  currency: string;
+  method: string;
+  status: PaymentLedgerStatus;
+  verificationMode?: 'server_hmac' | 'direct_live_spark' | 'cod';
+  idempotencyKey?: string;
+  failureReason?: string;
+  refundStatus?: PaymentRefundStatus;
+  refundRequestedAt?: string;
+  refundReason?: string;
+  refundedAt?: string;
+  razorpay_refund_id?: string;
+  timestamp: string;
+  updatedAt?: string;
+}
 
 export interface PaymentAuditLog {
   id: string;
@@ -581,15 +760,45 @@ export function formatSavedAddressLine(addr: Pick<SavedAddress, 'houseStreet' | 
   return `${parts.join(', ')}${addr.pincode ? ` - ${addr.pincode}` : ''}`;
 }
 
-export const SELLER_PLATFORM_COMMISSION_RATE = 0.1;
+export const SELLER_PLATFORM_COMMISSION_RATE = DEFAULT_SELLER_COMMISSION_PERCENT / 100;
+
+export function sanitizeCommissionPercent(raw: unknown, fallback = DEFAULT_SELLER_COMMISSION_PERCENT): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(50, Math.max(0, Math.round(num * 100) / 100));
+}
+
+export function resolveSellerCommissionPercent(
+  seller?: Pick<SellerProfile, 'commissionPercent'> | null,
+  globalCommissionPercent: number = DEFAULT_SELLER_COMMISSION_PERCENT
+): { percent: number; isCustom: boolean } {
+  if (
+    seller &&
+    typeof seller.commissionPercent === 'number' &&
+    Number.isFinite(seller.commissionPercent) &&
+    seller.commissionPercent >= 0 &&
+    seller.commissionPercent <= 50
+  ) {
+    return {
+      percent: Math.round(seller.commissionPercent * 100) / 100,
+      isCustom: true,
+    };
+  }
+  return {
+    percent: sanitizeCommissionPercent(globalCommissionPercent, DEFAULT_SELLER_COMMISSION_PERCENT),
+    isCustom: false,
+  };
+}
 
 export interface SellerPayoutRecord {
   id: string;
   amount: number;
   payoutAccount: string;
-  status: 'requested' | 'paid';
+  status: 'requested' | 'paid' | 'rejected';
   requestedAt: string;
   paidAt?: string;
+  rejectedAt?: string;
+  rejectionReason?: string;
   utrNumber?: string;
   note?: string;
 }
@@ -604,12 +813,17 @@ export interface PayoutRequest {
   phone?: string;
   payoutAccount: string;
   amount: number;
-  status: 'pending' | 'paid';
+  status: 'pending' | 'paid' | 'rejected';
   utrNumber?: string;
   paidBy?: string;
+  rejectionReason?: string;
+  rejectedBy?: string;
+  rejectedAt?: string;
   requestedAt: string;
   paidAt?: string;
 }
+
+export type SellerStatus = 'approved' | 'pending' | 'rejected' | 'suspended';
 
 export interface SellerProfile {
   id: string;
@@ -620,25 +834,32 @@ export interface SellerProfile {
   ownerName: string;
   phone: string;
   gstOrPan?: string;
+  idProofPhoto?: string;
+  idProofLabel?: string;
+  rejectionReason?: string;
   pickupAddress: string;
   pickupPincode?: string;
   payoutAccount?: string;
+  commissionPercent?: number | null;
   totalPaidOut?: number;
   pendingPayoutAmount?: number;
   payoutStatus?: 'none' | 'requested' | 'paid';
   payoutRequestedAt?: string;
   lastPayoutPaidAt?: string;
   payoutHistory?: SellerPayoutRecord[];
-  status: 'approved' | 'pending' | 'blocked' | 'active' | 'suspended';
+  status: SellerStatus | 'blocked' | 'active';
   created_at: string;
 }
 
 export function calculateSellerEarnings(
   deliveredSales: number,
-  seller?: Pick<SellerProfile, 'totalPaidOut' | 'pendingPayoutAmount'> | null
+  seller?: Pick<SellerProfile, 'totalPaidOut' | 'pendingPayoutAmount' | 'commissionPercent'> | null,
+  globalCommissionPercent: number = DEFAULT_SELLER_COMMISSION_PERCENT
 ) {
+  const { percent: commissionPercent, isCustom: hasCustomCommission } =
+    resolveSellerCommissionPercent(seller, globalCommissionPercent);
   const grossDelivered = Math.max(0, Math.round(Number(deliveredSales || 0) * 100) / 100);
-  const platformFee = Math.round(grossDelivered * SELLER_PLATFORM_COMMISSION_RATE * 100) / 100;
+  const platformFee = Math.round(grossDelivered * (commissionPercent / 100) * 100) / 100;
   const netEarnings = Math.max(0, Math.round((grossDelivered - platformFee) * 100) / 100);
   const totalPaidOut = Math.max(0, Math.round(Number(seller?.totalPaidOut || 0) * 100) / 100);
   const pendingPayout = Math.max(0, Math.round(Number(seller?.pendingPayoutAmount || 0) * 100) / 100);
@@ -648,6 +869,8 @@ export function calculateSellerEarnings(
   );
   return {
     grossDelivered,
+    commissionPercent,
+    hasCustomCommission,
     platformFee,
     netEarnings,
     totalPaidOut,
@@ -672,8 +895,10 @@ export interface OrderItem {
 }
 
 export type OrderStatus =
+  | 'Pending'
   | 'Placed'
   | 'Confirmed'
+  | 'Processing'
   | 'Packed'
   | 'Shipped'
   | 'Dispatched'
@@ -753,7 +978,9 @@ export interface ReturnRequest {
 }
 
 export const ORDER_STATUS_OPTIONS: { value: OrderStatus; label: string }[] = [
-  { value: 'Confirmed', label: 'Order Confirmed' },
+  { value: 'Pending', label: 'Pending' },
+  { value: 'Confirmed', label: 'Confirmed' },
+  { value: 'Processing', label: 'Processing' },
   { value: 'Packed', label: 'Packed' },
   { value: 'Shipped', label: 'Shipped' },
   { value: 'Out for Delivery', label: 'Out for Delivery' },
@@ -794,7 +1021,13 @@ export interface Order {
   razorpayPaymentId?: string;
   razorpayOrderId?: string;
   razorpaySignature?: string;
+  razorpay_payment_id?: string;
+  razorpay_order_id?: string;
+  idempotencyKey?: string;
   paymentVerifiedAt?: string;
+  refundStatus?: PaymentRefundStatus;
+  refundRequestedAt?: string;
+  refundReason?: string;
   status: OrderStatus;
   courierName?: string;
   trackingId?: string;
@@ -809,6 +1042,8 @@ export interface Order {
   refundedAt?: string;
   cancelReason?: string;
   cancelledAt?: string;
+  confirmedAt?: string;
+  processingAt?: string;
   packedAt?: string;
   shippedAt?: string;
   created_at: string;
@@ -879,10 +1114,11 @@ export function getCartEntryKey(productId: number, selectedVariant?: string): st
   return cleanVariant ? `${productId}__${cleanVariant}` : String(productId);
 }
 
-export function normalizeSellerStatus(status?: string): 'approved' | 'pending' | 'blocked' {
+export function normalizeSellerStatus(status?: string): SellerStatus {
   const s = (status || '').toLowerCase();
   if (s === 'approved' || s === 'active') return 'approved';
-  if (s === 'blocked' || s === 'suspended') return 'blocked';
+  if (s === 'rejected') return 'rejected';
+  if (s === 'blocked' || s === 'suspended') return 'suspended';
   return 'pending';
 }
 
@@ -890,7 +1126,9 @@ export function normalizeOrderStatus(status?: string): OrderStatus {
   if (status === 'Placed') return 'Confirmed';
   if (status === 'Dispatched') return 'Shipped';
   const allowed: OrderStatus[] = [
+    'Pending',
     'Confirmed',
+    'Processing',
     'Packed',
     'Shipped',
     'Out for Delivery',
@@ -909,25 +1147,30 @@ export function getOrderStepIndex(status: OrderStatus): number {
     case 'Return Requested':
     case 'Return Approved':
     case 'Refunded':
-      return 5;
+      return 7;
     case 'Out for Delivery':
-      return 4;
+      return 6;
     case 'Shipped':
     case 'Dispatched':
-      return 3;
+      return 5;
     case 'Packed':
-      return 2;
-    case 'Cancelled':
-      return 0;
+      return 4;
+    case 'Processing':
+      return 3;
     case 'Confirmed':
     case 'Placed':
-    default:
+      return 2;
+    case 'Pending':
       return 1;
+    case 'Cancelled':
+      return 0;
+    default:
+      return 2;
   }
 }
 
 export function getOrderStatusLabel(status: OrderStatus): string {
-  if (status === 'Placed' || status === 'Confirmed') return 'Order Confirmed';
+  if (status === 'Placed') return 'Confirmed';
   if (status === 'Dispatched') return 'Shipped';
   return status;
 }
@@ -1001,11 +1244,14 @@ export function extractPincodeFromAddress(address?: string, explicitPincode?: st
 }
 
 export function isOnlinePaidOrder(
-  order: Pick<Order, 'paymentMethod' | 'paymentStatus' | 'paymentVerified' | 'razorpayPaymentId'>
+  order: Pick<
+    Order,
+    'paymentMethod' | 'paymentStatus' | 'paymentVerified' | 'razorpayPaymentId' | 'razorpay_payment_id'
+  >
 ): boolean {
   if (order.paymentStatus === 'FAILED' || order.paymentStatus === 'PENDING') return false;
   if (order.paymentStatus === 'PAID' || order.paymentVerified === true) return true;
-  if (order.razorpayPaymentId && order.paymentVerified !== false) return true;
+  if ((order.razorpayPaymentId || order.razorpay_payment_id) && order.paymentVerified !== false) return true;
   const pm = (order.paymentMethod || '').trim().toLowerCase();
   if (!pm) return false;
   if (pm.includes('cash on delivery') || pm === 'cod' || pm.includes('(cod)')) return false;
@@ -1041,11 +1287,11 @@ export function getOrderDeliveryStage(order: Order): 'Assigned' | 'Out for Deliv
 
 export function isOrderCancellable(order: Pick<Order, 'status'>): boolean {
   return (
+    order.status === 'Pending' ||
     order.status === 'Placed' ||
     order.status === 'Confirmed' ||
-    order.status === 'Packed' ||
-    order.status === 'Shipped' ||
-    order.status === 'Dispatched'
+    order.status === 'Processing' ||
+    order.status === 'Packed'
   );
 }
 

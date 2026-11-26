@@ -1,16 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { filterOrderForSeller } from '../services/firestoreService';
 import {
+  DEFAULT_SELLER_COMMISSION_PERCENT,
   DeliveryBoy,
   Order,
   PayoutRequest,
   Product,
-  SELLER_PLATFORM_COMMISSION_RATE,
   SellerProfile,
   calculateSellerEarnings,
   formatINR,
   isOnlinePaidOrder,
   normalizeSellerStatus,
+  sanitizeCommissionPercent,
 } from '../types';
 import { exportOrdersToCsv } from '../utils/csvExport';
 
@@ -21,10 +22,22 @@ interface Props {
   deliveryBoys: DeliveryBoy[];
   payoutRequests: PayoutRequest[];
   adminUsername: string;
+  globalCommissionPercent: number;
+  isMasterAdmin: boolean;
+  onSaveGlobalCommission: (percent: number) => Promise<void> | void;
+  onSaveSellerCommission: (
+    seller: SellerProfile,
+    percent: number | null
+  ) => Promise<void> | void;
   onMarkPayoutPaid: (
     seller: SellerProfile,
     amount: number,
     options: { utrNumber: string; requestId?: string }
+  ) => Promise<void> | void;
+  onRejectPayout: (
+    seller: SellerProfile,
+    request: PayoutRequest,
+    reason: string
   ) => Promise<void> | void;
   onSettleRiderCod: (rider: DeliveryBoy, note: string) => Promise<void> | void;
   showModal: (opts: {
@@ -60,15 +73,41 @@ export const AdminFinancePanel: React.FC<Props> = ({
   deliveryBoys,
   payoutRequests,
   adminUsername,
+  globalCommissionPercent,
+  isMasterAdmin,
+  onSaveGlobalCommission,
+  onSaveSellerCommission,
   onMarkPayoutPaid,
+  onRejectPayout,
   onSettleRiderCod,
   showModal,
 }) => {
-  const [payoutSubTab, setPayoutSubTab] = useState<'pending' | 'settled' | 'sellers'>('pending');
+  const safeGlobalCommission = sanitizeCommissionPercent(
+    globalCommissionPercent,
+    DEFAULT_SELLER_COMMISSION_PERCENT
+  );
+  const [payoutSubTab, setPayoutSubTab] = useState<'pending' | 'settled' | 'rejected' | 'sellers'>('pending');
+  const [csvExportFilter, setCsvExportFilter] = useState<'all' | 'delivered' | 'prepaid' | 'cod'>('all');
   const [utrByKey, setUtrByKey] = useState<Record<string, string>>({});
   const [handoverNoteByRider, setHandoverNoteByRider] = useState<Record<string, string>>({});
+  const [globalCommissionInput, setGlobalCommissionInput] = useState<string>(
+    String(safeGlobalCommission)
+  );
+  const [savingGlobalCommission, setSavingGlobalCommission] = useState(false);
+  const [sellerCommissionDraftById, setSellerCommissionDraftById] = useState<Record<string, string>>({});
+  const [savingSellerCommissionKey, setSavingSellerCommissionKey] = useState<string | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<{
+    request: PayoutRequest;
+    seller: SellerProfile | null;
+  } | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [rejectSubmitting, setRejectSubmitting] = useState(false);
 
-  // 1. Real-time Accounting Metrics strictly calculated from Firestore orders
+  useEffect(() => {
+    setGlobalCommissionInput(String(safeGlobalCommission));
+  }, [safeGlobalCommission]);
+
+  // 1. Real-time Accounting Metrics strictly calculated from Firestore "Delivered" orders only
   const ledger = useMemo(() => {
     const deliveredOrders = orders.filter((o) => o.status === 'Delivered');
     const cancelledOrReturnedOrders = orders.filter((o) =>
@@ -87,10 +126,6 @@ export const AdminFinancePanel: React.FC<Props> = ({
             : (o.items || []).reduce((s, it) => s + Number(it.price || 0) * Number(it.quantity || 0), 0);
         return sum + sub;
       }, 0)
-    );
-
-    const platformCommissionEarned = roundMoney(
-      deliveredItemSubtotal * SELLER_PLATFORM_COMMISSION_RATE
     );
 
     // Per-seller delivered sales (strictly status === 'Delivered', excluding any returned/cancelled)
@@ -117,7 +152,11 @@ export const AdminFinancePanel: React.FC<Props> = ({
         }
       });
 
-      const earnings = calculateSellerEarnings(deliveredSellerSubtotal, seller);
+      const earnings = calculateSellerEarnings(
+        deliveredSellerSubtotal,
+        seller,
+        safeGlobalCommission
+      );
       return {
         seller,
         deliveredSellerOrders,
@@ -126,8 +165,14 @@ export const AdminFinancePanel: React.FC<Props> = ({
       };
     });
 
+    const totalSellerDeliveredSales = roundMoney(
+      sellerRows.reduce((sum, row) => sum + row.earnings.grossDelivered, 0)
+    );
+    const platformCommissionEarned = roundMoney(
+      sellerRows.reduce((sum, row) => sum + row.earnings.platformFee, 0)
+    );
     const netSellerPayableTotal = roundMoney(
-      deliveredItemSubtotal * (1 - SELLER_PLATFORM_COMMISSION_RATE)
+      sellerRows.reduce((sum, row) => sum + row.earnings.netEarnings, 0)
     );
     const totalSellerPaidOut = roundMoney(
       sellers.reduce((sum, s) => sum + Number(s.totalPaidOut || 0), 0)
@@ -175,6 +220,7 @@ export const AdminFinancePanel: React.FC<Props> = ({
       voidedCount: cancelledOrReturnedOrders.length,
       gmvDelivered,
       deliveredItemSubtotal,
+      totalSellerDeliveredSales,
       platformCommissionEarned,
       netSellerPayableTotal,
       totalSellerPaidOut,
@@ -186,10 +232,10 @@ export const AdminFinancePanel: React.FC<Props> = ({
       totalCodHandedOver,
       sellerRows,
     };
-  }, [orders, sellers, products, deliveryBoys]);
+  }, [orders, sellers, products, deliveryBoys, safeGlobalCommission]);
 
-  // 2. Unified Pending Payout Requests (combining `payout_requests` + legacy seller pendingPayoutAmount fallback)
-  const { pendingRequests, settledRequests } = useMemo(() => {
+  // 2. Unified Payout Requests (separated cleanly into pending, paid/settled, and rejected)
+  const { pendingRequests, settledRequests, rejectedRequests } = useMemo(() => {
     const bySellerEmail = new Map<string, SellerProfile>();
     sellers.forEach((s) => {
       bySellerEmail.set(s.email.trim().toLowerCase(), s);
@@ -197,6 +243,7 @@ export const AdminFinancePanel: React.FC<Props> = ({
 
     const pending: { request: PayoutRequest; seller: SellerProfile | null }[] = [];
     const settled: PayoutRequest[] = [];
+    const rejected: PayoutRequest[] = [];
     const pendingSellerEmails = new Set<string>();
 
     payoutRequests.forEach((req) => {
@@ -211,6 +258,8 @@ export const AdminFinancePanel: React.FC<Props> = ({
       if (req.status === 'pending') {
         pendingSellerEmails.add(emailKey);
         pending.push({ request: req, seller: matchedSeller });
+      } else if (req.status === 'rejected') {
+        rejected.push(req);
       } else {
         settled.push(req);
       }
@@ -249,6 +298,11 @@ export const AdminFinancePanel: React.FC<Props> = ({
           new Date(b.paidAt || b.requestedAt).getTime() -
           new Date(a.paidAt || a.requestedAt).getTime()
       ),
+      rejectedRequests: rejected.sort(
+        (a, b) =>
+          new Date(b.rejectedAt || b.requestedAt).getTime() -
+          new Date(a.rejectedAt || a.requestedAt).getTime()
+      ),
     };
   }, [payoutRequests, sellers]);
 
@@ -284,15 +338,108 @@ export const AdminFinancePanel: React.FC<Props> = ({
       .sort((a, b) => b.pendingCash - a.pendingCash || b.codDeliveredVolume - a.codDeliveredVolume);
   }, [deliveryBoys, orders]);
 
+  const filteredOrdersForCsv = useMemo(() => {
+    if (csvExportFilter === 'delivered') {
+      return orders.filter((o) => o.status === 'Delivered');
+    }
+    if (csvExportFilter === 'prepaid') {
+      return orders.filter((o) => isOnlinePaidOrder(o));
+    }
+    if (csvExportFilter === 'cod') {
+      return orders.filter((o) => !isOnlinePaidOrder(o));
+    }
+    return orders;
+  }, [orders, csvExportFilter]);
+
   const handleExportCsv = () => {
-    const res = exportOrdersToCsv(orders, 'smart-basket-sales-gst-report');
+    if (filteredOrdersForCsv.length === 0) {
+      showModal({
+        title: 'No Matching Orders',
+        message: 'No orders match the selected CSV filter yet.',
+        type: 'info',
+      });
+      return;
+    }
+    const res = exportOrdersToCsv(
+      filteredOrdersForCsv,
+      `smart-basket-sales-orders-${csvExportFilter}`,
+      safeGlobalCommission
+    );
     showModal({
-      title: 'CSV Report Exported',
-      message: `Downloaded ${res.filename} with ${res.exportedCount} order record${
+      title: 'Sales & Orders CSV Exported',
+      message: `Downloaded ${res.filename} with ${res.exportedCount} filtered order & payment record${
         res.exportedCount === 1 ? '' : 's'
-      } (including 10% commission, delivery fees & GST-ready totals).`,
+      } (${safeGlobalCommission}% default commission).`,
       type: 'success',
     });
+  };
+
+  const handleSaveGlobalCommissionClick = async () => {
+    if (!isMasterAdmin) {
+      showModal({
+        title: 'Master Admin Only',
+        message: 'Only the Master Admin can update the global platform commission rate.',
+        type: 'error',
+      });
+      return;
+    }
+    const parsed = Number(globalCommissionInput);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 50) {
+      showModal({
+        title: 'Invalid Commission %',
+        message: 'Enter a commission percentage between 0% and 50%.',
+        type: 'error',
+      });
+      return;
+    }
+    setSavingGlobalCommission(true);
+    try {
+      await onSaveGlobalCommission(Math.round(parsed * 100) / 100);
+    } finally {
+      setSavingGlobalCommission(false);
+    }
+  };
+
+  const handleSaveSellerCommissionClick = async (
+    seller: SellerProfile,
+    resetToGlobal = false
+  ) => {
+    if (!isMasterAdmin) {
+      showModal({
+        title: 'Master Admin Only',
+        message: 'Only the Master Admin can set per-seller commission overrides.',
+        type: 'error',
+      });
+      return;
+    }
+    const key = seller.docId || seller.uid || seller.id;
+    let nextPercent: number | null = null;
+    if (!resetToGlobal) {
+      const raw = (sellerCommissionDraftById[key] ?? '').trim();
+      if (raw !== '') {
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 50) {
+          showModal({
+            title: 'Invalid Seller Commission %',
+            message: 'Commission percentage must be between 0% and 50% (or click Global to clear override).',
+            type: 'error',
+          });
+          return;
+        }
+        nextPercent = Math.round(parsed * 100) / 100;
+      }
+    }
+    setSavingSellerCommissionKey(key);
+    try {
+      await onSaveSellerCommission(seller, nextPercent);
+      setSellerCommissionDraftById((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    } finally {
+      setSavingSellerCommissionKey(null);
+    }
   };
 
   const handleSettlePayoutClick = (
@@ -302,6 +449,14 @@ export const AdminFinancePanel: React.FC<Props> = ({
     account: string,
     requestId?: string
   ) => {
+    if (!isMasterAdmin) {
+      showModal({
+        title: 'Master Admin Only',
+        message: 'Only the Master Admin can approve and settle seller payouts.',
+        type: 'error',
+      });
+      return;
+    }
     if (!seller) {
       showModal({
         title: 'Seller Profile Missing',
@@ -338,6 +493,44 @@ export const AdminFinancePanel: React.FC<Props> = ({
     });
   };
 
+  const handleConfirmRejectPayout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectTarget) return;
+    if (!isMasterAdmin) {
+      showModal({
+        title: 'Master Admin Only',
+        message: 'Only the Master Admin can reject seller payout requests.',
+        type: 'error',
+      });
+      return;
+    }
+    if (!rejectTarget.seller) {
+      showModal({
+        title: 'Seller Profile Missing',
+        message: 'Could not locate the matching seller record for this payout request.',
+        type: 'error',
+      });
+      return;
+    }
+    const cleanReason = rejectReason.trim();
+    if (cleanReason.length < 4) {
+      showModal({
+        title: 'Rejection Reason Required',
+        message: 'Please enter a short reason (at least 4 characters) so the seller knows why the payout was rejected.',
+        type: 'error',
+      });
+      return;
+    }
+    setRejectSubmitting(true);
+    try {
+      await onRejectPayout(rejectTarget.seller, rejectTarget.request, cleanReason);
+      setRejectTarget(null);
+      setRejectReason('');
+    } finally {
+      setRejectSubmitting(false);
+    }
+  };
+
   const handleRiderHandoverClick = (rider: DeliveryBoy, pendingCash: number) => {
     if (pendingCash <= 0) return;
     const riderKey = rider.docId || rider.id;
@@ -369,17 +562,86 @@ export const AdminFinancePanel: React.FC<Props> = ({
         <div>
           <h1 className="text-xl font-extrabold text-slate-900">Finance &amp; Settlements</h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Real-time accounting ledger from Firestore orders, 10% platform commission, seller payouts &amp; rider COD reconciliation
+            Real-time accounting ledger from Delivered Firestore orders, configurable seller commission, payouts &amp; rider COD reconciliation
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleExportCsv}
-          className="px-4 py-2.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 transition shrink-0"
-        >
-          <i className="fa-solid fa-file-csv text-[#FFE500] text-sm"></i>
-          <span>Export Orders CSV</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <select
+            value={csvExportFilter}
+            onChange={(e) =>
+              setCsvExportFilter(e.target.value as 'all' | 'delivered' | 'prepaid' | 'cod')
+            }
+            aria-label="Filter orders for CSV export"
+            className="h-10 px-3 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-800 focus:border-[#2874F0] focus:outline-none"
+          >
+            <option value="all">All Orders ({orders.length})</option>
+            <option value="delivered">Delivered Only ({ledger.deliveredCount})</option>
+            <option value="prepaid">Razorpay Prepaid</option>
+            <option value="cod">Cash on Delivery (COD)</option>
+          </select>
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            className="h-10 px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 transition shrink-0"
+          >
+            <i className="fa-solid fa-file-csv text-[#FFE500] text-sm"></i>
+            <span>Export Sales &amp; Orders CSV ({filteredOrdersForCsv.length})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Global Platform Commission Rate Control (Master Admin) */}
+      <div className="bg-white rounded-xl border border-slate-200/80 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-lg bg-emerald-50 text-[#2E7D32] flex items-center justify-center shrink-0">
+            <i className="fa-solid fa-sliders text-base"></i>
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-extrabold text-slate-900">
+                Global Seller Platform Commission
+              </h2>
+              <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[#2E7D32] font-mono text-[11px] font-extrabold">
+                Active Default: {safeGlobalCommission}%
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Applied automatically to Delivered seller orders unless a per-seller custom rate is configured below. Default is 0%.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="relative">
+            <input
+              type="number"
+              min={0}
+              max={50}
+              step={0.5}
+              value={globalCommissionInput}
+              disabled={!isMasterAdmin || savingGlobalCommission}
+              onChange={(e) => setGlobalCommissionInput(e.target.value)}
+              className="h-9 w-28 pl-3 pr-7 rounded-lg bg-slate-50 border border-slate-300 text-xs font-mono font-bold text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none disabled:opacity-60"
+            />
+            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+              %
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={!isMasterAdmin || savingGlobalCommission}
+            onClick={handleSaveGlobalCommissionClick}
+            className="h-9 px-4 rounded-lg bg-[#2874F0] hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 text-white text-xs font-extrabold transition inline-flex items-center gap-1.5"
+          >
+            <i className="fa-solid fa-floppy-disk"></i>
+            <span>{savingGlobalCommission ? 'Saving...' : 'Save Global %'}</span>
+          </button>
+          {!isMasterAdmin && (
+            <span className="text-[11px] font-semibold text-amber-700">
+              Master Admin only
+            </span>
+          )}
+        </div>
       </div>
 
       {/* 1. Real Accounting KPI Ledger */}
@@ -405,7 +667,7 @@ export const AdminFinancePanel: React.FC<Props> = ({
         <div className="bg-white rounded-xl border border-emerald-200 p-4 space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold uppercase tracking-wide text-[#1B5E20]">
-              10% Platform Commission
+              Platform Commission Earned
             </span>
             <span className="w-8 h-8 rounded-lg bg-emerald-50 text-[#2E7D32] flex items-center justify-center">
               <i className="fa-solid fa-percent text-sm"></i>
@@ -415,14 +677,14 @@ export const AdminFinancePanel: React.FC<Props> = ({
             {formatINR(ledger.platformCommissionEarned)}
           </p>
           <p className="text-[11px] text-emerald-800">
-            10% earned on {formatINR(ledger.deliveredItemSubtotal)} delivered item value
+            Default {safeGlobalCommission}% across {formatINR(ledger.totalSellerDeliveredSales)} delivered seller sales
           </p>
         </div>
 
         <div className="bg-white rounded-xl border border-slate-200/80 p-4 space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-              Net Payable to Sellers (90%)
+              Net Payable to Sellers
             </span>
             <span className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
               <i className="fa-solid fa-building-columns text-sm"></i>
@@ -476,11 +738,11 @@ export const AdminFinancePanel: React.FC<Props> = ({
               <span>Seller Payout Requests &amp; Settlement</span>
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Verify seller UPI/Bank details, enter Bank UTR / Transaction Ref ID, and mark Paid ✓
+              Verify seller UPI/Bank details, enter Bank UTR / Transaction Ref ID to Approve &amp; Pay ✓, or Reject with reason
             </p>
           </div>
 
-          <div className="inline-flex items-center p-1 rounded-lg bg-slate-200/70 text-xs font-bold">
+          <div className="inline-flex flex-wrap items-center p-1 rounded-lg bg-slate-200/70 text-xs font-bold gap-0.5">
             <button
               type="button"
               onClick={() => setPayoutSubTab('pending')}
@@ -510,6 +772,17 @@ export const AdminFinancePanel: React.FC<Props> = ({
             </button>
             <button
               type="button"
+              onClick={() => setPayoutSubTab('rejected')}
+              className={`px-3 py-1.5 rounded-md transition ${
+                payoutSubTab === 'rejected'
+                  ? 'bg-white text-rose-600 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Rejected ({rejectedRequests.length})
+            </button>
+            <button
+              type="button"
               onClick={() => setPayoutSubTab('sellers')}
               className={`px-3 py-1.5 rounded-md transition ${
                 payoutSubTab === 'sellers'
@@ -535,7 +808,7 @@ export const AdminFinancePanel: React.FC<Props> = ({
                 return (
                   <div
                     key={key}
-                    className="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-slate-50/50 transition"
+                    className="p-4 sm:p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4 hover:bg-slate-50/50 transition"
                   >
                     <div className="space-y-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -574,28 +847,44 @@ export const AdminFinancePanel: React.FC<Props> = ({
                       <input
                         type="text"
                         value={utrByKey[key] || ''}
+                        disabled={!isMasterAdmin}
                         onChange={(e) =>
                           setUtrByKey((prev) => ({ ...prev, [key]: e.target.value }))
                         }
                         placeholder="Enter UTR / Txn Ref ID"
-                        className="h-10 w-full sm:w-52 px-3 rounded-lg bg-slate-50 border border-slate-300 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                        className="h-10 w-full sm:w-48 px-3 rounded-lg bg-slate-50 border border-slate-300 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none disabled:opacity-60"
                       />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleSettlePayoutClick(
-                            key,
-                            seller,
-                            request.amount,
-                            request.payoutAccount || seller?.payoutAccount || '',
-                            request.id
-                          )
-                        }
-                        className="h-10 px-4 rounded-lg bg-[#2E7D32] hover:bg-emerald-800 text-white text-xs font-extrabold whitespace-nowrap transition inline-flex items-center justify-center gap-1.5"
-                      >
-                        <i className="fa-solid fa-check"></i>
-                        <span>Paid ✓</span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={!isMasterAdmin}
+                          onClick={() =>
+                            handleSettlePayoutClick(
+                              key,
+                              seller,
+                              request.amount,
+                              request.payoutAccount || seller?.payoutAccount || '',
+                              request.id
+                            )
+                          }
+                          className="h-10 px-4 rounded-lg bg-[#2E7D32] hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-xs font-extrabold whitespace-nowrap transition inline-flex items-center justify-center gap-1.5"
+                        >
+                          <i className="fa-solid fa-check"></i>
+                          <span>Approve &amp; Pay ✓</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!isMasterAdmin}
+                          onClick={() => {
+                            setRejectTarget({ request, seller });
+                            setRejectReason('');
+                          }}
+                          className="h-10 px-3.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 text-rose-700 text-xs font-extrabold whitespace-nowrap transition inline-flex items-center justify-center gap-1.5"
+                        >
+                          <i className="fa-solid fa-xmark"></i>
+                          <span>Reject</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -656,15 +945,62 @@ export const AdminFinancePanel: React.FC<Props> = ({
           </div>
         )}
 
+        {payoutSubTab === 'rejected' && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 bg-slate-50 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                  <th className="py-3 px-4">Request ID</th>
+                  <th className="py-3 px-4">Seller Store</th>
+                  <th className="py-3 px-4">UPI / Bank Account</th>
+                  <th className="py-3 px-4">Rejection Reason</th>
+                  <th className="py-3 px-4 text-right">Amount Returned</th>
+                  <th className="py-3 px-4 text-right">Rejected On</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {rejectedRequests.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-slate-500">
+                      No rejected payout requests.
+                    </td>
+                  </tr>
+                ) : (
+                  rejectedRequests.map((req) => (
+                    <tr key={req.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 font-mono font-bold text-slate-700">{req.id}</td>
+                      <td className="py-3 px-4">
+                        <p className="font-bold text-slate-900">{req.storeName}</p>
+                        <p className="text-[11px] text-slate-500">{req.ownerName}</p>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-700">{req.payoutAccount}</td>
+                      <td className="py-3 px-4 text-rose-700 font-medium max-w-xs">
+                        {req.rejectionReason || 'Rejected by Master Admin'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono font-extrabold text-rose-600 tabular-nums">
+                        {formatINR(req.amount)}
+                      </td>
+                      <td className="py-3 px-4 text-right text-slate-500 whitespace-nowrap">
+                        {formatShortDate(req.rejectedAt || req.requestedAt)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
         {payoutSubTab === 'sellers' && (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-100 bg-slate-50 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                   <th className="py-3 px-4">Seller &amp; UPI/Bank</th>
+                  <th className="py-3 px-4">Commission %</th>
                   <th className="py-3 px-4 text-right">Delivered Sales</th>
-                  <th className="py-3 px-4 text-right">10% Fee</th>
-                  <th className="py-3 px-4 text-right">90% Net Earned</th>
+                  <th className="py-3 px-4 text-right">Commission Fee</th>
+                  <th className="py-3 px-4 text-right">Net Earned</th>
                   <th className="py-3 px-4 text-right">Paid Out</th>
                   <th className="py-3 px-4 text-right">Available + Pending</th>
                   <th className="py-3 px-4 text-right">Direct Settle</th>
@@ -673,7 +1009,7 @@ export const AdminFinancePanel: React.FC<Props> = ({
               <tbody className="divide-y divide-slate-100">
                 {ledger.sellerRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-slate-500">
+                    <td colSpan={8} className="py-8 text-center text-slate-500">
                       No registered sellers yet.
                     </td>
                   </tr>
@@ -684,8 +1020,13 @@ export const AdminFinancePanel: React.FC<Props> = ({
                         ? earnings.pendingPayout
                         : earnings.withdrawableBalance
                     );
-                    const key = `seller_${seller.docId || seller.id}`;
+                    const sellerKey = seller.docId || seller.uid || seller.id;
+                    const key = `seller_${sellerKey}`;
                     const statusNorm = normalizeSellerStatus(seller.status);
+                    const draftVal =
+                      sellerCommissionDraftById[sellerKey] ??
+                      (earnings.hasCustomCommission ? String(earnings.commissionPercent) : '');
+                    const isSavingComm = savingSellerCommissionKey === sellerKey;
                     return (
                       <tr key={key} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4">
@@ -704,6 +1045,57 @@ export const AdminFinancePanel: React.FC<Props> = ({
                           <p className="text-[11px] font-mono text-slate-500">
                             {seller.payoutAccount || 'UPI/Bank not added'}
                           </p>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex flex-col gap-1">
+                            <span
+                              className={`inline-flex w-fit items-center gap-1 px-2 py-0.5 rounded text-[10px] font-extrabold font-mono ${
+                                earnings.hasCustomCommission
+                                  ? 'bg-blue-50 text-[#2874F0] border border-blue-200'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {earnings.commissionPercent}% {earnings.hasCustomCommission ? 'Custom' : 'Global'}
+                            </span>
+                            {isMasterAdmin && (
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={50}
+                                  step={0.5}
+                                  value={draftVal}
+                                  placeholder={`${safeGlobalCommission}`}
+                                  onChange={(e) =>
+                                    setSellerCommissionDraftById((prev) => ({
+                                      ...prev,
+                                      [sellerKey]: e.target.value,
+                                    }))
+                                  }
+                                  className="h-7 w-16 px-1.5 rounded bg-slate-50 border border-slate-300 text-[11px] font-mono"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isSavingComm}
+                                  onClick={() => handleSaveSellerCommissionClick(seller, false)}
+                                  className="h-7 px-2 rounded bg-[#2874F0] hover:bg-blue-700 text-white text-[10px] font-bold"
+                                >
+                                  {isSavingComm ? '...' : 'Save'}
+                                </button>
+                                {earnings.hasCustomCommission && (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingComm}
+                                    onClick={() => handleSaveSellerCommissionClick(seller, true)}
+                                    title="Reset to Global Commission %"
+                                    className="h-7 px-1.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 text-[10px] font-bold"
+                                  >
+                                    Global
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono text-slate-800 tabular-nums">
                           <div>{formatINR(earnings.grossDelivered)}</div>
@@ -729,14 +1121,16 @@ export const AdminFinancePanel: React.FC<Props> = ({
                               <input
                                 type="text"
                                 value={utrByKey[key] || ''}
+                                disabled={!isMasterAdmin}
                                 onChange={(e) =>
                                   setUtrByKey((prev) => ({ ...prev, [key]: e.target.value }))
                                 }
                                 placeholder="UTR / Ref"
-                                className="h-8 w-28 px-2 rounded bg-slate-50 border border-slate-300 text-[11px] font-mono"
+                                className="h-8 w-28 px-2 rounded bg-slate-50 border border-slate-300 text-[11px] font-mono disabled:opacity-60"
                               />
                               <button
                                 type="button"
+                                disabled={!isMasterAdmin}
                                 onClick={() =>
                                   handleSettlePayoutClick(
                                     key,
@@ -745,7 +1139,7 @@ export const AdminFinancePanel: React.FC<Props> = ({
                                     seller.payoutAccount || 'Registered UPI/Bank'
                                   )
                                 }
-                                className="h-8 px-2.5 rounded bg-[#2E7D32] hover:bg-emerald-800 text-white text-[11px] font-bold whitespace-nowrap"
+                                className="h-8 px-2.5 rounded bg-[#2E7D32] hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-[11px] font-bold whitespace-nowrap"
                               >
                                 Paid ✓
                               </button>
@@ -885,6 +1279,81 @@ export const AdminFinancePanel: React.FC<Props> = ({
           </table>
         </div>
       </section>
+
+      {/* Reject Seller Payout Reason Modal */}
+      {rejectTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          onClick={() => !rejectSubmitting && setRejectTarget(null)}
+        >
+          <div
+            className="bg-white rounded-xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-100 bg-rose-50/70 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <i className="fa-solid fa-circle-xmark text-rose-600"></i>
+                <h3 className="text-sm font-extrabold text-slate-900">Reject Payout Request</h3>
+              </div>
+              <button
+                type="button"
+                disabled={rejectSubmitting}
+                onClick={() => setRejectTarget(null)}
+                className="w-7 h-7 rounded-md hover:bg-rose-100 text-slate-500 flex items-center justify-center"
+              >
+                <i className="fa-solid fa-xmark text-sm"></i>
+              </button>
+            </div>
+            <form onSubmit={handleConfirmRejectPayout} className="p-5 space-y-4">
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
+                <p className="font-bold text-slate-900">
+                  {rejectTarget.request.storeName}{' '}
+                  <span className="font-mono text-slate-500">({rejectTarget.request.id})</span>
+                </p>
+                <p className="text-slate-600">
+                  Amount: <strong className="font-mono text-rose-700">{formatINR(rejectTarget.request.amount)}</strong> · UPI/Bank:{' '}
+                  <strong className="font-mono">{rejectTarget.request.payoutAccount}</strong>
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Rejecting returns this pending amount back to the seller&apos;s Available Balance so they can correct details and re-request.
+                </p>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Rejection Reason (visible to seller) *
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  maxLength={220}
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  placeholder="e.g. UPI ID verification failed. Please update your UPI/Bank details and resubmit."
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 border border-slate-300 text-xs text-slate-900 focus:bg-white focus:border-rose-500 focus:outline-none resize-none"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={rejectSubmitting}
+                  onClick={() => setRejectTarget(null)}
+                  className="h-9 px-4 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={rejectSubmitting || rejectReason.trim().length < 4}
+                  className="h-9 px-4 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+                >
+                  <i className="fa-solid fa-ban"></i>
+                  <span>{rejectSubmitting ? 'Rejecting...' : 'Confirm Reject'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

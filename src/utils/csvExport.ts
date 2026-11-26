@@ -1,9 +1,9 @@
 import {
   Category,
+  DEFAULT_SELLER_COMMISSION_PERCENT,
   Order,
   Product,
   PromoCode,
-  SELLER_PLATFORM_COMMISSION_RATE,
   SellerProfile,
   StoreSettings,
   User,
@@ -12,6 +12,7 @@ import {
   getOrderStatusLabel,
   isOnlinePaidOrder,
   normalizeSellerStatus,
+  sanitizeCommissionPercent,
 } from '../types';
 
 function triggerDownload(content: string, filename: string, mimeType: string) {
@@ -38,7 +39,11 @@ function roundMoney(value: number): number {
   return Math.round((Number(value) || 0) * 100) / 100;
 }
 
-export function buildOrdersCsvContent(orders: Order[]): string {
+export function buildOrdersCsvContent(
+  orders: Order[],
+  commissionPercent: number = DEFAULT_SELLER_COMMISSION_PERCENT
+): string {
+  const cleanPct = sanitizeCommissionPercent(commissionPercent, DEFAULT_SELLER_COMMISSION_PERCENT);
   const headers = [
     'Order ID',
     'Date',
@@ -46,8 +51,10 @@ export function buildOrdersCsvContent(orders: Order[]): string {
     'Pincode',
     'Items',
     'Payment Mode',
+    'Payment Status',
+    'Payment Ref ID',
     'Subtotal (INR)',
-    '10% Commission (INR)',
+    `Platform Commission ${cleanPct}% (INR)`,
     'Delivery Fee (INR)',
     'Final Total (INR)',
     'Order Status',
@@ -64,19 +71,27 @@ export function buildOrdersCsvContent(orders: Order[]): string {
             )
           );
 
-    const isVoided =
-      ord.status === 'Cancelled' ||
-      ord.status === 'Refunded' ||
-      ord.status === 'Return Approved';
+    const isDelivered = ord.status === 'Delivered';
 
-    const commission = isVoided
-      ? 0
-      : roundMoney(itemsSubtotal * SELLER_PLATFORM_COMMISSION_RATE);
+    const commission = isDelivered
+      ? roundMoney(itemsSubtotal * (cleanPct / 100))
+      : 0;
 
     const deliveryFee = roundMoney(Number(ord.deliveryFee || 0));
     const finalTotal = roundMoney(Number(ord.total_amount ?? ord.total ?? itemsSubtotal));
     const pincode = extractPincodeFromAddress(ord.address, ord.pincode) || '110039';
-    const paymentMode = isOnlinePaidOrder(ord) ? 'Razorpay' : 'COD';
+    const onlinePaid = isOnlinePaidOrder(ord);
+    const paymentMode = onlinePaid ? 'Razorpay Online' : 'COD';
+    const paymentStatus =
+      ord.paymentStatus ||
+      (ord.status === 'Refunded'
+        ? 'REFUNDED'
+        : onlinePaid
+        ? 'PAID'
+        : isDelivered
+        ? 'PAID'
+        : 'COD');
+    const paymentRefId = ord.razorpayPaymentId || ord.razorpay_payment_id || '-';
     const itemsSummary = (ord.items || [])
       .map((it) => `${it.product_name} x${it.quantity}`)
       .join(' | ');
@@ -96,6 +111,8 @@ export function buildOrdersCsvContent(orders: Order[]): string {
       pincode,
       itemsSummary,
       paymentMode,
+      paymentStatus,
+      paymentRefId,
       itemsSubtotal.toFixed(2),
       commission.toFixed(2),
       deliveryFee.toFixed(2),
@@ -110,11 +127,15 @@ export function buildOrdersCsvContent(orders: Order[]): string {
   return '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
 }
 
-export function exportOrdersToCsv(orders: Order[], filenamePrefix = 'smart-basket-orders'): {
+export function exportOrdersToCsv(
+  orders: Order[],
+  filenamePrefix = 'smart-basket-orders',
+  commissionPercent: number = DEFAULT_SELLER_COMMISSION_PERCENT
+): {
   exportedCount: number;
   filename: string;
 } {
-  const csv = buildOrdersCsvContent(orders);
+  const csv = buildOrdersCsvContent(orders, commissionPercent);
   const dateStamp = new Date().toISOString().slice(0, 10);
   const filename = `${filenamePrefix}-${dateStamp}.csv`;
 

@@ -13,7 +13,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, getFirestoreErrorMessage } from '../firebase';
+import { auth, db, getFirestoreErrorMessage } from '../firebase';
 import {
   DEFAULT_CATEGORIES,
   DEFAULT_PROMO_CODES,
@@ -49,6 +49,7 @@ import {
   markOrderOutForDeliveryLocal,
   markSellerPayoutPaidLocal,
   recordRiderCodCollectionLocal,
+  rejectSellerPayoutLocal,
   requestOrderReturnLocal,
   requestSellerPayoutLocal,
   resolveAssetImage,
@@ -79,10 +80,14 @@ import {
   updateOrderStatusLocal,
   updateOrderTrackingLocal,
   updateRiderDutyStatusLocal,
+  updateSellerCommissionLocal,
   updateSellerStatusLocal,
   verifyAndDeliverOrderLocal,
 } from '../store/localStore';
 import {
+  AdminAuditAction,
+  AdminAuditCategory,
+  AdminAuditLog,
   AdminPermissionRole,
   AdminRecord,
   AppNotification,
@@ -92,6 +97,7 @@ import {
   DEFAULT_DELIVERY_SETTINGS,
   DEFAULT_RIDER_PER_ORDER_PAYOUT,
   DEFAULT_SECURITY_SETTINGS,
+  DEFAULT_SELLER_COMMISSION_PERCENT,
   DEFAULT_STORE_SETTINGS,
   DEFAULT_WAREHOUSES,
   DEFAULT_WAREHOUSE_HUB_ID,
@@ -100,10 +106,14 @@ import {
   DeliverySettings,
   FailedDeliveryReason,
   FraudReviewStatus,
+  LOW_STOCK_THRESHOLD,
   Order,
   OrderItem,
   OrderStatus,
   PaymentAuditLog,
+  PaymentLedgerRecord,
+  PaymentLedgerStatus,
+  PaymentRefundStatus,
   PaymentStatus,
   PayoutRequest,
   PriceDropAlert,
@@ -111,6 +121,7 @@ import {
   ProductQuestion,
   ProductReview,
   ProductVariantGroup,
+  PromoBannerItem,
   PromoCode,
   RiderCashSettlement,
   RiderKycStatus,
@@ -118,6 +129,7 @@ import {
   SecuritySettings,
   SellerPayoutRecord,
   SellerProfile,
+  SellerStatus,
   StoreBannerSettings,
   StoreSettings,
   SupportChatMessage,
@@ -129,16 +141,20 @@ import {
   WalletTransaction,
   WalletTransactionType,
   WarehouseHub,
+  REFERRAL_BONUS_COINS,
   calculateOrderSmartCoinsReward,
   extractPincodeFromAddress,
   generateDeliveryOtp,
   generateUserReferralCode,
+  normalizeReferralCode,
   normalizeWarehouseStockMap,
   getReturnWindowInfo,
   isOnlinePaidOrder,
   isOrderCancellable,
   normalizeProductVariants,
+  normalizePromoBanners,
   normalizeSellerStatus,
+  sanitizeCommissionPercent,
 } from '../types';
 import {
   isValidIndianMobile,
@@ -360,8 +376,10 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
   const totalAmount = Number(data.total_amount ?? data.total ?? 0);
   const rawStatus = String(data.status || 'Confirmed').trim();
   const validStatuses: OrderStatus[] = [
+    'Pending',
     'Placed',
     'Confirmed',
+    'Processing',
     'Packed',
     'Shipped',
     'Dispatched',
@@ -443,17 +461,51 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     razorpayPaymentId:
       typeof data.razorpayPaymentId === 'string' && data.razorpayPaymentId.trim()
         ? data.razorpayPaymentId.trim()
+        : typeof data.razorpay_payment_id === 'string' && data.razorpay_payment_id.trim()
+        ? data.razorpay_payment_id.trim()
         : undefined,
     razorpayOrderId:
       typeof data.razorpayOrderId === 'string' && data.razorpayOrderId.trim()
         ? data.razorpayOrderId.trim()
+        : typeof data.razorpay_order_id === 'string' && data.razorpay_order_id.trim()
+        ? data.razorpay_order_id.trim()
         : undefined,
     razorpaySignature:
       typeof data.razorpaySignature === 'string' && data.razorpaySignature.trim()
         ? data.razorpaySignature.trim()
         : undefined,
+    razorpay_payment_id:
+      typeof data.razorpay_payment_id === 'string' && data.razorpay_payment_id.trim()
+        ? data.razorpay_payment_id.trim()
+        : typeof data.razorpayPaymentId === 'string' && data.razorpayPaymentId.trim()
+        ? data.razorpayPaymentId.trim()
+        : undefined,
+    razorpay_order_id:
+      typeof data.razorpay_order_id === 'string' && data.razorpay_order_id.trim()
+        ? data.razorpay_order_id.trim()
+        : typeof data.razorpayOrderId === 'string' && data.razorpayOrderId.trim()
+        ? data.razorpayOrderId.trim()
+        : undefined,
+    idempotencyKey:
+      typeof data.idempotencyKey === 'string' && data.idempotencyKey.trim()
+        ? data.idempotencyKey.trim()
+        : undefined,
     paymentVerifiedAt:
       typeof data.paymentVerifiedAt === 'string' ? data.paymentVerifiedAt : undefined,
+    refundStatus:
+      data.refundStatus === 'none' ||
+      data.refundStatus === 'requested' ||
+      data.refundStatus === 'processing' ||
+      data.refundStatus === 'refunded' ||
+      data.refundStatus === 'rejected'
+        ? (data.refundStatus as PaymentRefundStatus)
+        : undefined,
+    refundRequestedAt:
+      typeof data.refundRequestedAt === 'string' ? data.refundRequestedAt : undefined,
+    refundReason:
+      typeof data.refundReason === 'string' && data.refundReason.trim()
+        ? data.refundReason.trim()
+        : undefined,
     status: validStatus,
     courierName: typeof data.courierName === 'string' && data.courierName.trim() ? data.courierName.trim() : undefined,
     trackingId: typeof data.trackingId === 'string' && data.trackingId.trim() ? data.trackingId.trim() : undefined,
@@ -468,6 +520,8 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     refundedAt: typeof data.refundedAt === 'string' ? data.refundedAt : undefined,
     cancelReason: typeof data.cancelReason === 'string' && data.cancelReason.trim() ? data.cancelReason.trim() : undefined,
     cancelledAt: typeof data.cancelledAt === 'string' ? data.cancelledAt : undefined,
+    confirmedAt: typeof data.confirmedAt === 'string' ? data.confirmedAt : undefined,
+    processingAt: typeof data.processingAt === 'string' ? data.processingAt : undefined,
     packedAt: typeof data.packedAt === 'string' ? data.packedAt : undefined,
     shippedAt: typeof data.shippedAt === 'string' ? data.shippedAt : undefined,
     created_at: resolvedCreatedIso,
@@ -603,12 +657,38 @@ function mapUserDoc(id: string, data: Record<string, unknown>): User {
         : 0,
     referralCode:
       typeof data.referralCode === 'string' && data.referralCode.trim()
-        ? data.referralCode.trim().toUpperCase()
+        ? normalizeReferralCode(data.referralCode)
         : undefined,
     referredBy:
       typeof data.referredBy === 'string' && data.referredBy.trim()
-        ? data.referredBy.trim().toUpperCase()
+        ? normalizeReferralCode(data.referredBy)
         : undefined,
+    referredByUid:
+      typeof data.referredByUid === 'string' && data.referredByUid.trim()
+        ? data.referredByUid.trim()
+        : undefined,
+    referredByName:
+      typeof data.referredByName === 'string' && data.referredByName.trim()
+        ? data.referredByName.trim()
+        : undefined,
+    referralRewardCredited:
+      typeof data.referralRewardCredited === 'boolean'
+        ? data.referralRewardCredited
+        : undefined,
+    referralRewardOrderId:
+      typeof data.referralRewardOrderId === 'number' && Number.isFinite(data.referralRewardOrderId)
+        ? data.referralRewardOrderId
+        : undefined,
+    referralRewardedAt:
+      typeof data.referralRewardedAt === 'string' ? data.referralRewardedAt : undefined,
+    referralCount:
+      typeof data.referralCount === 'number' && Number.isFinite(data.referralCount)
+        ? Math.max(0, Math.floor(data.referralCount))
+        : 0,
+    referralCoinsEarned:
+      typeof data.referralCoinsEarned === 'number' && Number.isFinite(data.referralCoinsEarned)
+        ? Math.max(0, Math.floor(data.referralCoinsEarned))
+        : 0,
     recentlyViewedIds: Array.isArray(data.recentlyViewedIds)
       ? data.recentlyViewedIds
           .map((v) => Number(v))
@@ -627,9 +707,19 @@ function mapSellerDoc(id: string, data: Record<string, unknown>): SellerProfile 
       id: typeof item.id === 'string' ? item.id : `po_${idx}`,
       amount: Number(item.amount || 0),
       payoutAccount: String(item.payoutAccount || ''),
-      status: item.status === 'paid' ? 'paid' : 'requested',
+      status:
+        item.status === 'paid'
+          ? 'paid'
+          : item.status === 'rejected'
+          ? 'rejected'
+          : 'requested',
       requestedAt: String(item.requestedAt || new Date().toISOString()),
       paidAt: typeof item.paidAt === 'string' ? item.paidAt : undefined,
+      rejectedAt: typeof item.rejectedAt === 'string' ? item.rejectedAt : undefined,
+      rejectionReason:
+        typeof item.rejectionReason === 'string' && item.rejectionReason.trim()
+          ? item.rejectionReason.trim()
+          : undefined,
       utrNumber: typeof item.utrNumber === 'string' && item.utrNumber.trim() ? item.utrNumber.trim() : undefined,
       note: typeof item.note === 'string' ? item.note : undefined,
     }));
@@ -637,6 +727,14 @@ function mapSellerDoc(id: string, data: Record<string, unknown>): SellerProfile 
   const rawPayoutStatus = String(data.payoutStatus || 'none');
   const payoutStatus: SellerProfile['payoutStatus'] =
     rawPayoutStatus === 'requested' || rawPayoutStatus === 'paid' ? rawPayoutStatus : 'none';
+
+  const commissionPercent =
+    typeof data.commissionPercent === 'number' &&
+    Number.isFinite(data.commissionPercent) &&
+    data.commissionPercent >= 0 &&
+    data.commissionPercent <= 50
+      ? Math.round(data.commissionPercent * 100) / 100
+      : null;
 
   return {
     id: typeof data.id === 'string' ? data.id : id,
@@ -647,9 +745,22 @@ function mapSellerDoc(id: string, data: Record<string, unknown>): SellerProfile 
     ownerName: String(data.ownerName || 'Seller'),
     phone: String(data.phone || ''),
     gstOrPan: typeof data.gstOrPan === 'string' ? data.gstOrPan : '',
+    idProofPhoto:
+      typeof data.idProofPhoto === 'string' && data.idProofPhoto.trim()
+        ? data.idProofPhoto.trim()
+        : undefined,
+    idProofLabel:
+      typeof data.idProofLabel === 'string' && data.idProofLabel.trim()
+        ? data.idProofLabel.trim()
+        : undefined,
+    rejectionReason:
+      typeof data.rejectionReason === 'string' && data.rejectionReason.trim()
+        ? data.rejectionReason.trim()
+        : undefined,
     pickupAddress: String(data.pickupAddress || ''),
     pickupPincode: typeof data.pickupPincode === 'string' ? data.pickupPincode : '',
     payoutAccount: typeof data.payoutAccount === 'string' ? data.payoutAccount : '',
+    commissionPercent,
     totalPaidOut: Number(data.totalPaidOut || 0),
     pendingPayoutAmount: Number(data.pendingPayoutAmount || 0),
     payoutStatus,
@@ -796,17 +907,26 @@ export async function saveProductFirestore(payload: {
   sellerName?: string;
   warehouseStock?: Record<string, number>;
   primaryWarehouseId?: string;
+  enforceSellerOwnership?: boolean;
 }): Promise<{ success: boolean; message: string }> {
   const cleanName = payload.name.trim();
-  if (!cleanName || payload.price <= 0) {
-    return { success: false, message: 'Valid product name and price required.' };
+  const cleanPrice = Number(payload.price);
+  const cleanStock = Number(payload.stock);
+  if (!cleanName || !Number.isFinite(cleanPrice) || cleanPrice <= 0) {
+    return { success: false, message: 'Valid product name and positive price required.' };
+  }
+  if (!Number.isFinite(cleanStock) || cleanStock < 0) {
+    return { success: false, message: 'Product stock cannot be negative.' };
+  }
+  if (payload.mrp !== undefined && (!Number.isFinite(Number(payload.mrp)) || Number(payload.mrp) < 0)) {
+    return { success: false, message: 'Product MRP cannot be negative.' };
   }
   try {
     const isEdit = Boolean(payload.docId || (payload.id && payload.id > 0));
     const numericId = payload.id && payload.id > 0 ? payload.id : Date.now();
     const docId = payload.docId || String(numericId);
     const mrpValue =
-      payload.mrp && payload.mrp > payload.price ? payload.mrp : null;
+      payload.mrp && payload.mrp > cleanPrice ? payload.mrp : null;
     const nowIso = new Date().toISOString();
     const galleryImages = Array.from(
       new Set(
@@ -824,7 +944,7 @@ export async function saveProductFirestore(payload: {
 
     const primaryWhId =
       (payload.primaryWarehouseId || '').trim() || DEFAULT_WAREHOUSE_HUB_ID;
-    let resolvedStock = Math.max(0, Math.floor(payload.stock));
+    let resolvedStock = Math.max(0, Math.floor(cleanStock));
     let normalizedWhStock: Record<string, number>;
     if (payload.warehouseStock && Object.keys(payload.warehouseStock).length > 0) {
       normalizedWhStock = normalizeWarehouseStockMap(payload.warehouseStock, undefined, primaryWhId);
@@ -834,12 +954,82 @@ export async function saveProductFirestore(payload: {
       normalizedWhStock = { [primaryWhId]: resolvedStock };
     }
 
+    let previousPrice: number | null = null;
+    let previousStock: number | null = null;
+
+    // Enforce Master Admin seller approval before allowing active seller product listing
+    if (payload.enforceSellerOwnership) {
+      const verifiedSellerId = (auth.currentUser?.uid || payload.sellerId || '').trim();
+      if (!verifiedSellerId) {
+        return { success: false, message: 'Access denied: Authenticated seller session required.' };
+      }
+      try {
+        const sellerSnap = await getDoc(doc(db, 'sellers', verifiedSellerId));
+        if (!sellerSnap.exists()) {
+          return {
+            success: false,
+            message: 'Access denied: Seller profile not found. Please complete seller onboarding first.',
+          };
+        }
+        const liveSellerStatus = normalizeSellerStatus(
+          String((sellerSnap.data() as Record<string, unknown>).status || 'pending')
+        );
+        if (liveSellerStatus !== 'approved') {
+          return {
+            success: false,
+            message:
+              liveSellerStatus === 'suspended'
+                ? 'Access denied: Your seller account is suspended. Product listing is disabled until reactivated by Master Admin.'
+                : liveSellerStatus === 'rejected'
+                ? 'Access denied: Your seller application was rejected. Update your store KYC and await Master Admin approval.'
+                : 'Access denied: Product listing is locked until Master Admin approves your seller account.',
+          };
+        }
+      } catch {
+        // Firestore rules also strictly enforce isApprovedSeller() on write
+      }
+    }
+
+    if (isEdit) {
+      try {
+        const existingSnap = await getDoc(doc(db, 'products', docId));
+        if (existingSnap.exists()) {
+          const existingData = existingSnap.data() as Record<string, unknown>;
+          if (payload.enforceSellerOwnership) {
+            const callerUid = (auth.currentUser?.uid || payload.sellerId || '').trim();
+            const callerEmail = (auth.currentUser?.email || payload.sellerEmail || '').trim().toLowerCase();
+            const existingSellerId = String(existingData.sellerId || '').trim();
+            const existingSellerEmail = String(existingData.sellerEmail || '').trim().toLowerCase();
+            const matchesOwner =
+              (Boolean(callerUid) && existingSellerId === callerUid) ||
+              (Boolean(callerEmail) && existingSellerEmail === callerEmail);
+            if (!matchesOwner) {
+              return {
+                success: false,
+                message: 'Access denied: Sellers can only edit their own listed products.',
+              };
+            }
+          }
+          const prev = Number(existingData.price || 0);
+          if (Number.isFinite(prev) && prev > 0) {
+            previousPrice = prev;
+          }
+          const prevStk = Number(existingData.stock);
+          if (Number.isFinite(prevStk)) {
+            previousStock = prevStk;
+          }
+        }
+      } catch {
+        // ignore price check error
+      }
+    }
+
     const docPayload: Record<string, unknown> = {
       id: numericId,
       cat_id: payload.cat_id,
       name: cleanName,
       description: payload.description.trim(),
-      price: payload.price,
+      price: cleanPrice,
       mrp: mrpValue,
       rating: payload.rating ?? 0,
       reviews: payload.reviews ?? 0,
@@ -855,32 +1045,45 @@ export async function saveProductFirestore(payload: {
 
     if (cleanVariants !== undefined) docPayload.variants = cleanVariants;
     if (cleanHighlights !== undefined) docPayload.highlights = cleanHighlights;
-    if (payload.sellerId) docPayload.sellerId = payload.sellerId;
+    if (payload.enforceSellerOwnership) {
+      const verifiedSellerId = (auth.currentUser?.uid || payload.sellerId || '').trim();
+      if (!verifiedSellerId) {
+        return { success: false, message: 'Access denied: Authenticated seller session required.' };
+      }
+      docPayload.sellerId = verifiedSellerId;
+    } else if (payload.sellerId) {
+      docPayload.sellerId = payload.sellerId;
+    }
     if (payload.sellerEmail) docPayload.sellerEmail = payload.sellerEmail.trim().toLowerCase();
     if (payload.sellerName) docPayload.sellerName = payload.sellerName.trim();
-
-    let previousPrice: number | null = null;
-    if (isEdit) {
-      try {
-        const existingSnap = await getDoc(doc(db, 'products', docId));
-        if (existingSnap.exists()) {
-          const prev = Number((existingSnap.data() as Record<string, unknown>).price || 0);
-          if (Number.isFinite(prev) && prev > 0) {
-            previousPrice = prev;
-          }
-        }
-      } catch {
-        // ignore price check error
-      }
-    }
 
     await setDoc(doc(db, 'products', docId), docPayload, { merge: true });
 
     // Notify Price Drop Alert subscribers in real time whenever price is reduced
-    if (previousPrice !== null && payload.price < previousPrice) {
-      notifyPriceDropSubscribersFirestore(numericId, cleanName, previousPrice, payload.price).catch(
+    if (previousPrice !== null && cleanPrice < previousPrice) {
+      notifyPriceDropSubscribersFirestore(numericId, cleanName, previousPrice, cleanPrice).catch(
         () => {}
       );
+    }
+
+    // Send automatic Low Stock Alert in-app notification to seller whenever stock drops below 5 units
+    const notifSellerUid = String(docPayload.sellerId || '').trim();
+    const crossedIntoLowStock =
+      resolvedStock < LOW_STOCK_THRESHOLD &&
+      (previousStock === null || previousStock >= LOW_STOCK_THRESHOLD || resolvedStock < previousStock);
+    if (notifSellerUid && crossedIntoLowStock) {
+      createNotificationFirestore({
+        userId: notifSellerUid,
+        type: 'low_stock',
+        title:
+          resolvedStock === 0
+            ? `Out of Stock Alert: ${cleanName}`
+            : `Low Stock Alert: ${cleanName}`,
+        body:
+          resolvedStock === 0
+            ? `"${cleanName}" now has 0 units left. Restock immediately to keep receiving Smart Basket orders.`
+            : `"${cleanName}" has dropped to ${resolvedStock} unit${resolvedStock === 1 ? '' : 's'} (below ${LOW_STOCK_THRESHOLD}). Restock soon to avoid missing orders.`,
+      }).catch(() => {});
     }
 
     return { success: true, message: isEdit ? 'Product updated.' : 'Product added.' };
@@ -889,8 +1092,26 @@ export async function saveProductFirestore(payload: {
   }
 }
 
-export async function deleteProductFirestore(prod: Product): Promise<{ success: boolean; message: string }> {
+export async function deleteProductFirestore(
+  prod: Product,
+  sellerGuard?: { uid?: string; email?: string }
+): Promise<{ success: boolean; message: string }> {
   try {
+    if (sellerGuard) {
+      const callerUid = (auth.currentUser?.uid || sellerGuard.uid || '').trim();
+      const callerEmail = (auth.currentUser?.email || sellerGuard.email || '').trim().toLowerCase();
+      const ownerId = (prod.sellerId || '').trim();
+      const ownerEmail = (prod.sellerEmail || '').trim().toLowerCase();
+      const ownsProduct =
+        (Boolean(callerUid) && ownerId === callerUid) ||
+        (Boolean(callerEmail) && ownerEmail === callerEmail);
+      if (!ownsProduct) {
+        return {
+          success: false,
+          message: 'Access denied: Sellers can only delete their own products.',
+        };
+      }
+    }
     await deleteDoc(doc(db, 'products', prod.docId || String(prod.id)));
     return { success: true, message: 'Product deleted.' };
   } catch (err) {
@@ -1004,13 +1225,17 @@ export async function updateUserProfileFirestore(payload: {
   if (!docId) {
     return { success: true, message: 'Profile saved locally.' };
   }
+  const signedInUid = auth.currentUser?.uid;
+  if (signedInUid && docId !== signedInUid) {
+    return { success: false, message: 'Access denied: You can only update your own profile.' };
+  }
   try {
     const cleanPhone = payload.phone.replace(/\D/g, '').slice(-10) || payload.phone.trim();
     await setDoc(
       doc(db, 'users', docId),
       {
         id: payload.id,
-        uid: payload.uid || docId,
+        uid: signedInUid || payload.uid || docId,
         name: payload.name.trim(),
         phone: cleanPhone,
         email: payload.email.trim().toLowerCase(),
@@ -1256,6 +1481,13 @@ export async function restoreOrderStockFirestore(
   }
 }
 
+const RAZORPAY_PAYMENT_ID_REGEX = /^pay_[a-zA-Z0-9]+$/;
+const RAZORPAY_ORDER_ID_REGEX = /^order_[a-zA-Z0-9]+$/;
+const RAZORPAY_SIGNATURE_REGEX = /^[a-fA-F0-9]{64}$/;
+
+const inFlightOrderIdempotencyKeys = new Set<string>();
+const completedOrderIdempotencyMap = new Map<string, Order>();
+
 export async function placeOrderFirestore(payload: {
   userId: string;
   numericUserId: number;
@@ -1269,7 +1501,11 @@ export async function placeOrderFirestore(payload: {
   razorpayPaymentId?: string;
   razorpayOrderId?: string;
   razorpaySignature?: string;
+  razorpay_payment_id?: string;
+  razorpay_order_id?: string;
   paymentVerifiedAt?: string;
+  idempotencyKey?: string;
+  verificationMode?: 'server_hmac' | 'direct_live_spark' | 'cod';
   deliveryFee?: number;
   platformFee?: number;
   couponCode?: string;
@@ -1277,26 +1513,105 @@ export async function placeOrderFirestore(payload: {
   smartCoinsUsed?: number;
   smartCoinsDiscount?: number;
   items: { product: Product; quantity: number; selectedVariant?: string }[];
-}): Promise<{ success: boolean; message: string; order?: Order }> {
-  if (!payload.name.trim() || !payload.phone.trim() || !payload.address.trim() || payload.items.length === 0) {
+}): Promise<{ success: boolean; message: string; order?: Order; duplicate?: boolean }> {
+  const cleanRazorpayPaymentId = (payload.razorpay_payment_id || payload.razorpayPaymentId || '').trim();
+  const cleanRazorpayOrderId = (payload.razorpay_order_id || payload.razorpayOrderId || '').trim();
+  const cleanRazorpaySignature = (payload.razorpaySignature || '').trim();
+  const dedupeKey = (payload.idempotencyKey || cleanRazorpayPaymentId || '').trim();
+
+  if (dedupeKey) {
+    const existingCompleted = completedOrderIdempotencyMap.get(dedupeKey);
+    if (existingCompleted) {
+      return {
+        success: true,
+        duplicate: true,
+        message: `Order #${existingCompleted.id} is already confirmed.`,
+        order: existingCompleted,
+      };
+    }
+    if (inFlightOrderIdempotencyKeys.has(dedupeKey)) {
+      return {
+        success: false,
+        message: 'Your order is already being processed. Please wait a moment without clicking again.',
+      };
+    }
+  }
+  if (cleanRazorpayPaymentId) {
+    const existingByPayId = completedOrderIdempotencyMap.get(cleanRazorpayPaymentId);
+    if (existingByPayId) {
+      return {
+        success: true,
+        duplicate: true,
+        message: `Payment ${cleanRazorpayPaymentId} is already linked to Order #${existingByPayId.id}.`,
+        order: existingByPayId,
+      };
+    }
+  }
+
+  const cleanName = payload.name.trim();
+  const cleanPhoneDigits = payload.phone.replace(/\D/g, '').slice(-10);
+  const cleanAddress = payload.address.trim();
+  const extractedPincode = extractPincodeFromAddress(cleanAddress);
+
+  if (!cleanName || cleanName.length < 2 || !cleanAddress || payload.items.length === 0) {
     return { success: false, message: 'Please provide complete delivery details and cart items.' };
+  }
+  if (!isValidIndianMobile(cleanPhoneDigits)) {
+    return {
+      success: false,
+      message: 'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.',
+    };
+  }
+  if (!isValidIndianPincodeFormat(extractedPincode)) {
+    return {
+      success: false,
+      message:
+        'Please include a valid 6-digit Indian pincode in your delivery address (e.g. 110039 for Bawana, Delhi).',
+    };
+  }
+
+  const signedInUid = auth.currentUser?.uid;
+  if (signedInUid && payload.userId !== signedInUid) {
+    return {
+      success: false,
+      message: 'Order ownership mismatch. Please refresh your session and try again.',
+    };
+  }
+
+  const rawDeliveryFee = Number(payload.deliveryFee ?? 0);
+  const rawPlatformFee = Number(payload.platformFee ?? 10);
+  const rawCouponDiscount = Number(payload.couponDiscount ?? 0);
+  const rawCoinsDiscount = Number(payload.smartCoinsDiscount ?? payload.smartCoinsUsed ?? 0);
+  if (
+    !Number.isFinite(rawDeliveryFee) ||
+    rawDeliveryFee < 0 ||
+    !Number.isFinite(rawPlatformFee) ||
+    rawPlatformFee < 0 ||
+    !Number.isFinite(rawCouponDiscount) ||
+    rawCouponDiscount < 0 ||
+    !Number.isFinite(rawCoinsDiscount) ||
+    rawCoinsDiscount < 0
+  ) {
+    return { success: false, message: 'Invalid checkout pricing values detected.' };
   }
 
   const isCodOrder = (payload.paymentMethod || 'Cash on Delivery').toLowerCase().includes('cash on delivery');
-  if (!isCodOrder) {
-    const hasVerifiedProof =
-      payload.paymentVerified === true &&
-      payload.paymentStatus === 'PAID' &&
-      Boolean(payload.razorpayPaymentId?.trim()) &&
-      Boolean(payload.razorpayOrderId?.trim()) &&
-      Boolean(payload.razorpaySignature?.trim());
-    if (!hasVerifiedProof) {
-      return {
-        success: false,
-        message:
-          'Online payment verification failed or incomplete. Order cannot be marked PAID without server-verified Razorpay credentials.',
-      };
-    }
+  const hasServerVerifiedProof =
+    payload.paymentVerified === true &&
+    payload.paymentStatus === 'PAID' &&
+    RAZORPAY_PAYMENT_ID_REGEX.test(cleanRazorpayPaymentId) &&
+    RAZORPAY_ORDER_ID_REGEX.test(cleanRazorpayOrderId) &&
+    RAZORPAY_SIGNATURE_REGEX.test(cleanRazorpaySignature);
+  const hasDirectLiveRazorpayProof =
+    payload.paymentStatus === 'PAID' &&
+    RAZORPAY_PAYMENT_ID_REGEX.test(cleanRazorpayPaymentId);
+
+  if (!isCodOrder && !hasServerVerifiedProof && !hasDirectLiveRazorpayProof) {
+    return {
+      success: false,
+      message:
+        'Online payment was not completed or is missing a valid Razorpay Payment ID. Order cannot be marked PAID.',
+    };
   }
 
   const isBlocked = await checkUserBlockedFirestore(payload.userId, payload.email);
@@ -1308,7 +1623,21 @@ export async function placeOrderFirestore(payload: {
   }
 
   for (const entry of payload.items) {
-    if (entry.product.stock <= 0 || entry.product.stock < entry.quantity) {
+    const itemQty = Number(entry.quantity);
+    const itemPrice = Number(entry.product.price);
+    if (!Number.isFinite(itemQty) || itemQty <= 0 || !Number.isInteger(itemQty)) {
+      return {
+        success: false,
+        message: `Invalid quantity selected for ${entry.product.name}. Quantity must be at least 1.`,
+      };
+    }
+    if (!Number.isFinite(itemPrice) || itemPrice < 0) {
+      return {
+        success: false,
+        message: `Invalid price detected for ${entry.product.name}.`,
+      };
+    }
+    if (entry.product.stock <= 0 || entry.product.stock < itemQty) {
       return {
         success: false,
         message:
@@ -1319,6 +1648,9 @@ export async function placeOrderFirestore(payload: {
     }
   }
 
+  if (dedupeKey) inFlightOrderIdempotencyKeys.add(dedupeKey);
+  if (cleanRazorpayPaymentId) inFlightOrderIdempotencyKeys.add(cleanRazorpayPaymentId);
+
   try {
     const orderNumber = Math.floor(100000 + (Date.now() % 900000));
     const nowIso = new Date().toISOString();
@@ -1326,7 +1658,7 @@ export async function placeOrderFirestore(payload: {
 
     const orderItems: OrderItem[] = payload.items.map((entry, idx) => {
       const qty = Math.max(1, Math.floor(Number(entry.quantity) || 1));
-      const unitPrice = Number(entry.product.price) || 0;
+      const unitPrice = Math.max(0, Number(entry.product.price) || 0);
       subtotal += unitPrice * qty;
       const item: OrderItem = {
         id: idx + 1,
@@ -1347,16 +1679,13 @@ export async function placeOrderFirestore(payload: {
       return item;
     });
 
-    const deliveryFee = Math.max(0, Number(payload.deliveryFee ?? 0));
-    const platformFee = Math.max(0, Number(payload.platformFee ?? 10));
-    const couponDiscount = Math.max(0, Math.min(subtotal, Number(payload.couponDiscount ?? 0)));
+    const deliveryFee = Math.max(0, rawDeliveryFee);
+    const platformFee = Math.max(0, rawPlatformFee);
+    const couponDiscount = Math.max(0, Math.min(subtotal, rawCouponDiscount));
     const remainingAfterCoupon = Math.max(0, subtotal - couponDiscount);
     const smartCoinsDiscount = Math.max(
       0,
-      Math.min(
-        remainingAfterCoupon,
-        Math.floor(Number(payload.smartCoinsDiscount ?? payload.smartCoinsUsed ?? 0))
-      )
+      Math.min(remainingAfterCoupon, Math.floor(rawCoinsDiscount))
     );
     const smartCoinsUsed = smartCoinsDiscount;
     const total = Math.max(
@@ -1374,12 +1703,12 @@ export async function placeOrderFirestore(payload: {
     const paymentMethod = payload.paymentMethod || 'Cash on Delivery';
     const resolvedPaymentStatus: PaymentStatus = isCodOrder
       ? 'COD'
-      : payload.paymentVerified === true && payload.paymentStatus === 'PAID'
+      : hasServerVerifiedProof || hasDirectLiveRazorpayProof
       ? 'PAID'
       : 'PENDING';
     const orderDocRef = doc(collection(db, 'orders'));
     const deliveryOtp = generateDeliveryOtp();
-    const pincode = extractPincodeFromAddress(payload.address);
+    const pincode = extractedPincode;
 
     const warehouses = getCachedWarehousesLocal();
     const matchedHub =
@@ -1388,16 +1717,17 @@ export async function placeOrderFirestore(payload: {
       warehouses[0] ||
       DEFAULT_WAREHOUSES[0];
 
+    const resolvedUid = signedInUid || payload.userId;
     const orderPayload = {
       id: orderNumber,
-      userId: payload.userId,
+      userId: resolvedUid,
       user_id: payload.numericUserId,
-      name: payload.name.trim(),
-      customerName: payload.name.trim(),
-      phone: payload.phone.trim(),
+      name: cleanName,
+      customerName: cleanName,
+      phone: cleanPhoneDigits,
       email: payload.email.trim().toLowerCase(),
       customerEmail: payload.email.trim().toLowerCase(),
-      address: payload.address.trim(),
+      address: cleanAddress,
       pincode,
       fulfilledWarehouseId: matchedHub.id,
       fulfilledWarehouseName: matchedHub.name,
@@ -1414,18 +1744,34 @@ export async function placeOrderFirestore(payload: {
       coinsAwarded: false,
       total,
       total_amount: total,
+      amount: total,
+      method: paymentMethod,
       paymentMethod,
       paymentStatus: resolvedPaymentStatus,
-      paymentVerified: !isCodOrder && resolvedPaymentStatus === 'PAID',
-      ...(payload.razorpayPaymentId ? { razorpayPaymentId: payload.razorpayPaymentId.trim() } : {}),
-      ...(payload.razorpayOrderId ? { razorpayOrderId: payload.razorpayOrderId.trim() } : {}),
-      ...(payload.razorpaySignature ? { razorpaySignature: payload.razorpaySignature.trim() } : {}),
+      paymentVerified: !isCodOrder && hasServerVerifiedProof,
+      ...(cleanRazorpayPaymentId
+        ? {
+            razorpayPaymentId: cleanRazorpayPaymentId,
+            razorpay_payment_id: cleanRazorpayPaymentId,
+          }
+        : {}),
+      ...(cleanRazorpayOrderId
+        ? {
+            razorpayOrderId: cleanRazorpayOrderId,
+            razorpay_order_id: cleanRazorpayOrderId,
+          }
+        : {}),
+      ...(cleanRazorpaySignature ? { razorpaySignature: cleanRazorpaySignature } : {}),
       ...(payload.paymentVerifiedAt ? { paymentVerifiedAt: payload.paymentVerifiedAt } : {}),
+      ...(dedupeKey ? { idempotencyKey: dedupeKey } : {}),
+      refundStatus: 'none' as PaymentRefundStatus,
       status: 'Confirmed' as const,
+      confirmedAt: nowIso,
       stockDeducted: true,
       stockRestored: false,
       deliveryOtp,
       deliveryOtpVerified: false,
+      timestamp: nowIso,
       createdAt: nowIso,
       created_at: nowIso,
     };
@@ -1442,8 +1788,16 @@ export async function placeOrderFirestore(payload: {
       });
     });
 
+    // Track products whose stock drops below LOW_STOCK_THRESHOLD (5) for seller in-app notifications
+    let lowStockNotificationsToSend: {
+      sellerId: string;
+      productName: string;
+      remainingStock: number;
+    }[] = [];
+
     // Atomic Firestore Transaction: verify live inventory, lock & deduct stock + warehouseStock, and create order together
     await runTransaction(db, async (tx) => {
+      lowStockNotificationsToSend = [];
       const entries = Array.from(qtyByDocId.entries());
       const snapshots = await Promise.all(
         entries.map(([prodDocId]) => tx.get(doc(db, 'products', prodDocId)))
@@ -1463,6 +1817,7 @@ export async function placeOrderFirestore(payload: {
         let liveStock = Math.max(0, Math.floor(Number(info.product.stock ?? 0)));
         let rawWh: unknown = info.product.warehouseStock;
         let prodPrimaryWh = info.product.primaryWarehouseId || DEFAULT_WAREHOUSE_HUB_ID;
+        let liveSellerId = (info.product.sellerId || '').trim();
         if (snap.exists()) {
           const d = snap.data() as Record<string, unknown>;
           if (typeof d.stock === 'number' && Number.isFinite(d.stock)) {
@@ -1471,6 +1826,9 @@ export async function placeOrderFirestore(payload: {
           if (d.warehouseStock) rawWh = d.warehouseStock;
           if (typeof d.primaryWarehouseId === 'string' && d.primaryWarehouseId.trim()) {
             prodPrimaryWh = d.primaryWarehouseId.trim();
+          }
+          if (typeof d.sellerId === 'string' && d.sellerId.trim()) {
+            liveSellerId = d.sellerId.trim();
           }
         }
         if (liveStock <= 0) {
@@ -1498,10 +1856,19 @@ export async function placeOrderFirestore(payload: {
           }
         }
 
+        const computedNextStock = Math.max(0, liveStock - info.quantity);
+        if (liveSellerId && computedNextStock < LOW_STOCK_THRESHOLD) {
+          lowStockNotificationsToSend.push({
+            sellerId: liveSellerId,
+            productName: info.product.name,
+            remainingStock: computedNextStock,
+          });
+        }
+
         nextStocks.push({
           ref: prodRef,
           exists: snap.exists(),
-          nextStock: Math.max(0, liveStock - info.quantity),
+          nextStock: computedNextStock,
           nextWhStock,
           product: info.product,
         });
@@ -1539,6 +1906,25 @@ export async function placeOrderFirestore(payload: {
 
       tx.set(orderDocRef, orderPayload);
     });
+
+    // Send automatic Low Stock Alert notifications to sellers whose items dropped below 5 units
+    if (lowStockNotificationsToSend.length > 0) {
+      lowStockNotificationsToSend.forEach((alert) => {
+        createNotificationFirestore({
+          userId: alert.sellerId,
+          type: 'low_stock',
+          title:
+            alert.remainingStock === 0
+              ? `Out of Stock Alert: ${alert.productName}`
+              : `Low Stock Alert: ${alert.productName}`,
+          body:
+            alert.remainingStock === 0
+              ? `Order #${orderNumber} exhausted "${alert.productName}" (0 units left). Please restock soon.`
+              : `After Order #${orderNumber}, "${alert.productName}" has only ${alert.remainingStock} unit${alert.remainingStock === 1 ? '' : 's'} left (below ${LOW_STOCK_THRESHOLD}).`,
+          orderId: orderNumber,
+        }).catch(() => {});
+      });
+    }
 
     // Sync local cache immediately
     deductProductStockLocal(
@@ -1578,6 +1964,31 @@ export async function placeOrderFirestore(payload: {
       docId: orderDocRef.id,
     };
 
+    if (dedupeKey) completedOrderIdempotencyMap.set(dedupeKey, createdOrder);
+    if (cleanRazorpayPaymentId) completedOrderIdempotencyMap.set(cleanRazorpayPaymentId, createdOrder);
+
+    // Record customer-facing payment transaction in payments/{paymentId}
+    await recordPaymentLedgerFirestore({
+      paymentId: cleanRazorpayPaymentId || `cod_${orderNumber}_${orderDocRef.id.slice(0, 6)}`,
+      userId: resolvedUid,
+      userEmail: payload.email.trim().toLowerCase(),
+      orderId: createdOrder.id,
+      orderDocId: orderDocRef.id,
+      razorpay_payment_id: cleanRazorpayPaymentId || undefined,
+      razorpay_order_id: cleanRazorpayOrderId || undefined,
+      razorpay_signature: cleanRazorpaySignature || undefined,
+      amount: total,
+      currency: 'INR',
+      method: paymentMethod,
+      status: isCodOrder ? 'COD' : hasServerVerifiedProof ? 'VERIFIED' : 'PAID',
+      verificationMode: isCodOrder
+        ? 'cod'
+        : payload.verificationMode || (hasServerVerifiedProof ? 'server_hmac' : 'direct_live_spark'),
+      idempotencyKey: dedupeKey || undefined,
+      refundStatus: 'none',
+      timestamp: nowIso,
+    }).catch(() => {});
+
     if (payload.userId) {
       createNotificationFirestore({
         userId: payload.userId,
@@ -1601,6 +2012,9 @@ export async function placeOrderFirestore(payload: {
       };
     }
     return { success: false, message: getFirestoreErrorMessage(err) };
+  } finally {
+    if (dedupeKey) inFlightOrderIdempotencyKeys.delete(dedupeKey);
+    if (cleanRazorpayPaymentId) inFlightOrderIdempotencyKeys.delete(cleanRazorpayPaymentId);
   }
 }
 
@@ -1612,150 +2026,28 @@ export function subscribeCustomerOrdersFirestore(
   const matcher: CustomerOrderMatcher =
     typeof userMatcher === 'string' ? { uid: userMatcher } : userMatcher;
 
-  const uid = String(matcher.uid || '').trim();
-  const numericId =
-    typeof matcher.numericId === 'number' && Number.isFinite(matcher.numericId)
-      ? matcher.numericId
-      : null;
-  const cleanEmail = String(matcher.email || '').trim().toLowerCase();
-  const rawPhones = Array.from(
-    new Set(
-      [matcher.phoneNumber, matcher.phone]
-        .map((p) => String(p || '').trim())
-        .filter(Boolean)
-    )
-  );
-  const phoneVariants = Array.from(
-    new Set(
-      rawPhones.flatMap((p) => {
-        const tail = normalizePhoneTail(p);
-        return tail.length === 10 ? [p, tail, `+91${tail}`] : [p];
-      })
-    )
-  );
+  const effectiveUid = String(auth.currentUser?.uid || matcher.uid || '').trim();
+  if (!effectiveUid) {
+    onData([]);
+    return () => {};
+  }
 
-  let disposed = false;
-  let fallbackUnsubs: Array<() => void> = [];
+  // Strictly scoped to userId == request.auth.uid (never scans other users' orders)
+  const scopedQuery = query(collection(db, 'orders'), where('userId', '==', effectiveUid));
 
-  const emitFilteredSorted = (rawOrders: Order[]) => {
-    const deduped = new Map<string, Order>();
-    rawOrders.forEach((order) => {
-      const key = order.docId || String(order.id);
-      deduped.set(key, order);
-    });
-    const matched = Array.from(deduped.values())
-      .filter((order) => doesOrderMatchUser(order, matcher))
-      .sort((a, b) => getOrderCreatedTimeMs(b) - getOrderCreatedTimeMs(a));
-    onData(matched);
-  };
-
-  // Fallback when Firestore security rules restrict unfiltered collection scans for non-admin customers:
-  // runs single-field equality queries (all WITHOUT server-side orderBy, so zero composite indexes are needed)
-  // and merges/filters/sorts on the client side.
-  const startScopedFallbackQueries = (primaryError: unknown) => {
-    if (disposed) return;
-
-    const scopedQueries: Array<{ key: string; q: ReturnType<typeof query> }> = [];
-    if (uid) {
-      scopedQueries.push({ key: 'userId', q: query(collection(db, 'orders'), where('userId', '==', uid)) });
-      scopedQueries.push({ key: 'user_id_uid', q: query(collection(db, 'orders'), where('user_id', '==', uid)) });
-    }
-    if (numericId !== null) {
-      scopedQueries.push({
-        key: 'user_id_num',
-        q: query(collection(db, 'orders'), where('user_id', '==', numericId)),
-      });
-    }
-    if (cleanEmail) {
-      scopedQueries.push({
-        key: 'customerEmail',
-        q: query(collection(db, 'orders'), where('customerEmail', '==', cleanEmail)),
-      });
-      scopedQueries.push({
-        key: 'email',
-        q: query(collection(db, 'orders'), where('email', '==', cleanEmail)),
-      });
-    }
-    phoneVariants.forEach((ph, idx) => {
-      scopedQueries.push({
-        key: `phone_${idx}`,
-        q: query(collection(db, 'orders'), where('phone', '==', ph)),
-      });
-    });
-
-    if (scopedQueries.length === 0) {
-      onData([]);
-      onError?.(getFirestoreErrorMessage(primaryError));
-      return;
-    }
-
-    const bucketByKey = new Map<string, Order[]>();
-    let succeededCount = 0;
-    let failedCount = 0;
-    let lastError: unknown = primaryError;
-
-    const flushBuckets = () => {
-      const combined: Order[] = [];
-      bucketByKey.forEach((items) => combined.push(...items));
-      emitFilteredSorted(combined);
-    };
-
-    fallbackUnsubs = scopedQueries.map(({ key, q }) =>
-      onSnapshot(
-        q,
-        (snapshot) => {
-          if (disposed) return;
-          succeededCount += 1;
-          const mapped = snapshot.docs.map((d) =>
-            mapOrderDoc(d.id, d.data() as Record<string, unknown>)
-          );
-          bucketByKey.set(key, mapped);
-          flushBuckets();
-        },
-        (err) => {
-          if (disposed) return;
-          failedCount += 1;
-          lastError = err;
-          if (failedCount >= scopedQueries.length && succeededCount === 0) {
-            onError?.(getFirestoreErrorMessage(lastError));
-          }
-        }
-      )
-    );
-  };
-
-  // Primary query: subscribe to the Firestore `orders` collection directly without any server-side `orderBy`
-  // so it never fails due to a missing Firestore composite index, then filter & sort on the client side.
-  const unsubPrimary = onSnapshot(
-    collection(db, 'orders'),
+  return onSnapshot(
+    scopedQuery,
     (snapshot) => {
-      if (disposed) return;
-      const list = snapshot.docs.map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>));
-      emitFilteredSorted(list);
+      const list = snapshot.docs
+        .map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((order) => order.userId === effectiveUid)
+        .sort((a, b) => getOrderCreatedTimeMs(b) - getOrderCreatedTimeMs(a));
+      onData(list);
     },
     (err) => {
-      if (disposed) return;
-      const code = (err as { code?: string } | null)?.code || '';
-      if (code === 'permission-denied' || code === 'firestore/permission-denied') {
-        startScopedFallbackQueries(err);
-        return;
-      }
       onError?.(getFirestoreErrorMessage(err));
     }
   );
-
-  return () => {
-    disposed = true;
-    unsubPrimary();
-    fallbackUnsubs.forEach((u) => {
-      try {
-        u();
-      } catch {
-        // ignore unsubscribe cleanup errors
-      }
-    });
-    fallbackUnsubs = [];
-  };
 }
 
 export function subscribeAllOrdersFirestore(
@@ -1786,6 +2078,8 @@ function buildOrderStatusTimestampPatch(
     status,
     updatedAt: nowIso,
   };
+  if (status === 'Confirmed' && !order.confirmedAt) patch.confirmedAt = nowIso;
+  if (status === 'Processing' && !order.processingAt) patch.processingAt = nowIso;
   if (status === 'Packed' && !order.packedAt) patch.packedAt = nowIso;
   if ((status === 'Shipped' || status === 'Dispatched') && !order.shippedAt) patch.shippedAt = nowIso;
   if (status === 'Out for Delivery' && !order.deliveryOutForDeliveryAt) {
@@ -1798,10 +2092,76 @@ function buildOrderStatusTimestampPatch(
   return patch;
 }
 
+function notifyOrderStatusChangeFirestore(
+  order: Order,
+  status: OrderStatus,
+  extra?: { trackingInfo?: string; cancelReason?: string; returnResolution?: 'Return' | 'Replace' }
+): void {
+  if (!order.userId) return;
+  const notifType: AppNotificationType =
+    status === 'Out for Delivery'
+      ? 'out_for_delivery'
+      : status === 'Delivered'
+      ? 'delivered'
+      : 'order_update';
+
+  let body = `Order #${order.id} status updated to ${status}.`;
+  switch (status) {
+    case 'Pending':
+      body = `Order #${order.id} is pending confirmation from Smart Basket.`;
+      break;
+    case 'Confirmed':
+      body = `Order #${order.id} has been confirmed and queued for fulfillment.`;
+      break;
+    case 'Processing':
+      body = `Seller is preparing and verifying items for Order #${order.id}.`;
+      break;
+    case 'Packed':
+      body = `Order #${order.id} has been packed and is ready for dispatch from our Bawana hub.`;
+      break;
+    case 'Shipped':
+    case 'Dispatched':
+      body = extra?.trackingInfo
+        ? `Order #${order.id} has been shipped (${extra.trackingInfo}).`
+        : `Order #${order.id} has been shipped and is on its way to your area.`;
+      break;
+    case 'Out for Delivery':
+      body = `Your order #${order.id} is Out for Delivery! Keep your 4-digit OTP (${order.deliveryOtp || ''}) ready for doorstep handover.`;
+      break;
+    case 'Delivered':
+      body = `Your order #${order.id} has been delivered. Smart Coins have been credited to your wallet!`;
+      break;
+    case 'Cancelled':
+      body = extra?.cancelReason
+        ? `Order #${order.id} was cancelled (${extra.cancelReason}).`
+        : `Order #${order.id} has been cancelled.`;
+      break;
+    case 'Return Requested':
+      body = `${extra?.returnResolution || 'Return'} request submitted for Order #${order.id}. Our team will review it within 24 hours.`;
+      break;
+    case 'Return Approved':
+      body = `Your return/replacement for Order #${order.id} has been approved.`;
+      break;
+    case 'Refunded':
+      body = `Refund for Order #${order.id} has been completed to your original payment source.`;
+      break;
+    default:
+      break;
+  }
+
+  createNotificationFirestore({
+    userId: order.userId,
+    type: notifType,
+    title: `Order #${order.id} — ${status}`,
+    body,
+    orderId: order.id,
+  }).catch(() => {});
+}
+
 export async function updateOrderStatusFirestore(
   order: Order,
   status: Order['status'],
-  extra?: { cancelReason?: string }
+  extra?: { cancelReason?: string; isAdminAction?: boolean }
 ): Promise<{ success: boolean; message: string }> {
   const prevStatus = order.status;
   const nowIso = new Date().toISOString();
@@ -1814,6 +2174,17 @@ export async function updateOrderStatusFirestore(
   if (!docId) {
     if (willRestoreStock) {
       await restoreOrderStockFirestore(order);
+    }
+    if (extra?.isAdminAction && (status === 'Cancelled' || status === 'Refunded')) {
+      logAdminActivityFirestore({
+        action: status === 'Cancelled' ? 'order_cancelled' : 'order_refunded',
+        category: 'order',
+        targetId: String(order.id),
+        summary:
+          status === 'Cancelled'
+            ? `Order #${order.id} (${order.name}, ₹${order.total_amount}) cancelled by admin${extra?.cancelReason ? ` — ${extra.cancelReason}` : ''}.`
+            : `Order #${order.id} (${order.name}, ₹${order.total_amount}) marked Refunded by admin.`,
+      }).catch(() => {});
     }
     return { success: true, message: `Order #${order.id} updated to ${status}.` };
   }
@@ -1844,24 +2215,17 @@ export async function updateOrderStatusFirestore(
       awardOrderSmartCoinsFirestore(order).catch(() => {});
     }
 
-    if (order.userId) {
-      const notifType: AppNotificationType =
-        status === 'Out for Delivery'
-          ? 'out_for_delivery'
-          : status === 'Delivered'
-          ? 'delivered'
-          : 'order_update';
-      createNotificationFirestore({
-        userId: order.userId,
-        type: notifType,
-        title: `Order #${order.id} — ${status}`,
-        body:
-          status === 'Out for Delivery'
-            ? `Your order is Out for Delivery! Keep your 4-digit OTP (${order.deliveryOtp || ''}) ready.`
-            : status === 'Delivered'
-            ? `Your order #${order.id} has been delivered. Smart Coins have been credited to your wallet!`
-            : `Order #${order.id} status updated to ${status}.`,
-        orderId: order.id,
+    notifyOrderStatusChangeFirestore(order, status, { cancelReason: extra?.cancelReason });
+
+    if (extra?.isAdminAction && (status === 'Cancelled' || status === 'Refunded')) {
+      logAdminActivityFirestore({
+        action: status === 'Cancelled' ? 'order_cancelled' : 'order_refunded',
+        category: 'order',
+        targetId: String(order.id),
+        summary:
+          status === 'Cancelled'
+            ? `Order #${order.id} (${order.name}, ₹${order.total_amount}) cancelled by admin${extra?.cancelReason ? ` — ${extra.cancelReason}` : ''}.`
+            : `Order #${order.id} (${order.name}, ₹${order.total_amount}) marked Refunded by admin.`,
       }).catch(() => {});
     }
 
@@ -1884,6 +2248,7 @@ export async function updateOrderTrackingFirestore(
     trackingId?: string;
     trackingUrl?: string;
     trackingNote?: string;
+    isAdminAction?: boolean;
   }
 ): Promise<{ success: boolean; message: string }> {
   const prevStatus = order.status;
@@ -1908,6 +2273,17 @@ export async function updateOrderTrackingFirestore(
     if (willRestoreStock) {
       await restoreOrderStockFirestore(order);
     }
+    if (payload.isAdminAction && (payload.status === 'Cancelled' || payload.status === 'Refunded')) {
+      logAdminActivityFirestore({
+        action: payload.status === 'Cancelled' ? 'order_cancelled' : 'order_refunded',
+        category: 'order',
+        targetId: String(order.id),
+        summary:
+          payload.status === 'Cancelled'
+            ? `Order #${order.id} (${order.name}, ₹${order.total_amount}) cancelled via tracking update.`
+            : `Order #${order.id} (${order.name}, ₹${order.total_amount}) marked Refunded via tracking update.`,
+      }).catch(() => {});
+    }
     return { success: true, message: `Live tracking updated for Order #${order.id}.` };
   }
   try {
@@ -1931,6 +2307,26 @@ export async function updateOrderTrackingFirestore(
     }
     if (willRestoreStock) {
       await restoreOrderStockFirestore(order);
+    }
+    if (payload.status === 'Delivered' && !order.coinsAwarded && order.userId) {
+      awardOrderSmartCoinsFirestore(order).catch(() => {});
+    }
+    if (prevStatus !== payload.status || cleanTrackingId) {
+      const trackingInfo = [cleanCourier, cleanTrackingId ? `AWB ${cleanTrackingId}` : '']
+        .filter(Boolean)
+        .join(' · ');
+      notifyOrderStatusChangeFirestore(order, payload.status, { trackingInfo });
+    }
+    if (payload.isAdminAction && (payload.status === 'Cancelled' || payload.status === 'Refunded')) {
+      logAdminActivityFirestore({
+        action: payload.status === 'Cancelled' ? 'order_cancelled' : 'order_refunded',
+        category: 'order',
+        targetId: String(order.id),
+        summary:
+          payload.status === 'Cancelled'
+            ? `Order #${order.id} (${order.name}, ₹${order.total_amount}) cancelled via tracking update.`
+            : `Order #${order.id} (${order.name}, ₹${order.total_amount}) marked Refunded via tracking update.`,
+      }).catch(() => {});
     }
     return {
       success: true,
@@ -2021,6 +2417,8 @@ export async function requestOrderReturnFirestore(
       updatedAt: nowIso,
     }).catch(() => {});
 
+    notifyOrderStatusChangeFirestore(order, 'Return Requested', { returnResolution: resolution });
+
     return {
       success: true,
       returnRequestId,
@@ -2042,7 +2440,7 @@ export async function cancelOrderFirestore(
   if (!isOrderCancellable(order)) {
     return {
       success: false,
-      message: 'Orders that are already Out for Delivery or Delivered cannot be cancelled.',
+      message: 'Orders that have already been Shipped, Out for Delivery, or Delivered cannot be cancelled.',
     };
   }
   const cleanReason = (cancelReason || '').trim() || 'Cancelled by customer';
@@ -2080,32 +2478,226 @@ export function subscribeAllSellersFirestore(
 
 export async function updateSellerStatusFirestore(
   seller: SellerProfile,
-  status: 'approved' | 'pending' | 'blocked'
+  status: SellerStatus,
+  options?: { rejectionReason?: string; isReactivate?: boolean }
 ): Promise<{ success: boolean; message: string }> {
-  const identifier = seller.docId || seller.uid || seller.id || seller.email;
-  updateSellerStatusLocal(identifier, status);
-
-  const docId = seller.docId || seller.uid || seller.id;
-  if (!docId) {
-    return { success: true, message: `${seller.storeName} marked as ${status}.` };
+  const callerEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (callerEmail && callerEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return {
+      success: false,
+      message: `Access denied: Only Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can approve, reject, suspend, or reactivate sellers.`,
+    };
   }
+
+  const cleanReason = (options?.rejectionReason || '').trim();
+  const identifier = seller.docId || seller.uid || seller.id || seller.email;
+  const docId = seller.docId || seller.uid || seller.id;
+  const nowIso = new Date().toISOString();
+
+  const statusLabel =
+    status === 'approved'
+      ? options?.isReactivate
+        ? 'Reactivated & Approved'
+        : 'Approved'
+      : status === 'rejected'
+      ? 'Rejected'
+      : status === 'suspended'
+      ? 'Suspended'
+      : 'Pending';
+
+  if (!docId) {
+    updateSellerStatusLocal(identifier, status, cleanReason);
+    return { success: true, message: `${seller.storeName} marked as ${statusLabel}.` };
+  }
+
+  try {
+    const patch: Record<string, unknown> = {
+      status,
+      updatedAt: nowIso,
+      statusUpdatedBy: callerEmail || PRIMARY_STORE_OWNER_EMAIL,
+      statusUpdatedAt: nowIso,
+    };
+    if (status === 'rejected') {
+      patch.rejectionReason = cleanReason || 'KYC or store details require revision.';
+    } else if (status === 'approved') {
+      patch.rejectionReason = '';
+      patch.approvedAt = nowIso;
+    } else if (status === 'suspended') {
+      patch.suspendedAt = nowIso;
+      if (cleanReason) patch.rejectionReason = cleanReason;
+    }
+
+    await setDoc(doc(db, 'sellers', docId), patch, { merge: true });
+    updateSellerStatusLocal(identifier, status, cleanReason);
+
+    const auditAction: AdminAuditAction =
+      status === 'approved'
+        ? options?.isReactivate
+          ? 'seller_reactivated'
+          : 'seller_approved'
+        : status === 'rejected'
+        ? 'seller_rejected'
+        : status === 'suspended'
+        ? 'seller_suspended'
+        : 'seller_approved';
+    logAdminActivityFirestore({
+      action: auditAction,
+      category: 'seller',
+      targetId: docId,
+      summary: `Seller "${seller.storeName}" (${seller.email}) marked ${statusLabel}${
+        cleanReason ? ` — ${cleanReason}` : ''
+      }.`,
+    }).catch(() => {});
+
+    // Send real-time in-app notification to the seller
+    const targetSellerUid = (seller.uid || seller.docId || seller.id || '').trim();
+    if (targetSellerUid) {
+      const notifBody =
+        status === 'approved'
+          ? options?.isReactivate
+            ? `Your store "${seller.storeName}" has been reactivated by Smart Basket Master Admin. Your products are live again.`
+            : `Congratulations! "${seller.storeName}" is now approved by Smart Basket Master Admin. You can start listing products in Seller Dashboard.`
+          : status === 'rejected'
+          ? `Your seller application for "${seller.storeName}" was rejected.${cleanReason ? ` Reason: ${cleanReason}` : ''} Update your Store Profile & KYC to re-apply.`
+          : status === 'suspended'
+          ? `Your store "${seller.storeName}" has been suspended by Master Admin.${cleanReason ? ` Note: ${cleanReason}` : ''} Active product listing is paused until reactivated.`
+          : `Your store "${seller.storeName}" status has been set to Pending Approval.`;
+
+      createNotificationFirestore({
+        userId: targetSellerUid,
+        type: 'seller_status',
+        title: `Seller Account ${statusLabel}`,
+        body: notifBody,
+      }).catch(() => {});
+    }
+
+    return {
+      success: true,
+      message: `${seller.storeName} is now ${statusLabel}.`,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      message: getFirestoreErrorMessage(err),
+    };
+  }
+}
+
+export async function updateSellerCommissionFirestore(
+  seller: SellerProfile,
+  commissionPercent: number | null
+): Promise<{ success: boolean; message: string; seller?: SellerProfile }> {
+  const callerEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (callerEmail && callerEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return {
+      success: false,
+      message: `Access denied: Only Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can change seller commission rates.`,
+    };
+  }
+
+  const cleanPct =
+    commissionPercent === null ? null : sanitizeCommissionPercent(commissionPercent, 0);
+  const identifier = seller.docId || seller.uid || seller.id || seller.email;
+  const docId = seller.docId || seller.uid || seller.id;
+  const nowIso = new Date().toISOString();
+
+  const localRes = updateSellerCommissionLocal(identifier, cleanPct);
+  const updatedSeller: SellerProfile = localRes.seller || {
+    ...seller,
+    commissionPercent: cleanPct,
+  };
+
+  if (docId) {
+    try {
+      await setDoc(
+        doc(db, 'sellers', docId),
+        {
+          commissionPercent: cleanPct,
+          commissionUpdatedBy: callerEmail || PRIMARY_STORE_OWNER_EMAIL,
+          commissionUpdatedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      return {
+        success: false,
+        message: getFirestoreErrorMessage(err),
+      };
+    }
+  }
+
+  const targetSellerUid = (seller.uid || seller.docId || seller.id || '').trim();
+  if (targetSellerUid) {
+    createNotificationFirestore({
+      userId: targetSellerUid,
+      type: 'seller_status',
+      title: 'Platform Commission Updated',
+      body:
+        cleanPct === null
+          ? `Your store "${seller.storeName}" now uses Smart Basket's global platform commission rate.`
+          : `Master Admin updated "${seller.storeName}" platform commission rate to ${cleanPct}% on delivered orders.`,
+    }).catch(() => {});
+  }
+
+  return {
+    success: true,
+    seller: updatedSeller,
+    message:
+      cleanPct === null
+        ? `${seller.storeName} reverted to global platform commission %.`
+        : `${seller.storeName} commission set to ${cleanPct}%.`,
+  };
+}
+
+export async function saveGlobalCommissionFirestore(
+  commissionPercent: number
+): Promise<{ success: boolean; message: string; settings: StoreSettings }> {
+  const callerEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  const current = getStoreSettingsLocal();
+  if (callerEmail && callerEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return {
+      success: false,
+      settings: current,
+      message: `Access denied: Only Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can update the global platform commission %.`,
+    };
+  }
+
+  const cleanPct = sanitizeCommissionPercent(commissionPercent, DEFAULT_SELLER_COMMISSION_PERCENT);
+  const nowIso = new Date().toISOString();
+  const nextSettings: StoreSettings = {
+    ...current,
+    defaultSellerCommissionPercent: cleanPct,
+    updatedAt: nowIso,
+  };
+  saveStoreSettingsLocal(nextSettings);
+
   try {
     await setDoc(
-      doc(db, 'sellers', docId),
+      doc(db, 'settings', 'store'),
       {
-        status,
-        updatedAt: new Date().toISOString(),
+        defaultSellerCommissionPercent: cleanPct,
+        commissionUpdatedBy: callerEmail || PRIMARY_STORE_OWNER_EMAIL,
+        updatedAt: nowIso,
       },
       { merge: true }
     );
+    logAdminActivityFirestore({
+      action: 'store_settings_updated',
+      category: 'settings',
+      targetId: 'settings/store',
+      summary: `Global seller platform commission updated to ${cleanPct}%.`,
+    }).catch(() => {});
     return {
       success: true,
-      message: `${seller.storeName} is now ${status === 'approved' ? 'Approved' : status === 'blocked' ? 'Blocked' : 'Pending'}.`,
+      settings: nextSettings,
+      message: `Global platform commission updated to ${cleanPct}% across all sellers using default rate.`,
     };
-  } catch {
+  } catch (err) {
     return {
-      success: true,
-      message: `${seller.storeName} status updated to ${status} locally.`,
+      success: false,
+      settings: nextSettings,
+      message: getFirestoreErrorMessage(err),
     };
   }
 }
@@ -2313,6 +2905,8 @@ export async function registerOrUpdateSellerFirestore(payload: {
   ownerName: string;
   phone: string;
   gstOrPan?: string;
+  idProofPhoto?: string;
+  idProofLabel?: string;
   pickupAddress: string;
   pickupPincode?: string;
   payoutAccount: string;
@@ -2324,6 +2918,8 @@ export async function registerOrUpdateSellerFirestore(payload: {
   const cleanAddress = payload.pickupAddress.trim();
   const cleanPincode = (payload.pickupPincode || '').replace(/\D/g, '').slice(0, 6);
   const cleanPayoutAccount = (payload.payoutAccount || '').trim();
+  const cleanIdProofPhoto = payload.idProofPhoto !== undefined ? payload.idProofPhoto.trim() : undefined;
+  const cleanIdProofLabel = payload.idProofLabel !== undefined ? payload.idProofLabel.trim() : undefined;
 
   if (!cleanEmail || cleanStore.length < 2) {
     return { success: false, message: 'Please enter a valid Store / Business Name and email.' };
@@ -2364,9 +2960,11 @@ export async function registerOrUpdateSellerFirestore(payload: {
   const docId = payload.uid || cleanEmail.replace(/[^a-z0-9]/g, '_');
   const nowIso = new Date().toISOString();
 
-  // Preserve existing approval status if updating profile; default new sellers to 'pending'
+  // Preserve existing approval status if updating profile; resubmit rejected -> pending; default new sellers to 'pending'
   const existingLocal = getSellerByEmailOrUidLocal(cleanEmail, payload.uid);
-  const resolvedStatus = existingLocal ? normalizeSellerStatus(existingLocal.status) : 'pending';
+  const prevLocalStatus = existingLocal ? normalizeSellerStatus(existingLocal.status) : 'pending';
+  const resolvedStatus: SellerStatus =
+    prevLocalStatus === 'rejected' ? 'pending' : prevLocalStatus;
 
   // Always save locally first so seller onboarding works offline or under strict Firestore rules
   const localRes = saveSellerProfileLocal({
@@ -2378,6 +2976,9 @@ export async function registerOrUpdateSellerFirestore(payload: {
     ownerName: cleanOwner,
     phone: cleanPhone,
     gstOrPan: payload.gstOrPan?.trim() || '',
+    idProofPhoto: cleanIdProofPhoto,
+    idProofLabel: cleanIdProofLabel,
+    rejectionReason: prevLocalStatus === 'rejected' ? '' : existingLocal?.rejectionReason,
     pickupAddress: cleanAddress,
     pickupPincode: cleanPincode,
     payoutAccount: cleanPayoutAccount,
@@ -2386,35 +2987,44 @@ export async function registerOrUpdateSellerFirestore(payload: {
 
   try {
     const existingSnap = await getDoc(doc(db, 'sellers', docId)).catch(() => null);
-    const fsStatus =
+    const existingFsStatus =
       existingSnap && existingSnap.exists()
         ? normalizeSellerStatus(String((existingSnap.data() as Record<string, unknown>).status || resolvedStatus))
         : resolvedStatus;
+    const fsStatus: SellerStatus =
+      existingFsStatus === 'rejected' ? 'pending' : existingFsStatus;
 
-    await setDoc(
-      doc(db, 'sellers', docId),
-      {
-        id: docId,
-        uid: payload.uid || docId,
-        email: cleanEmail,
-        storeName: cleanStore,
-        ownerName: cleanOwner,
-        phone: cleanPhone,
-        gstOrPan: payload.gstOrPan?.trim() || '',
-        pickupAddress: cleanAddress,
-        pickupPincode: cleanPincode,
-        payoutAccount: cleanPayoutAccount,
-        totalPaidOut: localRes.seller?.totalPaidOut ?? 0,
-        pendingPayoutAmount: localRes.seller?.pendingPayoutAmount ?? 0,
-        payoutStatus: localRes.seller?.payoutStatus ?? 'none',
-        payoutHistory: localRes.seller?.payoutHistory ?? [],
-        status: fsStatus,
-        created_at: localRes.seller?.created_at || nowIso,
-        createdAt: localRes.seller?.created_at || nowIso,
-        updatedAt: nowIso,
-      },
-      { merge: true }
-    );
+    const sellerDocPayload: Record<string, unknown> = {
+      id: docId,
+      uid: payload.uid || docId,
+      email: cleanEmail,
+      storeName: cleanStore,
+      ownerName: cleanOwner,
+      phone: cleanPhone,
+      gstOrPan: payload.gstOrPan?.trim() || '',
+      pickupAddress: cleanAddress,
+      pickupPincode: cleanPincode,
+      payoutAccount: cleanPayoutAccount,
+      totalPaidOut: localRes.seller?.totalPaidOut ?? 0,
+      pendingPayoutAmount: localRes.seller?.pendingPayoutAmount ?? 0,
+      payoutStatus: localRes.seller?.payoutStatus ?? 'none',
+      payoutHistory: localRes.seller?.payoutHistory ?? [],
+      status: fsStatus,
+      created_at: localRes.seller?.created_at || nowIso,
+      createdAt: localRes.seller?.created_at || nowIso,
+      updatedAt: nowIso,
+    };
+    if (cleanIdProofPhoto !== undefined) {
+      sellerDocPayload.idProofPhoto = cleanIdProofPhoto;
+    }
+    if (cleanIdProofLabel !== undefined) {
+      sellerDocPayload.idProofLabel = cleanIdProofLabel;
+    }
+    if (existingFsStatus === 'rejected') {
+      sellerDocPayload.rejectionReason = '';
+    }
+
+    await setDoc(doc(db, 'sellers', docId), sellerDocPayload, { merge: true });
 
     if (localRes.seller && localRes.seller.status !== fsStatus) {
       updateSellerStatusLocal(docId, fsStatus);
@@ -2441,6 +3051,14 @@ export async function registerOrUpdateSellerFirestore(payload: {
 }
 
 function mapPayoutRequestDoc(id: string, data: Record<string, unknown>): PayoutRequest {
+  const rawStatus = String(data.status || 'pending').toLowerCase();
+  const status: PayoutRequest['status'] =
+    rawStatus === 'paid' || rawStatus === 'approved'
+      ? 'paid'
+      : rawStatus === 'rejected'
+      ? 'rejected'
+      : 'pending';
+
   return {
     id: typeof data.id === 'string' && data.id.trim() ? data.id.trim() : id,
     docId: id,
@@ -2451,9 +3069,15 @@ function mapPayoutRequestDoc(id: string, data: Record<string, unknown>): PayoutR
     phone: typeof data.phone === 'string' ? data.phone : undefined,
     payoutAccount: String(data.payoutAccount || ''),
     amount: Math.max(0, Math.round(Number(data.amount || 0) * 100) / 100),
-    status: data.status === 'paid' ? 'paid' : 'pending',
+    status,
     utrNumber: typeof data.utrNumber === 'string' && data.utrNumber.trim() ? data.utrNumber.trim() : undefined,
     paidBy: typeof data.paidBy === 'string' ? data.paidBy : undefined,
+    rejectionReason:
+      typeof data.rejectionReason === 'string' && data.rejectionReason.trim()
+        ? data.rejectionReason.trim()
+        : undefined,
+    rejectedBy: typeof data.rejectedBy === 'string' ? data.rejectedBy : undefined,
+    rejectedAt: typeof data.rejectedAt === 'string' ? data.rejectedAt : undefined,
     requestedAt: String(data.requestedAt || data.created_at || new Date().toISOString()),
     paidAt: typeof data.paidAt === 'string' ? data.paidAt : undefined,
   };
@@ -2491,6 +3115,56 @@ export function subscribePayoutRequestsFirestore(
   );
 }
 
+export function subscribeSellerPayoutRequestsFirestore(
+  sellerId: string,
+  sellerEmail: string,
+  onData: (requests: PayoutRequest[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const cleanSellerId = sellerId.trim();
+  const cleanEmail = sellerEmail.trim().toLowerCase();
+
+  const filterLocal = () =>
+    getPayoutRequestsLocal()
+      .filter(
+        (r) =>
+          (cleanSellerId && r.sellerId === cleanSellerId) ||
+          (cleanEmail && r.sellerEmail.trim().toLowerCase() === cleanEmail)
+      )
+      .sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
+
+  const initial = filterLocal();
+  if (initial.length > 0) {
+    onData(initial);
+  }
+
+  if (!cleanSellerId) {
+    onData(initial);
+    return () => {};
+  }
+
+  const q = query(collection(db, 'payout_requests'), where('sellerId', '==', cleanSellerId));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const fsList = snapshot.docs.map((d) =>
+        mapPayoutRequestDoc(d.id, d.data() as Record<string, unknown>)
+      );
+      const byId = new Map<string, PayoutRequest>();
+      filterLocal().forEach((r) => byId.set(r.id, r));
+      fsList.forEach((r) => byId.set(r.id, r));
+      const merged = Array.from(byId.values()).sort(
+        (a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime()
+      );
+      onData(merged);
+    },
+    (err) => {
+      onData(filterLocal());
+      onError?.(getFirestoreErrorMessage(err));
+    }
+  );
+}
+
 export async function requestSellerPayoutFirestore(
   seller: SellerProfile,
   amount: number,
@@ -2504,6 +3178,7 @@ export async function requestSellerPayoutFirestore(
 
   const nowIso = new Date().toISOString();
   const docId = seller.docId || seller.uid || seller.id;
+  const authUid = auth.currentUser?.uid || docId || localRes.payoutRequest?.sellerId || '';
 
   try {
     if (docId) {
@@ -2522,23 +3197,28 @@ export async function requestSellerPayoutFirestore(
     }
 
     if (localRes.payoutRequest) {
+      const syncedReq: PayoutRequest = {
+        ...localRes.payoutRequest,
+        sellerId: authUid || localRes.payoutRequest.sellerId,
+      };
       await setDoc(
-        doc(db, 'payout_requests', localRes.payoutRequest.id),
+        doc(db, 'payout_requests', syncedReq.id),
         {
-          id: localRes.payoutRequest.id,
-          sellerId: localRes.payoutRequest.sellerId,
-          sellerEmail: localRes.payoutRequest.sellerEmail,
-          storeName: localRes.payoutRequest.storeName,
-          ownerName: localRes.payoutRequest.ownerName,
-          phone: localRes.payoutRequest.phone || '',
-          payoutAccount: localRes.payoutRequest.payoutAccount,
-          amount: localRes.payoutRequest.amount,
+          id: syncedReq.id,
+          sellerId: syncedReq.sellerId,
+          sellerEmail: syncedReq.sellerEmail,
+          storeName: syncedReq.storeName,
+          ownerName: syncedReq.ownerName,
+          phone: syncedReq.phone || '',
+          payoutAccount: syncedReq.payoutAccount,
+          amount: syncedReq.amount,
           status: 'pending',
-          requestedAt: localRes.payoutRequest.requestedAt,
+          requestedAt: syncedReq.requestedAt,
           updatedAt: nowIso,
         },
         { merge: true }
       );
+      localRes.payoutRequest = syncedReq;
     }
   } catch {
     // Already persisted in localStore; keep UX seamless
@@ -2552,6 +3232,14 @@ export async function markSellerPayoutPaidFirestore(
   amountOverride?: number,
   options?: { utrNumber?: string; requestId?: string; paidBy?: string }
 ): Promise<{ success: boolean; message: string; seller?: SellerProfile; paidAmount?: number; utrNumber?: string }> {
+  const callerEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (callerEmail && callerEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return {
+      success: false,
+      message: `Access denied: Only Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can approve & settle seller payouts.`,
+    };
+  }
+
   const identifier = seller.docId || seller.uid || seller.id || seller.email;
   const localRes = markSellerPayoutPaidLocal(identifier, amountOverride, options);
   if (!localRes.success || !localRes.seller) {
@@ -2561,6 +3249,7 @@ export async function markSellerPayoutPaidFirestore(
   const nowIso = new Date().toISOString();
   const docId = seller.docId || seller.uid || seller.id;
   const cleanUtr = (options?.utrNumber || '').trim();
+  const paidAmt = localRes.paidAmount ?? amountOverride ?? 0;
 
   try {
     if (docId) {
@@ -2588,10 +3277,10 @@ export async function markSellerPayoutPaidFirestore(
           storeName: seller.storeName,
           ownerName: seller.ownerName,
           payoutAccount: seller.payoutAccount || '',
-          amount: localRes.paidAmount ?? amountOverride ?? 0,
+          amount: paidAmt,
           status: 'paid',
           utrNumber: cleanUtr || null,
-          paidBy: options.paidBy || 'Admin',
+          paidBy: options.paidBy || PRIMARY_STORE_OWNER_EMAIL,
           paidAt: nowIso,
           updatedAt: nowIso,
         },
@@ -2608,13 +3297,13 @@ export async function markSellerPayoutPaidFirestore(
         const batch = writeBatch(db);
         snap.docs.forEach((d) => {
           const dData = d.data() as Record<string, unknown>;
-          if (dData.status !== 'paid') {
+          if (dData.status === 'pending') {
             batch.set(
               d.ref,
               {
                 status: 'paid',
                 utrNumber: cleanUtr || null,
-                paidBy: options?.paidBy || 'Admin',
+                paidBy: options?.paidBy || PRIMARY_STORE_OWNER_EMAIL,
                 paidAt: nowIso,
                 updatedAt: nowIso,
               },
@@ -2636,10 +3325,10 @@ export async function markSellerPayoutPaidFirestore(
             ownerName: seller.ownerName,
             phone: seller.phone || '',
             payoutAccount: seller.payoutAccount || 'Registered UPI/Bank',
-            amount: localRes.paidAmount ?? amountOverride ?? 0,
+            amount: paidAmt,
             status: 'paid',
             utrNumber: cleanUtr || null,
-            paidBy: options?.paidBy || 'Admin',
+            paidBy: options?.paidBy || PRIMARY_STORE_OWNER_EMAIL,
             requestedAt: nowIso,
             paidAt: nowIso,
             updatedAt: nowIso,
@@ -2648,8 +3337,121 @@ export async function markSellerPayoutPaidFirestore(
         );
       }
     }
+
+    const targetSellerUid = (seller.uid || seller.docId || seller.id || '').trim();
+    if (targetSellerUid) {
+      createNotificationFirestore({
+        userId: targetSellerUid,
+        type: 'seller_status',
+        title: 'Payout Approved & Paid',
+        body: `Your payout of ₹${paidAmt.toLocaleString('en-IN')} to ${
+          seller.payoutAccount || 'your UPI/Bank'
+        } has been approved and settled${cleanUtr ? ` (UTR: ${cleanUtr})` : ''}.`,
+      }).catch(() => {});
+    }
+    logAdminActivityFirestore({
+      action: 'payout_approved',
+      category: 'payout',
+      targetId: options?.requestId || docId || seller.id,
+      summary: `Approved & settled payout of ₹${paidAmt.toLocaleString('en-IN')} to "${seller.storeName}" (${
+        seller.payoutAccount || seller.email
+      })${cleanUtr ? ` · UTR ${cleanUtr}` : ''}.`,
+    }).catch(() => {});
   } catch {
     // Already persisted in localStore; keep UX seamless
+  }
+
+  return localRes;
+}
+
+export async function rejectSellerPayoutFirestore(
+  seller: SellerProfile,
+  request: PayoutRequest,
+  rejectionReason: string,
+  rejectedBy?: string
+): Promise<{ success: boolean; message: string; seller?: SellerProfile }> {
+  const callerEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (callerEmail && callerEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return {
+      success: false,
+      message: `Access denied: Only Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can reject seller payouts.`,
+    };
+  }
+
+  const cleanReason =
+    (rejectionReason || '').trim() || 'Payout UPI/Bank details require verification.';
+  const identifier = seller.docId || seller.uid || seller.id || seller.email;
+  const localRes = rejectSellerPayoutLocal(identifier, request.id, request.amount, {
+    rejectionReason: cleanReason,
+    rejectedBy: rejectedBy || PRIMARY_STORE_OWNER_EMAIL,
+  });
+  if (!localRes.success || !localRes.seller) {
+    return localRes;
+  }
+
+  const nowIso = new Date().toISOString();
+  const docId = seller.docId || seller.uid || seller.id;
+
+  try {
+    if (docId) {
+      await setDoc(
+        doc(db, 'sellers', docId),
+        {
+          pendingPayoutAmount: localRes.seller.pendingPayoutAmount ?? 0,
+          payoutStatus: localRes.seller.payoutStatus || 'none',
+          payoutHistory: localRes.seller.payoutHistory ?? [],
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    if (request.id && !request.id.startsWith('LEGACY-')) {
+      await setDoc(
+        doc(db, 'payout_requests', request.id),
+        {
+          id: request.id,
+          sellerId: docId || request.sellerId || seller.id,
+          sellerEmail: seller.email.trim().toLowerCase(),
+          storeName: seller.storeName,
+          ownerName: seller.ownerName,
+          payoutAccount: request.payoutAccount || seller.payoutAccount || '',
+          amount: request.amount,
+          status: 'rejected',
+          rejectionReason: cleanReason,
+          rejectedBy: rejectedBy || PRIMARY_STORE_OWNER_EMAIL,
+          rejectedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    const targetSellerUid = (seller.uid || seller.docId || seller.id || '').trim();
+    if (targetSellerUid) {
+      createNotificationFirestore({
+        userId: targetSellerUid,
+        type: 'seller_status',
+        title: 'Payout Request Rejected',
+        body: `Your payout request ${request.id} for ₹${request.amount.toLocaleString(
+          'en-IN'
+        )} was rejected. Reason: ${cleanReason}. The amount has been returned to your available balance.`,
+      }).catch(() => {});
+    }
+
+    logAdminActivityFirestore({
+      action: 'payout_rejected',
+      category: 'payout',
+      targetId: request.id,
+      summary: `Rejected payout request ${request.id} (₹${request.amount.toLocaleString('en-IN')}) for "${
+        seller.storeName
+      }" — ${cleanReason}.`,
+    }).catch(() => {});
+  } catch (err) {
+    return {
+      success: false,
+      message: getFirestoreErrorMessage(err),
+    };
   }
 
   return localRes;
@@ -2673,10 +3475,27 @@ export function filterOrderForSeller(
 
   if (ownItems.length === 0) return null;
 
-  const sellerTotal = ownItems.reduce((sum, it) => sum + it.price * it.quantity, 0);
+  const sellerTotal = Math.round(
+    ownItems.reduce((sum, it) => sum + Number(it.price || 0) * Number(it.quantity || 0), 0) * 100
+  ) / 100;
+  const prepaid = isOnlinePaidOrder(ord);
+
+  // Privacy & PCI hygiene: strip sensitive customer payment tokens, signatures, emails, and delivery OTP
   return {
     ...ord,
+    email: undefined,
+    customerEmail: undefined,
+    razorpayPaymentId: undefined,
+    razorpay_payment_id: undefined,
+    razorpayOrderId: undefined,
+    razorpay_order_id: undefined,
+    razorpaySignature: undefined,
+    idempotencyKey: undefined,
+    deliveryOtp: undefined,
+    paymentMethod: prepaid ? 'Prepaid Online (Token Masked)' : 'Cash on Delivery (COD)',
+    paymentStatus: ord.paymentStatus || (prepaid ? 'PAID' : 'COD'),
     items: ownItems,
+    subtotal: sellerTotal,
     total_amount: sellerTotal,
     total: sellerTotal,
   };
@@ -2689,13 +3508,19 @@ export function subscribeSellerOrdersFirestore(
   onData: (orders: Order[]) => void,
   onError?: (message: string) => void
 ): () => void {
+  const cleanSellerId = sellerId.trim();
   const cleanEmail = sellerEmail.trim().toLowerCase();
   const prodIdSet = new Set(sellerProductIds);
 
-  // Query orders tagged with this seller's email first; if security rules allow collection scan, also catch legacy items
-  const ordersQuery = cleanEmail
-    ? query(collection(db, 'orders'), where('sellerEmails', 'array-contains', cleanEmail))
-    : collection(db, 'orders');
+  if (!cleanSellerId && !cleanEmail) {
+    onData([]);
+    return () => {};
+  }
+
+  // Strictly scope seller order queries to orders containing this seller's items (never scan full orders collection)
+  const ordersQuery = cleanSellerId
+    ? query(collection(db, 'orders'), where('sellerIds', 'array-contains', cleanSellerId))
+    : query(collection(db, 'orders'), where('sellerEmails', 'array-contains', cleanEmail));
 
   return onSnapshot(
     ordersQuery,
@@ -2703,7 +3528,7 @@ export function subscribeSellerOrdersFirestore(
       const scopedOrders: Order[] = [];
       snapshot.docs.forEach((d) => {
         const mapped = mapOrderDoc(d.id, d.data() as Record<string, unknown>);
-        const filtered = filterOrderForSeller(mapped, sellerId, cleanEmail, prodIdSet);
+        const filtered = filterOrderForSeller(mapped, cleanSellerId, cleanEmail, prodIdSet);
         if (filtered) scopedOrders.push(filtered);
       });
       scopedOrders.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
@@ -3386,11 +4211,14 @@ export function subscribeRiderOrdersFirestore(
   onData: (orders: Order[]) => void,
   onError?: (message: string) => void
 ): () => void {
+  const riderUid = (auth.currentUser?.uid || rider.uid || rider.docId || rider.id || '').trim();
+  const cleanEmail = (auth.currentUser?.email || rider.email || '').trim().toLowerCase();
   const riderKeys = new Set(
-    [rider.docId, rider.id, rider.uid, rider.riderId].filter((v): v is string => Boolean(v && v.trim()))
+    [riderUid, rider.docId, rider.id, rider.uid, rider.riderId].filter(
+      (v): v is string => Boolean(v && v.trim())
+    )
   );
   const cleanPhone = rider.phone.replace(/\D/g, '').slice(-10);
-  const cleanEmail = (rider.email || '').trim().toLowerCase();
 
   const matchesRider = (ord: Order): boolean => {
     if (ord.deliveryBoyId && riderKeys.has(ord.deliveryBoyId)) return true;
@@ -3418,23 +4246,73 @@ export function subscribeRiderOrdersFirestore(
     onData(localMatches);
   }
 
-  return onSnapshot(
-    collection(db, 'orders'),
-    (snapshot) => {
-      const list = snapshot.docs
-        .map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>))
-        .filter(matchesRider)
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-      onData(list);
-    },
-    (err) => {
-      const fallback = getStoredOrdersLocal()
-        .filter(matchesRider)
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-      onData(fallback);
-      onError?.(getFirestoreErrorMessage(err));
-    }
+  // Strictly scope rider queries to orders assigned to this delivery partner (matches isAssignedRider rule)
+  const scopedQueries: Array<{ key: string; q: ReturnType<typeof query> }> = [];
+  if (riderUid) {
+    scopedQueries.push({
+      key: 'deliveryBoyId',
+      q: query(collection(db, 'orders'), where('deliveryBoyId', '==', riderUid)),
+    });
+  }
+  if (cleanEmail) {
+    scopedQueries.push({
+      key: 'deliveryBoyEmail',
+      q: query(collection(db, 'orders'), where('deliveryBoyEmail', '==', cleanEmail)),
+    });
+  }
+
+  if (scopedQueries.length === 0) {
+    onData([]);
+    return () => {};
+  }
+
+  const buckets = new Map<string, Order[]>();
+  let disposed = false;
+
+  const flush = () => {
+    if (disposed) return;
+    const deduped = new Map<string, Order>();
+    buckets.forEach((items) => {
+      items.forEach((ord) => deduped.set(ord.docId || String(ord.id), ord));
+    });
+    const list = Array.from(deduped.values())
+      .filter(matchesRider)
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    onData(list);
+  };
+
+  const unsubs = scopedQueries.map(({ key, q }) =>
+    onSnapshot(
+      q,
+      (snapshot) => {
+        if (disposed) return;
+        buckets.set(
+          key,
+          snapshot.docs.map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>))
+        );
+        flush();
+      },
+      (err) => {
+        if (disposed) return;
+        const fallback = getStoredOrdersLocal()
+          .filter(matchesRider)
+          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        if (fallback.length > 0) onData(fallback);
+        onError?.(getFirestoreErrorMessage(err));
+      }
+    )
   );
+
+  return () => {
+    disposed = true;
+    unsubs.forEach((u) => {
+      try {
+        u();
+      } catch {
+        // ignore unsubscribe cleanup errors
+      }
+    });
+  };
 }
 
 export async function markOrderOutForDeliveryFirestore(
@@ -3835,12 +4713,24 @@ function mapStoreBannerDoc(data: Record<string, unknown>): StoreBannerSettings |
   const title = typeof data.title === 'string' ? data.title.trim() : '';
   const subtitle = typeof data.subtitle === 'string' ? data.subtitle.trim() : '';
   const imageUrl = typeof data.imageUrl === 'string' ? data.imageUrl.trim() : '';
-  if (!title && !imageUrl) return null;
-  return {
+  const active = data.active !== false;
+  const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined;
+  const banners = normalizePromoBanners(data.banners, {
     title,
-    subtitle: subtitle || undefined,
+    subtitle,
     imageUrl,
-    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+    active,
+    updatedAt,
+  });
+  if (banners.length === 0 && !title && !imageUrl) return null;
+  const firstActive = banners.find((b) => b.active) || null;
+  return {
+    title: firstActive ? firstActive.title : active ? title : '',
+    subtitle: firstActive ? firstActive.subtitle : active ? subtitle || undefined : undefined,
+    imageUrl: firstActive ? firstActive.imageUrl : active ? imageUrl : '',
+    active: Boolean(firstActive),
+    banners,
+    updatedAt,
   };
 }
 
@@ -3869,22 +4759,51 @@ export function subscribeStoreBannerFirestore(
 }
 
 export async function saveStoreBannerFirestore(
-  banner: { title: string; subtitle?: string; imageUrl: string } | null
+  banner: {
+    title?: string;
+    subtitle?: string;
+    imageUrl?: string;
+    active?: boolean;
+    banners?: PromoBannerItem[];
+  } | null
 ): Promise<{ success: boolean; message: string; banner: StoreBannerSettings | null }> {
-  const cleanTitle = (banner?.title || '').trim();
-  const cleanSubtitle = (banner?.subtitle || '').trim();
-  const cleanImageUrl = (banner?.imageUrl || '').trim();
-  const nowIso = new Date().toISOString();
+  const signedInEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (signedInEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return {
+      success: false,
+      banner: getStoreBannerLocal(),
+      message: `Only Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can publish or toggle homepage banners.`,
+    };
+  }
 
-  if (!cleanTitle && !cleanImageUrl) {
+  const nowIso = new Date().toISOString();
+  const normalizedBanners: PromoBannerItem[] = banner
+    ? Array.isArray(banner.banners)
+      ? normalizePromoBanners(banner.banners)
+      : normalizePromoBanners(undefined, {
+          title: banner.title,
+          subtitle: banner.subtitle,
+          imageUrl: banner.imageUrl,
+          active: banner.active,
+          updatedAt: nowIso,
+        })
+    : [];
+
+  if (normalizedBanners.length === 0) {
     saveStoreBannerLocal(null);
     try {
       await setDoc(
         doc(db, 'settings', 'banner'),
-        { title: '', subtitle: '', imageUrl: '', updatedAt: nowIso },
+        { title: '', subtitle: '', imageUrl: '', active: false, banners: [], updatedAt: nowIso },
         { merge: true }
       );
-      return { success: true, banner: null, message: 'Store banner removed from Home Screen.' };
+      logAdminActivityFirestore({
+        action: 'banner_updated',
+        category: 'settings',
+        targetId: 'settings/banner',
+        summary: 'Cleared all promotional Homepage banners.',
+      }).catch(() => {});
+      return { success: true, banner: null, message: 'All promotional banners removed from Home Screen.' };
     } catch (err) {
       return {
         success: true,
@@ -3894,10 +4813,23 @@ export async function saveStoreBannerFirestore(
     }
   }
 
+  const firstActive = normalizedBanners.find((b) => b.active) || null;
+  const cleanBannersForDoc = normalizedBanners.map((b) => ({
+    id: b.id,
+    title: b.title.trim(),
+    subtitle: (b.subtitle || '').trim(),
+    imageUrl: b.imageUrl.trim(),
+    badge: (b.badge || '').trim(),
+    active: Boolean(b.active),
+    createdAt: b.createdAt || nowIso,
+  }));
+
   const nextBanner: StoreBannerSettings = {
-    title: cleanTitle,
-    subtitle: cleanSubtitle || undefined,
-    imageUrl: cleanImageUrl,
+    title: firstActive ? firstActive.title : '',
+    subtitle: firstActive?.subtitle,
+    imageUrl: firstActive ? firstActive.imageUrl : '',
+    active: Boolean(firstActive),
+    banners: normalizedBanners,
     updatedAt: nowIso,
   };
   saveStoreBannerLocal(nextBanner);
@@ -3905,17 +4837,29 @@ export async function saveStoreBannerFirestore(
     await setDoc(
       doc(db, 'settings', 'banner'),
       {
-        title: cleanTitle,
-        subtitle: cleanSubtitle,
-        imageUrl: cleanImageUrl,
+        title: firstActive ? firstActive.title : '',
+        subtitle: firstActive?.subtitle || '',
+        imageUrl: firstActive ? firstActive.imageUrl : '',
+        active: Boolean(firstActive),
+        banners: cleanBannersForDoc,
         updatedAt: nowIso,
       },
       { merge: true }
     );
+    const activeCount = normalizedBanners.filter((b) => b.active).length;
+    logAdminActivityFirestore({
+      action: 'banner_updated',
+      category: 'settings',
+      targetId: 'settings/banner',
+      summary: `Updated Homepage banners (${activeCount} active of ${normalizedBanners.length} total).`,
+    }).catch(() => {});
     return {
       success: true,
       banner: nextBanner,
-      message: 'Store banner published live to Home Screen!',
+      message:
+        activeCount > 0
+          ? `${activeCount} promotional banner${activeCount === 1 ? '' : 's'} synced live to Home Screen!`
+          : 'Banners saved (all currently toggled off from Home Screen).',
     };
   } catch (err) {
     return {
@@ -4075,6 +5019,16 @@ export async function savePromoCodeFirestore(input: {
       payload.maxDiscount = maxDisc;
     }
     await setDoc(doc(db, 'promo_codes', docId), payload, { merge: true });
+    logAdminActivityFirestore({
+      action: existing || input.docId ? 'promo_code_updated' : 'promo_code_created',
+      category: 'promo',
+      targetId: cleanCode,
+      summary: `${existing || input.docId ? 'Updated' : 'Created'} promo code ${cleanCode} (${
+        promo.discountType === 'percent'
+          ? `${promo.discountValue}% OFF`
+          : `Flat ₹${promo.discountValue} OFF`
+      }, min order ₹${promo.minOrderValue}).`,
+    }).catch(() => {});
     return { success: true, promo, message: `Promo code ${cleanCode} saved & synced!` };
   } catch (err) {
     return {
@@ -4120,6 +5074,12 @@ export async function deletePromoCodeFirestore(
   savePromoCodesLocal(list);
   try {
     await deleteDoc(doc(db, 'promo_codes', docId));
+    logAdminActivityFirestore({
+      action: 'promo_code_deleted',
+      category: 'promo',
+      targetId: promo.code,
+      summary: `Deleted promo code ${promo.code}.`,
+    }).catch(() => {});
     return { success: true, message: `Promo code ${promo.code} deleted.` };
   } catch (err) {
     return { success: true, message: `Removed locally (${getFirestoreErrorMessage(err)})` };
@@ -4954,7 +5914,36 @@ export async function verifyAdminAccessFirestore(payload: {
   }
 
   try {
-    // 1. Check admins/{uid}
+    // 1. Master Store Owner check (strictly locked to PRIMARY_STORE_OWNER_EMAIL)
+    if (cleanEmail === PRIMARY_STORE_OWNER_EMAIL) {
+      const adminByUidSnap = await getDoc(doc(db, 'admins', cleanUid)).catch(() => null);
+      if (adminByUidSnap?.exists()) {
+        const rec = mapAdminDoc(adminByUidSnap.id, adminByUidSnap.data() as Record<string, unknown>);
+        return { isAdmin: true, adminRecord: { ...rec, active: true, permissionRole: 'full_admin' } };
+      }
+      const nowIso = new Date().toISOString();
+      const ownerRecord: AdminRecord = {
+        uid: cleanUid,
+        docId: cleanUid,
+        email: cleanEmail,
+        name: (payload.displayName || '').trim() || 'Smart Basket Master Admin',
+        role: 'admin',
+        permissionRole: 'full_admin',
+        active: true,
+        addedBy: 'master-owner',
+        created_at: nowIso,
+        updatedAt: nowIso,
+      };
+      // Ensure Master Admin document exists in Firestore `admins` collection
+      await setDoc(
+        doc(db, 'admins', cleanUid),
+        { ...ownerRecord, isMasterAdmin: true },
+        { merge: true }
+      ).catch(() => {});
+      return { isAdmin: true, adminRecord: ownerRecord };
+    }
+
+    // 2. Active record in Firestore `admins/{uid}` collection
     const adminByUidSnap = await getDoc(doc(db, 'admins', cleanUid));
     if (adminByUidSnap.exists()) {
       const rec = mapAdminDoc(adminByUidSnap.id, adminByUidSnap.data() as Record<string, unknown>);
@@ -4963,25 +5952,7 @@ export async function verifyAdminAccessFirestore(payload: {
       }
     }
 
-    // 2. Check users/{uid} with explicit role === 'admin'
-    const userSnap = await getDoc(doc(db, 'users', cleanUid));
-    if (userSnap.exists()) {
-      const uData = userSnap.data() as Record<string, unknown>;
-      if (uData.role === 'admin' && uData.status !== 'blocked') {
-        const rec: AdminRecord = {
-          uid: cleanUid,
-          docId: cleanUid,
-          email: cleanEmail || String(uData.email || '').trim().toLowerCase(),
-          name: String(uData.name || payload.displayName || 'Smart Basket Admin'),
-          role: 'admin',
-          active: true,
-          created_at: String(uData.created_at || new Date().toISOString()),
-        };
-        return { isAdmin: true, adminRecord: rec };
-      }
-    }
-
-    // 3. Check admins collection by normalized email (for pre-authorized team admins)
+    // 3. Active pre-authorized team admin record in Firestore `admins` collection by verified email
     if (cleanEmail) {
       const q = query(collection(db, 'admins'), where('email', '==', cleanEmail));
       const snap = await getDocs(q);
@@ -4989,35 +5960,14 @@ export async function verifyAdminAccessFirestore(payload: {
         .map((d) => mapAdminDoc(d.id, d.data() as Record<string, unknown>))
         .find((a) => a.active);
       if (matched) {
-        const nowIso = new Date().toISOString();
-        // Bind verified UID into admins/{uid} and users/{uid}
-        await setDoc(
-          doc(db, 'admins', cleanUid),
-          {
-            uid: cleanUid,
-            email: cleanEmail,
-            name: payload.displayName || matched.name || 'Smart Basket Admin',
-            role: 'admin',
-            permissionRole: matched.permissionRole || 'full_admin',
-            active: true,
-            created_at: matched.created_at || nowIso,
-            updatedAt: nowIso,
-          },
-          { merge: true }
-        ).catch(() => {});
-        await setDoc(
-          doc(db, 'users', cleanUid),
-          { uid: cleanUid, email: cleanEmail, role: 'admin', updatedAt: nowIso },
-          { merge: true }
-        ).catch(() => {});
-        return { isAdmin: true, adminRecord: { ...matched, uid: cleanUid, docId: cleanUid } };
+        return { isAdmin: true, adminRecord: { ...matched, uid: cleanUid } };
       }
     }
 
     return {
       isAdmin: false,
       reason:
-        'Your signed-in Firebase account does not yet have role: "admin" in Firestore (users/{uid} or admins collection).',
+        'Admin access is restricted strictly to the Master Store Owner and active records in the Firestore admins collection.',
     };
   } catch (err) {
     return {
@@ -5061,20 +6011,15 @@ export async function claimMasterAdminFirestore(payload: {
     };
   }
 
+  // Strictly lock Master Admin claim exclusively to PRIMARY_STORE_OWNER_EMAIL
+  if (cleanEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return {
+      success: false,
+      message: `Master Admin setup is strictly locked to the store owner (${PRIMARY_STORE_OWNER_EMAIL}).`,
+    };
+  }
+
   try {
-    const existingSnap = await getDocs(collection(db, 'admins'));
-    const activeAdmins = existingSnap.docs
-      .map((d) => mapAdminDoc(d.id, d.data() as Record<string, unknown>))
-      .filter((a) => a.active);
-
-    if (activeAdmins.length > 0) {
-      return {
-        success: false,
-        message:
-          'A Master Admin already exists in Firestore. One-time Master Admin Claim is closed — please sign in with an authorized Admin account.',
-      };
-    }
-
     const nowIso = new Date().toISOString();
     const displayName =
       (payload.displayName || '').trim() || cleanEmail.split('@')[0] || 'Master Admin';
@@ -5085,16 +6030,21 @@ export async function claimMasterAdminFirestore(payload: {
       email: cleanEmail,
       name: displayName,
       role: 'admin',
+      permissionRole: 'full_admin',
       active: true,
-      addedBy: 'one-time-master-claim',
+      addedBy: 'master-owner-claim',
       created_at: nowIso,
       updatedAt: nowIso,
     };
 
-    await setDoc(doc(db, 'admins', cleanUid), {
-      ...masterRecord,
-      isMasterAdmin: true,
-    });
+    await setDoc(
+      doc(db, 'admins', cleanUid),
+      {
+        ...masterRecord,
+        isMasterAdmin: true,
+      },
+      { merge: true }
+    );
 
     await setDoc(
       doc(db, 'users', cleanUid),
@@ -5106,12 +6056,12 @@ export async function claimMasterAdminFirestore(payload: {
         updatedAt: nowIso,
       },
       { merge: true }
-    );
+    ).catch(() => {});
 
     return {
       success: true,
       adminRecord: masterRecord,
-      message: `Master Admin role granted to ${cleanEmail} and saved in Firestore.`,
+      message: `Master Admin role activated for ${cleanEmail} and synced in Firestore.`,
     };
   } catch (err) {
     return {
@@ -5133,20 +6083,28 @@ export function subscribeAdminStatusFirestore(
     return () => {};
   }
 
+  const isMasterEmail = cleanEmail === PRIMARY_STORE_OWNER_EMAIL;
   let adminDocActive = false;
   let adminDocRecord: AdminRecord | null = null;
-  let userDocIsAdmin = false;
-  let userDocRecord: AdminRecord | null = null;
   let emailDocActive = false;
   let emailDocRecord: AdminRecord | null = null;
 
   const emit = () => {
     if (adminDocActive && adminDocRecord) {
       onStatus(true, adminDocRecord);
-    } else if (userDocIsAdmin && userDocRecord) {
-      onStatus(true, userDocRecord);
     } else if (emailDocActive && emailDocRecord) {
       onStatus(true, emailDocRecord);
+    } else if (isMasterEmail) {
+      onStatus(true, {
+        uid: cleanUid,
+        docId: cleanUid,
+        email: cleanEmail,
+        name: 'Smart Basket Master Admin',
+        role: 'admin',
+        permissionRole: 'full_admin',
+        active: true,
+        created_at: new Date().toISOString(),
+      });
     } else {
       onStatus(false, null);
     }
@@ -5172,36 +6130,6 @@ export function subscribeAdminStatusFirestore(
     }
   );
 
-  const unsubUser = onSnapshot(
-    doc(db, 'users', cleanUid),
-    (snap) => {
-      if (snap.exists()) {
-        const data = snap.data() as Record<string, unknown>;
-        userDocIsAdmin = data.role === 'admin' && data.status !== 'blocked';
-        userDocRecord = userDocIsAdmin
-          ? {
-              uid: cleanUid,
-              docId: cleanUid,
-              email: cleanEmail || String(data.email || '').trim().toLowerCase(),
-              name: String(data.name || 'Smart Basket Admin'),
-              role: 'admin',
-              active: true,
-              created_at: String(data.created_at || new Date().toISOString()),
-            }
-          : null;
-      } else {
-        userDocIsAdmin = false;
-        userDocRecord = null;
-      }
-      emit();
-    },
-    () => {
-      userDocIsAdmin = false;
-      userDocRecord = null;
-      emit();
-    }
-  );
-
   let unsubEmail: () => void = () => {};
   if (cleanEmail) {
     const q = query(collection(db, 'admins'), where('email', '==', cleanEmail));
@@ -5223,9 +6151,10 @@ export function subscribeAdminStatusFirestore(
     );
   }
 
+  emit();
+
   return () => {
     unsubAdmin();
-    unsubUser();
     unsubEmail();
   };
 }
@@ -5485,6 +6414,10 @@ function mapStoreSettingsDoc(data: Record<string, unknown>): StoreSettings {
       typeof data.businessAddress === 'string' && data.businessAddress.trim()
         ? data.businessAddress.trim()
         : DEFAULT_STORE_SETTINGS.businessAddress,
+    defaultSellerCommissionPercent: sanitizeCommissionPercent(
+      data.defaultSellerCommissionPercent,
+      DEFAULT_SELLER_COMMISSION_PERCENT
+    ),
     updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
   };
 }
@@ -5515,17 +6448,30 @@ export function subscribeStoreSettingsFirestore(
 export async function saveStoreSettingsFirestore(
   settings: StoreSettings
 ): Promise<{ success: boolean; message: string; settings: StoreSettings }> {
+  const existing = getStoreSettingsLocal();
   const clean: StoreSettings = {
     storeName: settings.storeName.trim() || DEFAULT_STORE_SETTINGS.storeName,
     supportEmail: settings.supportEmail.trim() || DEFAULT_STORE_SETTINGS.supportEmail,
     supportPhone: settings.supportPhone.trim() || DEFAULT_STORE_SETTINGS.supportPhone,
     gstin: (settings.gstin || '').trim().toUpperCase(),
     businessAddress: settings.businessAddress.trim() || DEFAULT_STORE_SETTINGS.businessAddress,
+    defaultSellerCommissionPercent: sanitizeCommissionPercent(
+      settings.defaultSellerCommissionPercent ?? existing.defaultSellerCommissionPercent,
+      DEFAULT_SELLER_COMMISSION_PERCENT
+    ),
     updatedAt: new Date().toISOString(),
   };
   saveStoreSettingsLocal(clean);
   try {
     await setDoc(doc(db, 'settings', 'store'), clean, { merge: true });
+    logAdminActivityFirestore({
+      action: 'store_settings_updated',
+      category: 'settings',
+      targetId: 'settings/store',
+      summary: `Updated store settings for "${clean.storeName}" (Support: ${clean.supportEmail}, GSTIN: ${
+        clean.gstin || 'Not Set'
+      }).`,
+    }).catch(() => {});
     return {
       success: true,
       settings: clean,
@@ -5659,6 +6605,443 @@ export function subscribePaymentAuditLogsFirestore(
   );
 }
 
+// ==================== ADMIN ACTIVITY AUDIT LOGS (admin_logs) ====================
+
+const ADMIN_LOGS_CACHE_KEY = 'sb_admin_logs_cache_v1';
+
+function getAdminAuditLogsLocal(): AdminAuditLog[] {
+  try {
+    const raw = localStorage.getItem(ADMIN_LOGS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as AdminAuditLog[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAdminAuditLogsLocal(logs: AdminAuditLog[]): void {
+  try {
+    localStorage.setItem(ADMIN_LOGS_CACHE_KEY, JSON.stringify(logs.slice(0, 250)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function mapAdminAuditLogDoc(docId: string, data: Record<string, unknown>): AdminAuditLog {
+  const validCategories: AdminAuditCategory[] = [
+    'seller',
+    'payout',
+    'order',
+    'settings',
+    'promo',
+    'security',
+  ];
+  const rawCat = String(data.category || 'settings') as AdminAuditCategory;
+  const category: AdminAuditCategory = validCategories.includes(rawCat) ? rawCat : 'settings';
+  const ts =
+    typeof data.timestamp === 'string' && data.timestamp
+      ? data.timestamp
+      : typeof data.created_at === 'string' && data.created_at
+      ? data.created_at
+      : new Date().toISOString();
+
+  return {
+    id: String(data.id || docId),
+    docId,
+    action: String(data.action || 'store_settings_updated') as AdminAuditAction,
+    category,
+    adminEmail: String(data.adminEmail || PRIMARY_STORE_OWNER_EMAIL),
+    adminUid: typeof data.adminUid === 'string' ? data.adminUid : undefined,
+    summary: String(data.summary || 'Admin action recorded'),
+    targetId: typeof data.targetId === 'string' ? data.targetId : undefined,
+    timestamp: ts,
+  };
+}
+
+export async function logAdminActivityFirestore(input: {
+  action: AdminAuditAction;
+  category: AdminAuditCategory;
+  summary: string;
+  targetId?: string;
+  adminEmail?: string;
+}): Promise<{ success: boolean; log: AdminAuditLog }> {
+  const nowIso = new Date().toISOString();
+  const signedInEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  const resolvedEmail = (input.adminEmail || signedInEmail || PRIMARY_STORE_OWNER_EMAIL)
+    .trim()
+    .toLowerCase()
+    .slice(0, 200);
+  const cleanSummary = input.summary.trim().slice(0, 500) || 'Admin action recorded.';
+  const docId = `adm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  const log: AdminAuditLog = {
+    id: docId,
+    docId,
+    action: input.action,
+    category: input.category,
+    adminEmail: resolvedEmail,
+    adminUid: auth.currentUser?.uid || undefined,
+    summary: cleanSummary,
+    targetId: input.targetId ? String(input.targetId).slice(0, 128) : undefined,
+    timestamp: nowIso,
+  };
+
+  const cached = [log, ...getAdminAuditLogsLocal().filter((l) => l.id !== docId)].slice(0, 250);
+  saveAdminAuditLogsLocal(cached);
+
+  try {
+    const payload: Record<string, unknown> = {
+      id: log.id,
+      action: log.action,
+      category: log.category,
+      adminEmail: log.adminEmail,
+      summary: log.summary,
+      timestamp: log.timestamp,
+    };
+    if (log.adminUid) payload.adminUid = log.adminUid;
+    if (log.targetId) payload.targetId = log.targetId;
+    await setDoc(doc(db, 'admin_logs', docId), payload);
+    return { success: true, log };
+  } catch {
+    return { success: false, log };
+  }
+}
+
+export function subscribeAdminAuditLogsFirestore(
+  onData: (logs: AdminAuditLog[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const cached = getAdminAuditLogsLocal();
+  if (cached.length > 0) {
+    onData(cached);
+  }
+  return onSnapshot(
+    collection(db, 'admin_logs'),
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapAdminAuditLogDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+        .slice(0, 250);
+      saveAdminAuditLogsLocal(list);
+      onData(list);
+    },
+    (err) => {
+      const fallback = getAdminAuditLogsLocal();
+      if (fallback.length > 0) onData(fallback);
+      onError?.(getFirestoreErrorMessage(err));
+    }
+  );
+}
+
+// ==================== CUSTOMER PAYMENT LEDGER (payments/{paymentId}) ====================
+
+function mapPaymentLedgerDoc(docId: string, data: Record<string, unknown>): PaymentLedgerRecord {
+  const rawStatus = String(data.status || 'PAID').toUpperCase();
+  const status: PaymentLedgerStatus =
+    rawStatus === 'PAID' ||
+    rawStatus === 'VERIFIED' ||
+    rawStatus === 'FAILED' ||
+    rawStatus === 'CANCELLED' ||
+    rawStatus === 'COD' ||
+    rawStatus === 'REFUNDED'
+      ? (rawStatus as PaymentLedgerStatus)
+      : 'PAID';
+
+  const rawRefund = String(data.refundStatus || 'none').toLowerCase();
+  const refundStatus: PaymentRefundStatus =
+    rawRefund === 'none' ||
+    rawRefund === 'requested' ||
+    rawRefund === 'processing' ||
+    rawRefund === 'refunded' ||
+    rawRefund === 'rejected'
+      ? (rawRefund as PaymentRefundStatus)
+      : 'none';
+
+  return {
+    id: String(data.id || docId),
+    docId,
+    userId: String(data.userId || ''),
+    userEmail: typeof data.userEmail === 'string' ? data.userEmail : undefined,
+    orderId: typeof data.orderId === 'number' ? data.orderId : undefined,
+    orderDocId: typeof data.orderDocId === 'string' ? data.orderDocId : undefined,
+    razorpay_payment_id:
+      typeof data.razorpay_payment_id === 'string' && data.razorpay_payment_id.trim()
+        ? data.razorpay_payment_id.trim()
+        : undefined,
+    razorpay_order_id:
+      typeof data.razorpay_order_id === 'string' && data.razorpay_order_id.trim()
+        ? data.razorpay_order_id.trim()
+        : undefined,
+    razorpay_signature:
+      typeof data.razorpay_signature === 'string' && data.razorpay_signature.trim()
+        ? data.razorpay_signature.trim()
+        : undefined,
+    amount: Math.max(0, Number(data.amount || 0)),
+    currency: String(data.currency || 'INR'),
+    method: String(data.method || 'Razorpay'),
+    status,
+    verificationMode:
+      data.verificationMode === 'server_hmac' ||
+      data.verificationMode === 'direct_live_spark' ||
+      data.verificationMode === 'cod'
+        ? data.verificationMode
+        : undefined,
+    idempotencyKey:
+      typeof data.idempotencyKey === 'string' ? data.idempotencyKey : undefined,
+    failureReason:
+      typeof data.failureReason === 'string' ? data.failureReason : undefined,
+    refundStatus,
+    refundRequestedAt:
+      typeof data.refundRequestedAt === 'string' ? data.refundRequestedAt : undefined,
+    refundReason:
+      typeof data.refundReason === 'string' ? data.refundReason : undefined,
+    refundedAt:
+      typeof data.refundedAt === 'string' ? data.refundedAt : undefined,
+    razorpay_refund_id:
+      typeof data.razorpay_refund_id === 'string' ? data.razorpay_refund_id : undefined,
+    timestamp:
+      typeof data.timestamp === 'string'
+        ? data.timestamp
+        : typeof data.createdAt === 'string'
+        ? data.createdAt
+        : new Date().toISOString(),
+    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+  };
+}
+
+export async function recordPaymentLedgerFirestore(input: {
+  paymentId?: string;
+  userId: string;
+  userEmail?: string;
+  orderId?: number;
+  orderDocId?: string;
+  razorpay_payment_id?: string;
+  razorpay_order_id?: string;
+  razorpay_signature?: string;
+  amount: number;
+  currency?: string;
+  method: string;
+  status: PaymentLedgerStatus;
+  verificationMode?: 'server_hmac' | 'direct_live_spark' | 'cod';
+  idempotencyKey?: string;
+  failureReason?: string;
+  refundStatus?: PaymentRefundStatus;
+  timestamp?: string;
+}): Promise<{ success: boolean; record: PaymentLedgerRecord }> {
+  const nowIso = input.timestamp || new Date().toISOString();
+  const resolvedUid = auth.currentUser?.uid || input.userId;
+  const rawDocId =
+    (input.paymentId || '').trim() ||
+    (input.razorpay_payment_id || '').trim() ||
+    `pay_${input.status.toLowerCase()}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const docId = rawDocId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+
+  const record: PaymentLedgerRecord = {
+    id: docId,
+    docId,
+    userId: resolvedUid,
+    userEmail: input.userEmail?.trim().toLowerCase(),
+    orderId: input.orderId,
+    orderDocId: input.orderDocId,
+    razorpay_payment_id: input.razorpay_payment_id?.trim() || undefined,
+    razorpay_order_id: input.razorpay_order_id?.trim() || undefined,
+    razorpay_signature: input.razorpay_signature?.trim() || undefined,
+    amount: Math.max(0, Number(input.amount) || 0),
+    currency: input.currency || 'INR',
+    method: input.method || 'Razorpay',
+    status: input.status,
+    verificationMode: input.verificationMode,
+    idempotencyKey: input.idempotencyKey,
+    failureReason: input.failureReason,
+    refundStatus: input.refundStatus || 'none',
+    timestamp: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    const cleanDoc: Record<string, unknown> = {
+      id: record.id,
+      userId: record.userId,
+      amount: record.amount,
+      currency: record.currency,
+      method: record.method,
+      status: record.status,
+      refundStatus: record.refundStatus || 'none',
+      timestamp: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    if (record.userEmail) cleanDoc.userEmail = record.userEmail;
+    if (record.orderId !== undefined) cleanDoc.orderId = record.orderId;
+    if (record.orderDocId) cleanDoc.orderDocId = record.orderDocId;
+    if (record.razorpay_payment_id) cleanDoc.razorpay_payment_id = record.razorpay_payment_id;
+    if (record.razorpay_order_id) cleanDoc.razorpay_order_id = record.razorpay_order_id;
+    if (record.razorpay_signature) cleanDoc.razorpay_signature = record.razorpay_signature;
+    if (record.verificationMode) cleanDoc.verificationMode = record.verificationMode;
+    if (record.idempotencyKey) cleanDoc.idempotencyKey = record.idempotencyKey;
+    if (record.failureReason) cleanDoc.failureReason = record.failureReason;
+
+    await setDoc(doc(db, 'payments', docId), cleanDoc);
+    return { success: true, record };
+  } catch {
+    return { success: false, record };
+  }
+}
+
+export function subscribeUserPaymentsFirestore(
+  userId: string,
+  onData: (payments: PaymentLedgerRecord[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const cleanUid = (userId || '').trim();
+  if (!cleanUid) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(collection(db, 'payments'), where('userId', '==', cleanUid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapPaymentLedgerDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      onData(list);
+    },
+    (err) => {
+      onError?.(getFirestoreErrorMessage(err));
+    }
+  );
+}
+
+export async function requestPaymentRefundFirestore(input: {
+  user: User;
+  order: Order;
+  payment?: PaymentLedgerRecord;
+  reason: string;
+}): Promise<{ success: boolean; message: string }> {
+  const { user, order, payment } = input;
+  if (!isOnlinePaidOrder(order)) {
+    return {
+      success: false,
+      message: 'Refund requests apply only to prepaid online Razorpay orders.',
+    };
+  }
+  if (
+    order.status !== 'Cancelled' &&
+    order.status !== 'Return Requested' &&
+    order.status !== 'Return Approved'
+  ) {
+    return {
+      success: false,
+      message: 'Order must be Cancelled or have an active Return Request before requesting a prepaid refund.',
+    };
+  }
+  if (
+    order.refundStatus === 'requested' ||
+    order.refundStatus === 'processing' ||
+    order.refundStatus === 'refunded' ||
+    payment?.refundStatus === 'requested' ||
+    payment?.refundStatus === 'processing' ||
+    payment?.refundStatus === 'refunded'
+  ) {
+    return {
+      success: false,
+      message: 'A refund request is already active or completed for this order.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const cleanReason =
+    input.reason.trim().slice(0, 300) ||
+    `Refund requested for ${order.status} prepaid order #${order.id}`;
+  const uid = auth.currentUser?.uid || user.uid || String(user.id);
+  const rzpPaymentId = (
+    payment?.razorpay_payment_id ||
+    order.razorpay_payment_id ||
+    order.razorpayPaymentId ||
+    ''
+  ).trim();
+
+  try {
+    // 1. Update orders/{orderDocId} with allowlisted refund-request fields
+    if (order.docId) {
+      await updateDoc(doc(db, 'orders', order.docId), {
+        refundStatus: 'requested',
+        refundRequestedAt: nowIso,
+        refundReason: cleanReason,
+        updatedAt: nowIso,
+      });
+    }
+
+    // 2. Update payments/{paymentId} if it exists, or create ledger record for legacy prepaid orders
+    const targetPaymentDocId = (payment?.docId || payment?.id || rzpPaymentId || '').trim();
+    if (targetPaymentDocId) {
+      if (payment?.docId) {
+        await updateDoc(doc(db, 'payments', targetPaymentDocId), {
+          refundStatus: 'requested',
+          refundRequestedAt: nowIso,
+          refundReason: cleanReason,
+          updatedAt: nowIso,
+        }).catch(() => {});
+      } else {
+        await setDoc(doc(db, 'payments', targetPaymentDocId), {
+          id: targetPaymentDocId,
+          userId: uid,
+          userEmail: (user.email || order.email || '').trim().toLowerCase(),
+          orderId: order.id,
+          ...(order.docId ? { orderDocId: order.docId } : {}),
+          ...(rzpPaymentId ? { razorpay_payment_id: rzpPaymentId } : {}),
+          ...(order.razorpay_order_id || order.razorpayOrderId
+            ? { razorpay_order_id: order.razorpay_order_id || order.razorpayOrderId }
+            : {}),
+          amount: Number(order.total_amount ?? order.total ?? 0),
+          currency: 'INR',
+          method: order.paymentMethod || 'Razorpay Online',
+          status: 'PAID',
+          refundStatus: 'requested',
+          refundRequestedAt: nowIso,
+          refundReason: cleanReason,
+          timestamp: order.created_at || nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        }).catch(() => {});
+      }
+    }
+
+    // 3. Open linked Support Ticket for Admin Refund Processing
+    await submitSupportTicketFirestore({
+      user,
+      order,
+      category: 'Refund / Payment Issue',
+      subject: `Prepaid Refund Request — Order #${order.id}`,
+      message: `Customer requested a Razorpay refund of ₹${Number(
+        order.total_amount ?? order.total ?? 0
+      ).toLocaleString('en-IN')} for Order #${order.id} (Status: ${order.status}). Payment ID: ${
+        rzpPaymentId || 'N/A'
+      }. Reason: ${cleanReason}`,
+    }).catch(() => {});
+
+    // 4. Notify Customer
+    await createNotificationFirestore({
+      userId: uid,
+      type: 'order_update',
+      title: `Refund Requested — Order #${order.id}`,
+      body: `Your prepaid refund request for ₹${Number(
+        order.total_amount ?? order.total ?? 0
+      ).toLocaleString('en-IN')} has been logged. Refunds settle to your original payment source in 5–7 business days.`,
+      orderId: order.id,
+    }).catch(() => {});
+
+    return {
+      success: true,
+      message: `Refund request submitted for Order #${order.id}. Our finance team will process it to your original Razorpay payment source within 5–7 business days.`,
+    };
+  } catch (err) {
+    return { success: false, message: getFirestoreErrorMessage(err) };
+  }
+}
+
 // ==================== NOTIFICATIONS (notifications) ====================
 
 function mapNotificationDoc(id: string, data: Record<string, unknown>): AppNotification {
@@ -5668,6 +7051,8 @@ function mapNotificationDoc(id: string, data: Record<string, unknown>): AppNotif
     'out_for_delivery',
     'delivered',
     'order_update',
+    'low_stock',
+    'seller_status',
     'promo',
     'security',
     'chat',
@@ -5772,6 +7157,13 @@ export async function sendBroadcastNotificationFirestore(input: {
   body: string;
   type?: AppNotificationType;
 }): Promise<{ success: boolean; message: string; notification?: AppNotification }> {
+  const signedInEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (signedInEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return {
+      success: false,
+      message: `Only Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can send app-wide broadcast notifications.`,
+    };
+  }
   if (!input.title.trim() || !input.body.trim()) {
     return { success: false, message: 'Title and message are required to send a broadcast.' };
   }
@@ -5781,6 +7173,14 @@ export async function sendBroadcastNotificationFirestore(input: {
     body: input.body.trim(),
     type: input.type || 'promo',
   });
+  if (res.success) {
+    logAdminActivityFirestore({
+      action: 'broadcast_sent',
+      category: 'promo',
+      targetId: res.notification?.docId || 'broadcast',
+      summary: `Sent app-wide broadcast notification: "${input.title.trim()}".`,
+    }).catch(() => {});
+  }
   return {
     success: res.success,
     message: res.success
@@ -5792,6 +7192,10 @@ export async function sendBroadcastNotificationFirestore(input: {
 
 export async function deleteNotificationFirestore(docId: string): Promise<{ success: boolean }> {
   if (!docId) return { success: false };
+  const signedInEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (signedInEmail !== PRIMARY_STORE_OWNER_EMAIL) {
+    return { success: false };
+  }
   try {
     await deleteDoc(doc(db, 'notifications', docId));
     return { success: true };
@@ -5991,7 +7395,8 @@ function mapSecuritySettingsDoc(data?: Record<string, unknown> | null): Security
     : [];
   return {
     blockedPincodes: Array.from(new Set(blockedPincodes)),
-    requireAdmin2FA: data.requireAdmin2FA !== false,
+    // Never force extra 2FA lockouts on Google Sign-In Admin Portal access
+    requireAdmin2FA: false,
     requireSellerPayout2FA: data.requireSellerPayout2FA !== false,
     updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
   };
@@ -6020,12 +7425,20 @@ export async function saveSecuritySettingsFirestore(
           .filter((p) => p.length === 6)
       )
     ),
-    requireAdmin2FA: settings.requireAdmin2FA !== false,
+    requireAdmin2FA: false,
     requireSellerPayout2FA: settings.requireSellerPayout2FA !== false,
     updatedAt: new Date().toISOString(),
   };
   try {
     await setDoc(doc(db, 'settings', 'security'), clean, { merge: true });
+    logAdminActivityFirestore({
+      action: 'security_updated',
+      category: 'security',
+      targetId: 'settings/security',
+      summary: `Updated security rules (${clean.blockedPincodes.length} blocked pincodes, Seller Payout 2FA ${
+        clean.requireSellerPayout2FA ? 'enabled' : 'disabled'
+      }).`,
+    }).catch(() => {});
     return { success: true, message: 'Security & fraud protection settings saved.', settings: clean };
   } catch (err) {
     return { success: false, message: getFirestoreErrorMessage(err), settings: clean };
@@ -6057,6 +7470,14 @@ export async function updateOrderFraudReviewFirestore(
     await updateDoc(doc(db, 'orders', order.docId), patch);
     if (decision === 'blocked') {
       await restoreOrderStockFirestore(order).catch(() => {});
+      logAdminActivityFirestore({
+        action: 'order_cancelled',
+        category: 'order',
+        targetId: String(order.id),
+        summary: `Order #${order.id} (${order.name}, ₹${order.total_amount}) cancelled & blocked via Fraud Protection${
+          cleanNote ? ` — ${cleanNote}` : ''
+        }.`,
+      }).catch(() => {});
     }
     return {
       success: true,
@@ -6145,11 +7566,11 @@ function mapWalletTransactionDoc(
 
 export async function ensureUserReferralCodeFirestore(user: User): Promise<string> {
   const uid = (user.uid || '').trim();
-  const code = (user.referralCode || generateUserReferralCode(user)).trim().toUpperCase();
-  if (!uid) return code;
+  const code = normalizeReferralCode(user.referralCode || generateUserReferralCode(user));
+  if (!uid || !code) return code || generateUserReferralCode(user);
   try {
     const nowIso = new Date().toISOString();
-    if (!user.referralCode) {
+    if (!user.referralCode || user.referralCode !== code) {
       await setDoc(
         doc(db, 'users', uid),
         { referralCode: code, updatedAt: nowIso },
@@ -6287,104 +7708,250 @@ export async function awardOrderSmartCoinsFirestore(
       created_at: nowIso,
     });
 
+    // Trigger pending referral Smart Coins reward on the friend's first delivered order
+    await creditReferralRewardOnFirstDeliveredOrderFirestore(order).catch(() => {});
+
     return { success: true, coinsAwarded: coins };
   } catch {
     return { success: false, coinsAwarded: 0 };
   }
 }
 
-export async function applyReferralCodeFirestore(
-  currentUser: User,
-  rawCode: string
-): Promise<{ success: boolean; message: string; bonusCoins?: number }> {
-  const uid = (currentUser.uid || '').trim();
-  const cleanCode = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!uid) {
-    return { success: false, message: 'Please sign in to apply a referral code.' };
-  }
-  if (!cleanCode || cleanCode.length < 4) {
-    return { success: false, message: 'Please enter a valid Smart Basket referral code.' };
-  }
-  const ownCode = (currentUser.referralCode || generateUserReferralCode(currentUser)).toUpperCase();
-  if (cleanCode === ownCode) {
-    return { success: false, message: 'You cannot apply your own referral code.' };
-  }
-  if (currentUser.referredBy) {
-    return {
-      success: false,
-      message: `Referral code ${currentUser.referredBy} has already been applied to your account.`,
-    };
+/**
+ * Credits Smart Coins to both the referred friend and the referrer when the friend's
+ * FIRST order is marked Delivered. Idempotent via user.referralRewardCredited + deterministic tx IDs.
+ */
+export async function creditReferralRewardOnFirstDeliveredOrderFirestore(
+  order: Order
+): Promise<{ success: boolean; credited: boolean; bonusCoins: number }> {
+  const friendUid = (order.userId || '').trim();
+  if (!friendUid) {
+    return { success: false, credited: false, bonusCoins: 0 };
   }
 
   try {
-    const codeSnap = await getDoc(doc(db, 'referral_codes', cleanCode));
-    if (!codeSnap.exists()) {
-      return {
-        success: false,
-        message: 'Referral code not found. Please check the code with your friend.',
-      };
+    const friendRef = doc(db, 'users', friendUid);
+    const friendSnap = await getDoc(friendRef);
+    if (!friendSnap.exists()) {
+      return { success: false, credited: false, bonusCoins: 0 };
     }
-    const refData = codeSnap.data() as Record<string, unknown>;
-    const referrerUid = String(refData.userId || '').trim();
-    const referrerName = String(refData.ownerName || 'Friend').trim();
-    if (!referrerUid || referrerUid === uid) {
-      return { success: false, message: 'You cannot apply your own referral code.' };
+    const friendData = friendSnap.data() as Record<string, unknown>;
+    const rawReferredBy = typeof friendData.referredBy === 'string' ? friendData.referredBy.trim() : '';
+    if (!rawReferredBy) {
+      return { success: true, credited: false, bonusCoins: 0 };
     }
 
-    const bonusCoins = 50;
+    // Legacy accounts that already got instant rewards won't have referralRewardCredited === false
+    if (friendData.referralRewardCredited === true) {
+      return { success: true, credited: false, bonusCoins: 0 };
+    }
+
+    const referralCode = normalizeReferralCode(rawReferredBy);
+    let referrerUid =
+      typeof friendData.referredByUid === 'string' ? friendData.referredByUid.trim() : '';
+    let referrerName =
+      typeof friendData.referredByName === 'string' && friendData.referredByName.trim()
+        ? friendData.referredByName.trim()
+        : 'Friend';
+
+    if (!referrerUid) {
+      const codeSnap = await getDoc(doc(db, 'referral_codes', referralCode));
+      if (codeSnap.exists()) {
+        const refData = codeSnap.data() as Record<string, unknown>;
+        referrerUid = String(refData.userId || '').trim();
+        if (typeof refData.ownerName === 'string' && refData.ownerName.trim()) {
+          referrerName = refData.ownerName.trim();
+        }
+      }
+    }
+
+    if (!referrerUid || referrerUid === friendUid) {
+      return { success: false, credited: false, bonusCoins: 0 };
+    }
+
+    const bonusCoins = REFERRAL_BONUS_COINS;
     const nowIso = new Date().toISOString();
+    const friendName = String(friendData.name || order.name || 'Your friend').trim();
 
+    // Mark friend's referral reward credited & add Smart Coins
     await setDoc(
-      doc(db, 'users', uid),
+      friendRef,
       {
-        referredBy: cleanCode,
+        referralRewardCredited: true,
+        referralRewardOrderId: order.id,
+        referralRewardedAt: nowIso,
         smartCoinsBalance: increment(bonusCoins),
         updatedAt: nowIso,
       },
       { merge: true }
     );
 
-    const claimTxRef = doc(collection(db, 'wallet_transactions'));
-    await setDoc(claimTxRef, {
-      id: claimTxRef.id,
-      userId: uid,
-      type: 'referral_bonus',
-      coins: bonusCoins,
-      description: `Referral welcome bonus using ${referrerName}'s code (${cleanCode})`,
-      created_at: nowIso,
-    });
+    const friendTxId = `ref_friend_${friendUid}`;
+    await setDoc(
+      doc(db, 'wallet_transactions', friendTxId),
+      {
+        id: friendTxId,
+        userId: friendUid,
+        type: 'referral_bonus',
+        coins: bonusCoins,
+        orderId: order.id,
+        description: `First delivered order referral bonus (${referralCode})`,
+        created_at: nowIso,
+      },
+      { merge: true }
+    ).catch(() => {});
 
-    // Credit referrer bonus
-    setDoc(
+    createNotificationFirestore({
+      userId: friendUid,
+      type: 'promo',
+      title: `+${bonusCoins} Smart Coins Referral Reward Unlocked!`,
+      body: `Your first order #${order.id} was delivered! +${bonusCoins} Smart Coins from ${referrerName}'s code (${referralCode}) are now in your wallet.`,
+      orderId: order.id,
+    }).catch(() => {});
+
+    // Credit referrer's wallet + stats
+    await setDoc(
       doc(db, 'users', referrerUid),
       {
         smartCoinsBalance: increment(bonusCoins),
+        referralCount: increment(1),
+        referralCoinsEarned: increment(bonusCoins),
         updatedAt: nowIso,
       },
       { merge: true }
     ).catch(() => {});
 
-    const refTxRef = doc(collection(db, 'wallet_transactions'));
-    setDoc(refTxRef, {
-      id: refTxRef.id,
-      userId: referrerUid,
-      type: 'referral_bonus',
-      coins: bonusCoins,
-      description: `Referral bonus — ${currentUser.name} joined using your code (${cleanCode})`,
-      created_at: nowIso,
-    }).catch(() => {});
+    const referrerTxId = `ref_referrer_${friendUid}`;
+    await setDoc(
+      doc(db, 'wallet_transactions', referrerTxId),
+      {
+        id: referrerTxId,
+        userId: referrerUid,
+        type: 'referral_bonus',
+        coins: bonusCoins,
+        orderId: order.id,
+        description: `Referral reward — ${friendName}'s first order #${order.id} delivered (${referralCode})`,
+        created_at: nowIso,
+      },
+      { merge: true }
+    ).catch(() => {});
 
     createNotificationFirestore({
       userId: referrerUid,
       type: 'promo',
       title: `+${bonusCoins} Smart Coins Referral Bonus!`,
-      body: `${currentUser.name} applied your referral code ${cleanCode}. You earned ${bonusCoins} Smart Coins!`,
+      body: `${friendName}'s first order (#${order.id}) was delivered using your code ${referralCode}. You earned ${bonusCoins} Smart Coins!`,
+      orderId: order.id,
+    }).catch(() => {});
+
+    return { success: true, credited: true, bonusCoins };
+  } catch {
+    return { success: false, credited: false, bonusCoins: 0 };
+  }
+}
+
+/**
+ * Fallback claimer run from the signed-in friend's session if a non-admin rider delivered
+ * their first order and could not update the customer's /users doc directly.
+ */
+export async function claimPendingReferralRewardForUserFirestore(
+  currentUser: User,
+  firstDeliveredOrder: Order
+): Promise<{ success: boolean; credited: boolean; bonusCoins: number }> {
+  const uid = (currentUser.uid || '').trim();
+  if (!uid || !currentUser.referredBy || currentUser.referralRewardCredited === true) {
+    return { success: true, credited: false, bonusCoins: 0 };
+  }
+  return creditReferralRewardOnFirstDeliveredOrderFirestore({
+    ...firstDeliveredOrder,
+    userId: uid,
+    name: firstDeliveredOrder.name || currentUser.name,
+  });
+}
+
+export async function applyReferralCodeFirestore(
+  currentUser: User,
+  rawCode: string,
+  deliveredOrdersCount = 0
+): Promise<{ success: boolean; message: string; bonusCoins?: number }> {
+  const uid = (currentUser.uid || '').trim();
+  const cleanCode = normalizeReferralCode(rawCode);
+  if (!uid) {
+    return { success: false, message: 'Please sign in to apply a referral code.' };
+  }
+  if (!cleanCode || cleanCode.length < 6) {
+    return {
+      success: false,
+      message: 'Please enter a valid Smart Basket referral code (e.g. SB-RAJ1029).',
+    };
+  }
+  const ownCode = normalizeReferralCode(
+    currentUser.referralCode || generateUserReferralCode(currentUser)
+  );
+  if (cleanCode === ownCode) {
+    return { success: false, message: 'You cannot apply your own referral code.' };
+  }
+  if (currentUser.referredBy) {
+    return {
+      success: false,
+      message: `Referral code ${currentUser.referredBy} is already linked to your account.`,
+    };
+  }
+  if (deliveredOrdersCount > 0) {
+    return {
+      success: false,
+      message:
+        'Referral codes can only be applied before your first delivered order. Share your own SB- code to earn Smart Coins!',
+    };
+  }
+
+  try {
+    let codeSnap = await getDoc(doc(db, 'referral_codes', cleanCode));
+    if (!codeSnap.exists()) {
+      // Backwards compatibility for legacy non-hyphenated codes (SBXXXX)
+      const legacyKey = cleanCode.replace(/-/g, '');
+      codeSnap = await getDoc(doc(db, 'referral_codes', legacyKey));
+    }
+    if (!codeSnap.exists()) {
+      return {
+        success: false,
+        message: 'Referral code not found. Please double-check the SB- code with your friend.',
+      };
+    }
+    const refData = codeSnap.data() as Record<string, unknown>;
+    const referrerUid = String(refData.userId || '').trim();
+    const referrerName = String(refData.ownerName || 'Friend').trim();
+    const canonicalCode = normalizeReferralCode(String(refData.code || cleanCode));
+    if (!referrerUid || referrerUid === uid) {
+      return { success: false, message: 'You cannot apply your own referral code.' };
+    }
+
+    const bonusCoins = REFERRAL_BONUS_COINS;
+    const nowIso = new Date().toISOString();
+
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        referredBy: canonicalCode,
+        referredByUid: referrerUid,
+        referredByName: referrerName,
+        referralRewardCredited: false,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    createNotificationFirestore({
+      userId: referrerUid,
+      type: 'promo',
+      title: `Friend Joined With ${canonicalCode}!`,
+      body: `${currentUser.name} linked your referral code ${canonicalCode}. You'll both earn +${bonusCoins} Smart Coins as soon as their first order is delivered!`,
     }).catch(() => {});
 
     return {
       success: true,
       bonusCoins,
-      message: `Applied ${cleanCode}! +${bonusCoins} Smart Coins credited to your wallet and ${referrerName}'s wallet.`,
+      message: `Code ${canonicalCode} linked! +${bonusCoins} Smart Coins will be credited to both you and ${referrerName} once your first order is delivered.`,
     };
   } catch (err) {
     return { success: false, message: getFirestoreErrorMessage(err) };

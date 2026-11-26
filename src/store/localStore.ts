@@ -14,6 +14,7 @@ import {
   Category,
   DEFAULT_DELIVERY_SETTINGS,
   DEFAULT_RIDER_PER_ORDER_PAYOUT,
+  DEFAULT_SELLER_COMMISSION_PERCENT,
   DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
   DeliverySettings,
@@ -39,6 +40,7 @@ import {
   isOnlinePaidOrder,
   normalizeProductVariants,
   normalizeSellerStatus,
+  sanitizeCommissionPercent,
 } from '../types';
 import {
   isValidAadhaarVerhoeff,
@@ -758,6 +760,8 @@ export function updateOrderStatusLocal(
   if (!ord) return { success: false, message: 'Order not found.' };
   const nowIso = new Date().toISOString();
   ord.status = status;
+  if (status === 'Confirmed' && !ord.confirmedAt) ord.confirmedAt = nowIso;
+  if (status === 'Processing' && !ord.processingAt) ord.processingAt = nowIso;
   if (status === 'Packed' && !ord.packedAt) ord.packedAt = nowIso;
   if ((status === 'Shipped' || status === 'Dispatched') && !ord.shippedAt) ord.shippedAt = nowIso;
   if (status === 'Out for Delivery' && !ord.deliveryOutForDeliveryAt) ord.deliveryOutForDeliveryAt = nowIso;
@@ -787,6 +791,8 @@ export function updateOrderTrackingLocal(
   if (!ord) return { success: false, message: 'Order not found locally.' };
   const nowIso = new Date().toISOString();
   ord.status = payload.status;
+  if (payload.status === 'Confirmed' && !ord.confirmedAt) ord.confirmedAt = nowIso;
+  if (payload.status === 'Processing' && !ord.processingAt) ord.processingAt = nowIso;
   if (payload.status === 'Packed' && !ord.packedAt) ord.packedAt = nowIso;
   if ((payload.status === 'Shipped' || payload.status === 'Dispatched') && !ord.shippedAt) ord.shippedAt = nowIso;
   if (payload.status === 'Out for Delivery' && !ord.deliveryOutForDeliveryAt) ord.deliveryOutForDeliveryAt = nowIso;
@@ -919,7 +925,8 @@ export function cacheSellersLocal(sellers: SellerProfile[]): void {
 
 export function updateSellerStatusLocal(
   sellerIdentifier: string,
-  status: 'approved' | 'pending' | 'blocked'
+  status: 'approved' | 'pending' | 'rejected' | 'suspended',
+  rejectionReason?: string
 ): { success: boolean; message: string; seller?: SellerProfile } {
   const cleanId = sellerIdentifier.trim().toLowerCase();
   const sellers = getStoredSellersLocal();
@@ -933,7 +940,16 @@ export function updateSellerStatusLocal(
   if (idx === -1) {
     return { success: false, message: 'Seller not found.' };
   }
-  sellers[idx] = { ...sellers[idx], status };
+  sellers[idx] = {
+    ...sellers[idx],
+    status,
+    rejectionReason:
+      status === 'rejected'
+        ? (rejectionReason ?? sellers[idx].rejectionReason ?? '').trim() || undefined
+        : status === 'approved'
+        ? undefined
+        : sellers[idx].rejectionReason,
+  };
   writeJSON(KEYS.sellers, sellers);
 
   const cur = getStoredCurrentSeller();
@@ -1084,17 +1100,21 @@ export function getStoreBannerLocal(): StoreBannerSettings | null {
   const title = typeof stored.title === 'string' ? stored.title.trim() : '';
   const subtitle = typeof stored.subtitle === 'string' ? stored.subtitle.trim() : '';
   const imageUrl = typeof stored.imageUrl === 'string' ? stored.imageUrl.trim() : '';
-  if (!title && !imageUrl) return null;
+  const hasArray = Array.isArray(stored.banners) && stored.banners.length > 0;
+  if (!title && !imageUrl && !hasArray) return null;
   return {
     title,
     subtitle: subtitle || undefined,
     imageUrl,
+    active: stored.active !== false,
+    banners: Array.isArray(stored.banners) ? stored.banners : undefined,
     updatedAt: typeof stored.updatedAt === 'string' ? stored.updatedAt : undefined,
   };
 }
 
 export function saveStoreBannerLocal(banner: StoreBannerSettings | null): void {
-  if (!banner || (!banner.title.trim() && !banner.imageUrl.trim())) {
+  const hasBanners = Boolean(banner && Array.isArray(banner.banners) && banner.banners.length > 0);
+  if (!banner || (!banner.title.trim() && !banner.imageUrl.trim() && !hasBanners)) {
     try {
       window.localStorage.removeItem(KEYS.storeBanner);
     } catch {
@@ -1146,9 +1166,13 @@ export function saveSellerProfileLocal(payload: {
   ownerName: string;
   phone: string;
   gstOrPan?: string;
+  idProofPhoto?: string;
+  idProofLabel?: string;
+  rejectionReason?: string;
   pickupAddress: string;
   pickupPincode?: string;
   payoutAccount?: string;
+  commissionPercent?: number | null;
   totalPaidOut?: number;
   pendingPayoutAmount?: number;
   payoutStatus?: SellerProfile['payoutStatus'];
@@ -1196,9 +1220,25 @@ export function saveSellerProfileLocal(payload: {
           ownerName: cleanOwner,
           phone: cleanPhone,
           gstOrPan: payload.gstOrPan !== undefined ? payload.gstOrPan.trim() : sellers[existingIdx].gstOrPan || '',
+          idProofPhoto:
+            payload.idProofPhoto !== undefined
+              ? payload.idProofPhoto || undefined
+              : sellers[existingIdx].idProofPhoto,
+          idProofLabel:
+            payload.idProofLabel !== undefined
+              ? payload.idProofLabel.trim() || undefined
+              : sellers[existingIdx].idProofLabel,
+          rejectionReason:
+            payload.rejectionReason !== undefined
+              ? payload.rejectionReason.trim() || undefined
+              : sellers[existingIdx].rejectionReason,
           pickupAddress: cleanAddress,
           pickupPincode: cleanPincode || sellers[existingIdx].pickupPincode || '',
           payoutAccount: cleanPayoutAccount || sellers[existingIdx].payoutAccount || '',
+          commissionPercent:
+            payload.commissionPercent !== undefined
+              ? payload.commissionPercent
+              : sellers[existingIdx].commissionPercent ?? null,
           totalPaidOut: payload.totalPaidOut ?? sellers[existingIdx].totalPaidOut ?? 0,
           pendingPayoutAmount: payload.pendingPayoutAmount ?? sellers[existingIdx].pendingPayoutAmount ?? 0,
           payoutStatus: payload.payoutStatus ?? sellers[existingIdx].payoutStatus ?? 'none',
@@ -1218,9 +1258,13 @@ export function saveSellerProfileLocal(payload: {
           ownerName: cleanOwner,
           phone: cleanPhone,
           gstOrPan: payload.gstOrPan?.trim() || '',
+          idProofPhoto: payload.idProofPhoto || undefined,
+          idProofLabel: payload.idProofLabel?.trim() || undefined,
+          rejectionReason: payload.rejectionReason?.trim() || undefined,
           pickupAddress: cleanAddress,
           pickupPincode: cleanPincode,
           payoutAccount: cleanPayoutAccount,
+          commissionPercent: payload.commissionPercent ?? null,
           totalPaidOut: payload.totalPaidOut ?? 0,
           pendingPayoutAmount: payload.pendingPayoutAmount ?? 0,
           payoutStatus: payload.payoutStatus ?? 'none',
@@ -1475,6 +1519,133 @@ export function markSellerPayoutPaidLocal(
     seller: sellers[idx],
     paidAmount,
     utrNumber: cleanUtr || undefined,
+  };
+}
+
+export function updateSellerCommissionLocal(
+  sellerIdentifier: string,
+  commissionPercent: number | null
+): { success: boolean; seller?: SellerProfile } {
+  const cleanId = sellerIdentifier.trim().toLowerCase();
+  const sellers = getStoredSellersLocal();
+  const idx = sellers.findIndex(
+    (s) =>
+      s.id.toLowerCase() === cleanId ||
+      (s.uid && s.uid.toLowerCase() === cleanId) ||
+      (s.docId && s.docId.toLowerCase() === cleanId) ||
+      s.email.trim().toLowerCase() === cleanId
+  );
+  if (idx === -1) return { success: false };
+
+  const cleanPct =
+    commissionPercent === null ? null : sanitizeCommissionPercent(commissionPercent, 0);
+
+  sellers[idx] = {
+    ...sellers[idx],
+    commissionPercent: cleanPct,
+  };
+  writeJSON(KEYS.sellers, sellers);
+
+  const cur = getStoredCurrentSeller();
+  if (
+    cur &&
+    (cur.id.toLowerCase() === cleanId ||
+      (cur.uid && cur.uid.toLowerCase() === cleanId) ||
+      cur.email.trim().toLowerCase() === cleanId)
+  ) {
+    setStoredCurrentSeller(sellers[idx]);
+  }
+  return { success: true, seller: sellers[idx] };
+}
+
+export function rejectSellerPayoutLocal(
+  sellerIdentifier: string,
+  requestId: string,
+  amount: number,
+  options?: { rejectionReason?: string; rejectedBy?: string }
+): { success: boolean; message: string; seller?: SellerProfile } {
+  const cleanId = sellerIdentifier.trim().toLowerCase();
+  const cleanReason =
+    (options?.rejectionReason || '').trim() || 'Payout details require verification.';
+  const sellers = getStoredSellersLocal();
+  const idx = sellers.findIndex(
+    (s) =>
+      s.id.toLowerCase() === cleanId ||
+      (s.uid && s.uid.toLowerCase() === cleanId) ||
+      (s.docId && s.docId.toLowerCase() === cleanId) ||
+      s.email.trim().toLowerCase() === cleanId
+  );
+  if (idx === -1) {
+    return { success: false, message: 'Seller profile not found.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const rejectAmt = Math.max(0, Math.round(Number(amount || 0) * 100) / 100);
+  const currentPending = Math.max(0, Math.round(Number(sellers[idx].pendingPayoutAmount || 0) * 100) / 100);
+  const remainingPending = Math.max(0, Math.round((currentPending - rejectAmt) * 100) / 100);
+  const existingHistory = Array.isArray(sellers[idx].payoutHistory) ? sellers[idx].payoutHistory! : [];
+  const hasTarget = existingHistory.some((h) => h.id === requestId);
+
+  const updatedHistory: SellerPayoutRecord[] = hasTarget
+    ? existingHistory.map((h) =>
+        h.id === requestId
+          ? {
+              ...h,
+              status: 'rejected' as const,
+              rejectedAt: nowIso,
+              rejectionReason: cleanReason,
+            }
+          : h
+      )
+    : [
+        {
+          id: requestId,
+          amount: rejectAmt,
+          payoutAccount: sellers[idx].payoutAccount || 'Registered UPI/Bank',
+          status: 'rejected' as const,
+          requestedAt: nowIso,
+          rejectedAt: nowIso,
+          rejectionReason: cleanReason,
+        },
+        ...existingHistory,
+      ].slice(0, 25);
+
+  sellers[idx] = {
+    ...sellers[idx],
+    pendingPayoutAmount: remainingPending,
+    payoutStatus: remainingPending > 0 ? 'requested' : sellers[idx].totalPaidOut ? 'paid' : 'none',
+    payoutHistory: updatedHistory,
+  };
+  writeJSON(KEYS.sellers, sellers);
+
+  const reqs = getPayoutRequestsLocal();
+  const nextReqs = reqs.map((req) =>
+    req.id === requestId
+      ? {
+          ...req,
+          status: 'rejected' as const,
+          rejectionReason: cleanReason,
+          rejectedBy: options?.rejectedBy || 'Master Admin',
+          rejectedAt: nowIso,
+        }
+      : req
+  );
+  savePayoutRequestsLocal(nextReqs);
+
+  const cur = getStoredCurrentSeller();
+  if (
+    cur &&
+    (cur.id.toLowerCase() === cleanId ||
+      (cur.uid && cur.uid.toLowerCase() === cleanId) ||
+      cur.email.trim().toLowerCase() === cleanId)
+  ) {
+    setStoredCurrentSeller(sellers[idx]);
+  }
+
+  return {
+    success: true,
+    message: `Payout request ${requestId} rejected. ₹${rejectAmt.toLocaleString('en-IN')} returned to ${sellers[idx].storeName}'s available balance.`,
+    seller: sellers[idx],
   };
 }
 
@@ -2334,6 +2505,10 @@ export function getStoreSettingsLocal(): StoreSettings {
     supportPhone: stored?.supportPhone?.trim() || DEFAULT_STORE_SETTINGS.supportPhone,
     gstin: typeof stored?.gstin === 'string' ? stored.gstin.trim().toUpperCase() : '',
     businessAddress: stored?.businessAddress?.trim() || DEFAULT_STORE_SETTINGS.businessAddress,
+    defaultSellerCommissionPercent: sanitizeCommissionPercent(
+      stored?.defaultSellerCommissionPercent,
+      DEFAULT_SELLER_COMMISSION_PERCENT
+    ),
     updatedAt: stored?.updatedAt,
   };
 }

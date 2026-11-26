@@ -1,5 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Order, User, formatINR } from '../types';
+
+const USERS_PAGE_SIZE = 12;
 
 interface Props {
   users: User[];
@@ -23,6 +25,13 @@ export const AdminUsersPanel: React.FC<Props> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'blocked'>('all');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(USERS_PAGE_SIZE);
+
+  useEffect(() => {
+    setPage(1);
+    setPageSize(USERS_PAGE_SIZE);
+  }, [searchTerm, statusFilter]);
 
   const enrichedCustomers = useMemo<EnrichedCustomerRow[]>(() => {
     // Merge registered Firestore/local users with any customer found in orders
@@ -112,6 +121,11 @@ export const AdminUsersPanel: React.FC<Props> = ({
     });
   }, [enrichedCustomers, searchTerm, statusFilter]);
 
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const startIdx = (safePage - 1) * pageSize;
+  const paginatedRows = filteredRows.slice(startIdx, startIdx + pageSize);
+
   return (
     <div className="space-y-4">
       {/* Header & Metrics */}
@@ -195,7 +209,7 @@ export const AdminUsersPanel: React.FC<Props> = ({
           </div>
 
           <div className="divide-y divide-slate-100">
-            {filteredRows.map(({ user, orderCount, totalSpent }) => {
+            {paginatedRows.map(({ user, orderCount, totalSpent }) => {
               const isBlocked = user.status === 'blocked';
               const initials = (user.name || 'C')
                 .split(' ')
@@ -312,6 +326,47 @@ export const AdminUsersPanel: React.FC<Props> = ({
               );
             })}
           </div>
+
+          {filteredRows.length > USERS_PAGE_SIZE && (
+            <div className="px-4 py-3 bg-slate-50/80 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-slate-600 font-medium tabular-nums">
+                Showing {startIdx + 1}–{Math.min(startIdx + pageSize, filteredRows.length)} of{' '}
+                {filteredRows.length} users
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {startIdx + pageSize < filteredRows.length && (
+                  <button
+                    type="button"
+                    onClick={() => setPageSize((s) => s + USERS_PAGE_SIZE)}
+                    className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] hover:bg-blue-100 font-bold transition"
+                  >
+                    Load More (+{USERS_PAGE_SIZE})
+                  </button>
+                )}
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold disabled:opacity-45 hover:border-[#2874F0]"
+                  >
+                    Prev
+                  </button>
+                  <span className="px-2 font-mono text-[11px] font-bold text-slate-600 tabular-nums">
+                    {safePage} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold disabled:opacity-45 hover:border-[#2874F0]"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

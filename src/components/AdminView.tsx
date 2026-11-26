@@ -8,6 +8,7 @@ import {
 } from 'firebase/auth';
 import { auth, getFirebaseAuthErrorMessage, googleProvider } from '../firebase';
 import {
+  PRIMARY_STORE_OWNER_EMAIL,
   assignOrderRiderFirestore,
   checkHasAnyAdminFirestore,
   claimMasterAdminFirestore,
@@ -18,16 +19,19 @@ import {
   filterOrderForSeller,
   grantAdminRoleFirestore,
   markSellerPayoutPaidFirestore,
+  rejectSellerPayoutFirestore,
   reviewRiderKycFirestore,
   revokeAdminRoleFirestore,
   saveCategoryFirestore,
   saveDeliveryBoyFirestore,
+  saveGlobalCommissionFirestore,
   saveProductFirestore,
   saveSecuritySettingsFirestore,
   saveStoreBannerFirestore,
   saveStoreSettingsFirestore,
   settleRiderCodCashFirestore,
   shipOrderViaCourierFirestore,
+  subscribeAdminAuditLogsFirestore,
   subscribeAdminStatusFirestore,
   subscribeAllAdminsFirestore,
   subscribeAllOrdersFirestore,
@@ -51,10 +55,13 @@ import {
   updateOrderFraudReviewFirestore,
   updateOrderStatusFirestore,
   updateOrderTrackingFirestore,
+  updateSellerCommissionFirestore,
   updateSellerStatusFirestore,
   verifyAdminAccessFirestore,
 } from '../services/firestoreService';
 import { AdminAnalyticsPanel } from './AdminAnalyticsPanel';
+import { AdminAuditLogsPanel } from './AdminAuditLogsPanel';
+import { AdminBannersPanel } from './AdminBannersPanel';
 import { AdminBroadcastPanel } from './AdminBroadcastPanel';
 import { AdminFinancePanel } from './AdminFinancePanel';
 import { AdminPromosPanel } from './AdminPromosPanel';
@@ -63,7 +70,6 @@ import { AdminUsersPanel } from './AdminUsersPanel';
 import { AdminWarehouseBackupPanel } from './AdminWarehouseBackupPanel';
 import { ShippingLabelModal } from './ShippingLabelModal';
 import { TaxInvoiceModal } from './TaxInvoiceModal';
-import { TwoFactorModal } from './TwoFactorModal';
 import {
   ASSETS,
   IMAGE_CHOICES,
@@ -80,6 +86,7 @@ import {
   saveProductLocal,
 } from '../store/localStore';
 import {
+  AdminAuditLog,
   AdminPermissionRole,
   AdminRecord,
   AppNotification,
@@ -87,6 +94,7 @@ import {
   Category,
   DEFAULT_DELIVERY_SETTINGS,
   DEFAULT_SECURITY_SETTINGS,
+  DEFAULT_SELLER_COMMISSION_PERCENT,
   DEFAULT_STORE_SETTINGS,
   DEFAULT_WAREHOUSES,
   DEFAULT_WAREHOUSE_HUB_ID,
@@ -103,6 +111,7 @@ import {
   PromoCode,
   SecuritySettings,
   SellerProfile,
+  SellerStatus,
   StoreBannerSettings,
   StoreSettings,
   SupportTicket,
@@ -116,10 +125,12 @@ import {
   getCourierTrackingUrl,
   getEffectiveMrp,
   getOrderStatusLabel,
+  isOnlinePaidOrder,
   normalizeOrderStatus,
   normalizeSellerStatus,
   normalizeWarehouseStockMap,
   parseVariantSpecString,
+  sanitizeCommissionPercent,
 } from '../types';
 import { exportOrdersToCsv } from '../utils/csvExport';
 import { FraudRiskAssessment, evaluateOrderFraudRisk } from '../utils/fraudDetection';
@@ -233,6 +244,14 @@ export const AdminView: React.FC<Props> = ({
   const [liveOrders, setLiveOrders] = useState<Order[]>(orders);
   const [liveUsers, setLiveUsers] = useState<User[]>(users);
   const [liveSellers, setLiveSellers] = useState<SellerProfile[]>(() => getStoredSellersLocal());
+  const [sellerStatusFilter, setSellerStatusFilter] = useState<'all' | SellerStatus>('all');
+  const [rejectingSellerModal, setRejectingSellerModal] = useState<SellerProfile | null>(null);
+  const [rejectSellerReason, setRejectSellerReason] = useState<string>('');
+  const [sellerIdProofPreview, setSellerIdProofPreview] = useState<{
+    storeName: string;
+    label?: string;
+    photo: string;
+  } | null>(null);
   const [liveDeliveryBoys, setLiveDeliveryBoys] = useState<DeliveryBoy[]>(() => getStoredDeliveryBoysLocal());
   const [deliverySettings, setDeliverySettings] = useState<DeliverySettings>(() =>
     getDeliverySettingsLocal() || DEFAULT_DELIVERY_SETTINGS
@@ -251,15 +270,47 @@ export const AdminView: React.FC<Props> = ({
   const [livePaymentLogs, setLivePaymentLogs] = useState<PaymentAuditLog[]>(() =>
     getPaymentAuditLogsLocal()
   );
+  const [liveAdminLogs, setLiveAdminLogs] = useState<AdminAuditLog[]>([]);
   const [invoiceModalOrder, setInvoiceModalOrder] = useState<Order | null>(null);
   const [labelModalOrder, setLabelModalOrder] = useState<Order | null>(null);
 
-  // Security: Admin 2FA session (memory only, never localStorage) + Fraud Protection Settings
-  const [admin2faVerified, setAdmin2faVerified] = useState<boolean>(false);
+  // Security & Fraud Protection Settings (Admin access strictly locked via Google Sign-In + Firestore admins)
   const [securitySettings, setSecuritySettings] = useState<SecuritySettings>(DEFAULT_SECURITY_SETTINGS);
   const [orderFraudFilter, setOrderFraudFilter] = useState<'all' | 'flagged'>('all');
+  const [orderStatusFilter, setOrderStatusFilter] = useState<'all' | 'active' | 'delivered' | 'cancelled'>('all');
+  const [orderPaymentFilter, setOrderPaymentFilter] = useState<'all' | 'prepaid' | 'cod'>('all');
+  const [orderSearch, setOrderSearch] = useState<string>('');
+  const [ordersPage, setOrdersPage] = useState<number>(1);
+  const [ordersPageSize, setOrdersPageSize] = useState<number>(12);
+
+  const [productSearch, setProductSearch] = useState<string>('');
+  const [productCategoryFilter, setProductCategoryFilter] = useState<string>('all');
+  const [productStockFilter, setProductStockFilter] = useState<'all' | 'in_stock' | 'low_stock' | 'out_of_stock'>('all');
+  const [productsPage, setProductsPage] = useState<number>(1);
+  const [productsPageSize, setProductsPageSize] = useState<number>(12);
+
+  const [sellerSearch, setSellerSearch] = useState<string>('');
+  const [sellersPage, setSellersPage] = useState<number>(1);
+  const [sellersPageSize, setSellersPageSize] = useState<number>(8);
+
+  const [settingsSubTab, setSettingsSubTab] = useState<'store' | 'banners_offers' | 'audit_logs'>('store');
   const [blockedPinInput, setBlockedPinInput] = useState<string>('');
   const [savingSecurity, setSavingSecurity] = useState<boolean>(false);
+
+  useEffect(() => {
+    setOrdersPage(1);
+    setOrdersPageSize(12);
+  }, [orderSearch, orderFraudFilter, orderStatusFilter, orderPaymentFilter]);
+
+  useEffect(() => {
+    setProductsPage(1);
+    setProductsPageSize(12);
+  }, [productSearch, productCategoryFilter, productStockFilter]);
+
+  useEffect(() => {
+    setSellersPage(1);
+    setSellersPageSize(8);
+  }, [sellerSearch, sellerStatusFilter]);
 
   // Firebase Admin Sign-In Form (no default or hardcoded password)
   const [loginEmail, setLoginEmail] = useState('');
@@ -333,6 +384,27 @@ export const AdminView: React.FC<Props> = ({
   const [bannerSubtitle, setBannerSubtitle] = useState<string>(() => getStoreBannerLocal()?.subtitle || '');
   const [bannerImageUrl, setBannerImageUrl] = useState<string>(() => getStoreBannerLocal()?.imageUrl || '');
   const [bannerUploading, setBannerUploading] = useState(false);
+  const [bannerPreviewError, setBannerPreviewError] = useState(false);
+  const [globalCommissionDraft, setGlobalCommissionDraft] = useState<string>(() =>
+    String(
+      sanitizeCommissionPercent(
+        getStoreSettingsLocal()?.defaultSellerCommissionPercent,
+        DEFAULT_SELLER_COMMISSION_PERCENT
+      )
+    )
+  );
+  const [savingGlobalCommission, setSavingGlobalCommission] = useState(false);
+  const [sellerCommissionDraftById, setSellerCommissionDraftById] = useState<Record<string, string>>({});
+  const [savingSellerCommissionId, setSavingSellerCommissionId] = useState<string | null>(null);
+
+  const globalCommissionPercent = sanitizeCommissionPercent(
+    storeSettings.defaultSellerCommissionPercent,
+    DEFAULT_SELLER_COMMISSION_PERCENT
+  );
+
+  useEffect(() => {
+    setGlobalCommissionDraft(String(globalCommissionPercent));
+  }, [globalCommissionPercent]);
 
   // Track Firebase Auth session & verify against Firestore admins / users/{uid}.role === 'admin'
   useEffect(() => {
@@ -341,7 +413,6 @@ export const AdminView: React.FC<Props> = ({
       setAuthReady(true);
       if (!fbUser) {
         setIsAdminVerified(false);
-        setAdmin2faVerified(false);
         setVerifiedAdminRecord(null);
         setAccessDeniedReason('');
         setHasAnyAdmin(null);
@@ -437,6 +508,7 @@ export const AdminView: React.FC<Props> = ({
     );
     const unsubAdmins = subscribeAllAdminsFirestore((admins) => setLiveAdmins(admins));
     const unsubPaymentLogs = subscribePaymentAuditLogsFirestore((logs) => setLivePaymentLogs(logs));
+    const unsubAdminLogs = subscribeAdminAuditLogsFirestore((logs) => setLiveAdminLogs(logs));
     const unsubWarehouses = subscribeWarehousesFirestore((hubs) => setWarehouses(hubs));
     const unsubBroadcasts = subscribeBroadcastNotificationsFirestore((items) =>
       setBroadcastNotifications(items)
@@ -455,6 +527,7 @@ export const AdminView: React.FC<Props> = ({
       unsubQuestions();
       unsubAdmins();
       unsubPaymentLogs();
+      unsubAdminLogs();
       unsubWarehouses();
       unsubBroadcasts();
     };
@@ -795,7 +868,8 @@ export const AdminView: React.FC<Props> = ({
                     <i className="fa-solid fa-spinner fa-spin"></i>
                     <span>Checking Firestore admins collection for initial setup eligibility...</span>
                   </div>
-                ) : hasAnyAdmin === false ? (
+                ) : hasAnyAdmin === false &&
+                  firebaseUser.email?.trim().toLowerCase() === PRIMARY_STORE_OWNER_EMAIL ? (
                   <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-3">
                     <div className="flex items-start gap-2.5">
                       <div className="w-9 h-9 rounded-lg bg-[#2E7D32] text-white flex items-center justify-center shrink-0">
@@ -803,11 +877,11 @@ export const AdminView: React.FC<Props> = ({
                       </div>
                       <div className="min-w-0">
                         <h2 className="text-xs font-extrabold text-emerald-950">
-                          One-Time Master Admin Setup Available
+                          Master Admin Setup Ready
                         </h2>
                         <p className="text-[11px] text-emerald-800 mt-0.5 leading-relaxed">
-                          No admin exists yet in your Firestore <code className="font-mono font-bold">admins</code> collection. Claim Master Admin now to assign <code className="font-mono font-bold">role: &quot;admin&quot;</code> to{' '}
-                          <span className="font-bold">{firebaseUser.email || firebaseUser.uid}</span>. This button locks permanently once claimed.
+                          Store owner verified. Activate Master Admin in Firestore <code className="font-mono font-bold">admins</code> for{' '}
+                          <span className="font-bold">{firebaseUser.email}</span>.
                         </p>
                       </div>
                     </div>
@@ -930,34 +1004,6 @@ export const AdminView: React.FC<Props> = ({
             </button>
           </div>
         </div>
-      </div>
-    );
-  }
-
-  if (securitySettings.requireAdmin2FA && !admin2faVerified) {
-    return (
-      <div className="min-h-screen bg-[#F1F3F6] flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-lg p-6 text-center space-y-3">
-          <div className="w-12 h-12 rounded-xl bg-[#2874F0] text-[#FFE500] flex items-center justify-center mx-auto">
-            <i className="fa-solid fa-shield-halved text-xl"></i>
-          </div>
-          <h1 className="text-lg font-extrabold text-slate-900">
-            Admin Two-Factor Verification Required
-          </h1>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Signed in as <strong>{activeAdminEmail}</strong>. Complete the 6-digit 2FA verification to unlock the Smart Basket Admin Dashboard.
-          </p>
-        </div>
-        <TwoFactorModal
-          open={true}
-          uid={firebaseUser?.uid || verifiedAdminRecord?.uid || ''}
-          email={activeAdminEmail}
-          purpose="admin_portal"
-          title="Admin Portal 2FA Verification"
-          subtitle="Protect store orders, payouts, and customer records with Two-Factor Authentication."
-          onVerified={() => setAdmin2faVerified(true)}
-          onCancel={onExitAdmin}
-        />
       </div>
     );
   }
@@ -1213,7 +1259,7 @@ export const AdminView: React.FC<Props> = ({
 
   const handleQuickOrderStatusUpdate = async (ord: Order, nextStatus: OrderStatus) => {
     showLoader('Updating order status...');
-    const res = await updateOrderStatusFirestore(ord, nextStatus);
+    const res = await updateOrderStatusFirestore(ord, nextStatus, { isAdminAction: true });
     hideLoader();
     if (res.success) {
       setLiveOrders((prev) => prev.map((o) => (o.id === ord.id ? { ...o, status: nextStatus } : o)));
@@ -1232,6 +1278,7 @@ export const AdminView: React.FC<Props> = ({
       trackingId: trackingIdDraft.trim(),
       trackingUrl: trackingUrlDraft.trim(),
       trackingNote: trackingNoteDraft.trim(),
+      isAdminAction: true,
     };
     showLoader('Updating live tracking...');
     const res = await updateOrderTrackingFirestore(targetOrder, payload);
@@ -1480,29 +1527,60 @@ export const AdminView: React.FC<Props> = ({
     }
   };
 
+  const isMasterOwnerSignedIn =
+    (firebaseUser?.email || '').trim().toLowerCase() === PRIMARY_STORE_OWNER_EMAIL;
+
   const handleSellerApprovalToggle = async (
     seller: SellerProfile,
-    nextStatus: 'approved' | 'pending' | 'blocked'
+    nextStatus: SellerStatus,
+    options?: { rejectionReason?: string; isReactivate?: boolean }
   ) => {
+    if (!isMasterOwnerSignedIn) {
+      showModal({
+        title: 'Master Admin Required',
+        message: `Only Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can approve, reject, suspend, or reactivate sellers.`,
+        type: 'error',
+      });
+      return;
+    }
     showLoader('Updating seller status...');
-    const res = await updateSellerStatusFirestore(seller, nextStatus);
+    const res = await updateSellerStatusFirestore(seller, nextStatus, options);
     hideLoader();
-    setLiveSellers((prev) =>
-      prev.map((s) =>
-        (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
-          ? { ...s, status: nextStatus }
-          : s
-      )
-    );
-    onRefresh();
+    if (res.success) {
+      setLiveSellers((prev) =>
+        prev.map((s) =>
+          (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
+            ? {
+                ...s,
+                status: nextStatus,
+                rejectionReason:
+                  nextStatus === 'rejected'
+                    ? (options?.rejectionReason || '').trim() || 'KYC or store details require revision.'
+                    : nextStatus === 'approved'
+                    ? undefined
+                    : s.rejectionReason,
+              }
+            : s
+        )
+      );
+      onRefresh();
+    }
     showModal({
-      title: res.success ? 'Seller Status Updated' : 'Notice',
+      title: res.success ? 'Seller Status Updated' : 'Action Blocked',
       message: res.message,
       type: res.success ? 'success' : 'error',
     });
   };
 
   const handleMarkSellerPayoutPaid = (seller: SellerProfile, amountToPay: number) => {
+    if (!isMasterOwnerSignedIn) {
+      showModal({
+        title: 'Master Admin Only',
+        message: `Only the Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can approve and settle seller payouts.`,
+        type: 'error',
+      });
+      return;
+    }
     if (amountToPay <= 0) {
       showModal({
         title: 'No Pending Payout',
@@ -1518,7 +1596,9 @@ export const AdminView: React.FC<Props> = ({
       confirmText: 'Mark Payout Paid',
       onConfirm: async () => {
         showLoader('Marking payout as paid...');
-        const res = await markSellerPayoutPaidFirestore(seller, amountToPay);
+        const res = await markSellerPayoutPaidFirestore(seller, amountToPay, {
+          paidBy: activeAdminDisplayName,
+        });
         hideLoader();
         if (res.success && res.seller) {
           setLiveSellers((prev) =>
@@ -1528,6 +1608,7 @@ export const AdminView: React.FC<Props> = ({
                 : s
             )
           );
+          setLivePayoutRequests(getPayoutRequestsLocal());
           onRefresh();
           showModal({
             title: 'Payout Marked Paid',
@@ -1545,11 +1626,79 @@ export const AdminView: React.FC<Props> = ({
     });
   };
 
+  const handleSaveGlobalCommission = async (percent: number) => {
+    if (!isMasterOwnerSignedIn) {
+      showModal({
+        title: 'Master Admin Only',
+        message: `Only the Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can change the global platform commission rate.`,
+        type: 'error',
+      });
+      return;
+    }
+    setSavingGlobalCommission(true);
+    showLoader('Saving global seller commission...');
+    const res = await saveGlobalCommissionFirestore(percent);
+    hideLoader();
+    setSavingGlobalCommission(false);
+    if (res.success) {
+      setStoreSettings(res.settings);
+      onRefresh();
+    }
+    showModal({
+      title: res.success ? 'Global Commission Saved' : 'Update Blocked',
+      message: res.message,
+      type: res.success ? 'success' : 'error',
+    });
+  };
+
+  const handleSaveSellerCommission = async (seller: SellerProfile, percent: number | null) => {
+    if (!isMasterOwnerSignedIn) {
+      showModal({
+        title: 'Master Admin Only',
+        message: `Only the Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can configure per-seller commission rates.`,
+        type: 'error',
+      });
+      return;
+    }
+    const key = seller.docId || seller.uid || seller.id;
+    setSavingSellerCommissionId(key);
+    showLoader('Updating seller commission rate...');
+    const res = await updateSellerCommissionFirestore(seller, percent);
+    hideLoader();
+    setSavingSellerCommissionId(null);
+    if (res.success && res.seller) {
+      setLiveSellers((prev) =>
+        prev.map((s) =>
+          (s.docId || s.uid || s.id) === key ? res.seller! : s
+        )
+      );
+      setSellerCommissionDraftById((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      onRefresh();
+    }
+    showModal({
+      title: res.success ? 'Seller Commission Updated' : 'Update Blocked',
+      message: res.message,
+      type: res.success ? 'success' : 'error',
+    });
+  };
+
   const handleFinanceMarkPayoutPaid = async (
     seller: SellerProfile,
     amount: number,
     options: { utrNumber: string; requestId?: string }
   ) => {
+    if (!isMasterOwnerSignedIn) {
+      showModal({
+        title: 'Master Admin Only',
+        message: `Only the Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can approve and settle seller payouts.`,
+        type: 'error',
+      });
+      return;
+    }
     showLoader('Recording payout settlement...');
     const res = await markSellerPayoutPaidFirestore(seller, amount, {
       utrNumber: options.utrNumber,
@@ -1575,6 +1724,46 @@ export const AdminView: React.FC<Props> = ({
     } else {
       showModal({
         title: 'Payout Error',
+        message: res.message,
+        type: 'error',
+      });
+    }
+  };
+
+  const handleFinanceRejectPayout = async (
+    seller: SellerProfile,
+    request: PayoutRequest,
+    reason: string
+  ) => {
+    if (!isMasterOwnerSignedIn) {
+      showModal({
+        title: 'Master Admin Only',
+        message: `Only the Master Admin (${PRIMARY_STORE_OWNER_EMAIL}) can reject seller payout requests.`,
+        type: 'error',
+      });
+      return;
+    }
+    showLoader('Rejecting payout request...');
+    const res = await rejectSellerPayoutFirestore(seller, request, reason, activeAdminDisplayName);
+    hideLoader();
+    if (res.success && res.seller) {
+      setLiveSellers((prev) =>
+        prev.map((s) =>
+          (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
+            ? res.seller!
+            : s
+        )
+      );
+      setLivePayoutRequests(getPayoutRequestsLocal());
+      onRefresh();
+      showModal({
+        title: 'Payout Request Rejected',
+        message: res.message,
+        type: 'info',
+      });
+    } else {
+      showModal({
+        title: 'Reject Payout Failed',
         message: res.message,
         type: 'error',
       });
@@ -1731,6 +1920,7 @@ export const AdminView: React.FC<Props> = ({
     setBannerUploading(true);
     try {
       const compressed = await compressImageFileToDataUrl(file, 1000, 0.78);
+      setBannerPreviewError(false);
       setBannerImageUrl(compressed);
     } catch (err) {
       showModal({
@@ -2089,14 +2279,28 @@ export const AdminView: React.FC<Props> = ({
                     </span>
                   )}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsSubTab('banners_offers');
+                    setAdminTab('settings');
+                  }}
+                  className="p-4 rounded-xl bg-white border border-slate-200 text-slate-800 hover:border-[#2874F0] transition flex items-center gap-2.5"
+                >
+                  <i className="fa-solid fa-bullhorn text-[#FB641B] text-lg"></i>
+                  <span className="text-xs font-bold">Banners &amp; Offers</span>
+                </button>
               </div>
             </div>
 
-            {/* Live Sales, Revenue, Top Categories, COD vs Razorpay & GST Reports */}
+            {/* Live Sales, Revenue, Active Customers, Sellers, Delivery Partners & Visual Sales Chart */}
             <AdminAnalyticsPanel
               orders={liveOrders}
               products={products}
               categories={categories}
+              users={liveUsers}
+              sellers={liveSellers}
+              deliveryBoys={liveDeliveryBoys}
               storeSettings={storeSettings}
               showModal={(title, message, type) => showModal({ title, message, type })}
             />
@@ -2135,84 +2339,255 @@ export const AdminView: React.FC<Props> = ({
           </div>
         )}
 
-        {adminTab === 'products' && (
-          <div className="space-y-5">
-            <div className="flex items-center justify-between">
-              <h1 className="text-xl font-extrabold text-slate-900">Products ({products.length})</h1>
+        {adminTab === 'products' && (() => {
+          const prodQuery = productSearch.trim().toLowerCase();
+          const filteredProducts = products.filter((prod) => {
+            if (productCategoryFilter !== 'all' && String(prod.cat_id) !== productCategoryFilter) {
+              return false;
+            }
+            if (productStockFilter === 'out_of_stock' && prod.stock > 0) return false;
+            if (productStockFilter === 'low_stock' && !(prod.stock > 0 && prod.stock <= 5)) return false;
+            if (productStockFilter === 'in_stock' && prod.stock <= 5) return false;
+            if (!prodQuery) return true;
+            const catName = categories.find((c) => c.id === prod.cat_id)?.name || '';
+            return (
+              prod.name.toLowerCase().includes(prodQuery) ||
+              catName.toLowerCase().includes(prodQuery) ||
+              (prod.sellerName || '').toLowerCase().includes(prodQuery) ||
+              (prod.sellerEmail || '').toLowerCase().includes(prodQuery) ||
+              String(prod.id).includes(prodQuery)
+            );
+          });
+          const prodTotalPages = Math.max(1, Math.ceil(filteredProducts.length / productsPageSize));
+          const safeProdPage = Math.min(productsPage, prodTotalPages);
+          const prodStartIdx = (safeProdPage - 1) * productsPageSize;
+          const paginatedProducts = filteredProducts.slice(prodStartIdx, prodStartIdx + productsPageSize);
+
+          return (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h1 className="text-xl font-extrabold text-slate-900">
+                Products ({filteredProducts.length}
+                {filteredProducts.length !== products.length ? ` / ${products.length}` : ''})
+              </h1>
               <button type="button" onClick={() => openProductModal()} className="px-4 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] transition">
                 <i className="fa-solid fa-plus mr-1.5"></i>Add Product
               </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {products.map((prod) => (
-                <div key={prod.id} className="bg-white rounded-xl border border-slate-200/80 p-4 flex gap-3.5 items-center">
-                  <img src={prod.image} alt={prod.name} referrerPolicy="no-referrer" className="w-20 h-20 rounded-lg object-cover bg-slate-100 shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    <p className="text-[11px] font-medium text-slate-500 truncate">{categories.find((c) => c.id === prod.cat_id)?.name || 'General'}</p>
-                    <h3 className="text-sm font-bold text-slate-900 truncate">{prod.name}</h3>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-extrabold text-slate-900 font-mono tabular-nums">{formatINR(prod.price)}</span>
-                      <span className="text-slate-400 line-through font-mono tabular-nums">{formatINR(getEffectiveMrp(prod.price, prod.mrp))}</span>
-                      {prod.stock <= 0 ? (
-                        <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-extrabold uppercase">
-                          Out of Stock
-                        </span>
-                      ) : prod.stock <= 5 ? (
-                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-extrabold">
-                          Low Stock: {prod.stock}
-                        </span>
-                      ) : (
-                        <span className="font-semibold text-[#388E3C]">Stock: {prod.stock}</span>
+
+            {/* Quick Search & Filter Bar */}
+            <div className="bg-white rounded-xl border border-slate-200/80 p-3 flex flex-col sm:flex-row gap-2.5">
+              <div className="relative flex-1 flex items-center">
+                <i className="fa-solid fa-magnifying-glass text-slate-400 text-xs absolute left-3.5 pointer-events-none"></i>
+                <input
+                  type="text"
+                  value={productSearch}
+                  onChange={(e) => setProductSearch(e.target.value)}
+                  placeholder="Search products by name, category, seller, or ID..."
+                  className="w-full h-9 pl-9 pr-8 rounded-lg bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                />
+                {productSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setProductSearch('')}
+                    aria-label="Clear product search"
+                    className="absolute right-2.5 text-slate-400 hover:text-slate-700"
+                  >
+                    <i className="fa-solid fa-xmark text-xs"></i>
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={productCategoryFilter}
+                  onChange={(e) => setProductCategoryFilter(e.target.value)}
+                  aria-label="Filter products by category"
+                  className="h-9 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-bold text-slate-800 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                >
+                  <option value="all">Category: All</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={String(c.id)}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={productStockFilter}
+                  onChange={(e) =>
+                    setProductStockFilter(
+                      e.target.value as 'all' | 'in_stock' | 'low_stock' | 'out_of_stock'
+                    )
+                  }
+                  aria-label="Filter products by stock"
+                  className="h-9 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-bold text-slate-800 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                >
+                  <option value="all">Stock: All</option>
+                  <option value="in_stock">Healthy (&gt;5)</option>
+                  <option value="low_stock">Low Stock (1–5)</option>
+                  <option value="out_of_stock">Out of Stock (0)</option>
+                </select>
+              </div>
+            </div>
+
+            {filteredProducts.length === 0 ? (
+              <div className="bg-white rounded-xl border border-slate-200/80 p-10 text-center space-y-1.5">
+                <i className="fa-solid fa-box-open text-2xl text-slate-300"></i>
+                <p className="text-sm font-bold text-slate-700">No matching products found</p>
+                <p className="text-xs text-slate-500">
+                  Try adjusting your search query, category, or stock filter.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {paginatedProducts.map((prod) => (
+                    <div key={prod.id} className="bg-white rounded-xl border border-slate-200/80 p-4 flex gap-3.5 items-center">
+                      <img src={prod.image} alt={prod.name} referrerPolicy="no-referrer" className="w-20 h-20 rounded-lg object-cover bg-slate-100 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-[11px] font-medium text-slate-500 truncate">{categories.find((c) => c.id === prod.cat_id)?.name || 'General'}</p>
+                        <h3 className="text-sm font-bold text-slate-900 truncate">{prod.name}</h3>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-extrabold text-slate-900 font-mono tabular-nums">{formatINR(prod.price)}</span>
+                          <span className="text-slate-400 line-through font-mono tabular-nums">{formatINR(getEffectiveMrp(prod.price, prod.mrp))}</span>
+                          {prod.stock <= 0 ? (
+                            <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-extrabold uppercase">
+                              Out of Stock
+                            </span>
+                          ) : prod.stock <= 5 ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-extrabold">
+                              Low Stock: {prod.stock}
+                            </span>
+                          ) : (
+                            <span className="font-semibold text-[#388E3C]">Stock: {prod.stock}</span>
+                          )}
+                        </div>
+                        {/* Warehouse Stock Allocation */}
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {Object.entries(
+                            normalizeWarehouseStockMap(
+                              prod.warehouseStock,
+                              prod.stock,
+                              prod.primaryWarehouseId || DEFAULT_WAREHOUSE_HUB_ID
+                            )
+                          ).map(([hubId, qty]) => {
+                            const hub = warehouses.find((w) => w.id === hubId);
+                            const label = hub ? hub.name.split(' - ')[0] : 'Bawana Hub';
+                            return (
+                              <span
+                                key={hubId}
+                                className="text-[10px] font-semibold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded tabular-nums"
+                              >
+                                {label}: {qty}
+                              </span>
+                            );
+                          })}
+                        </div>
+                        <div className="mt-2.5 flex items-center gap-2">
+                          <button type="button" onClick={() => openProductModal(prod)} className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100">
+                            <i className="fa-solid fa-pen mr-1"></i>Edit
+                          </button>
+                          <button type="button" onClick={() => deleteProduct(prod)} className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-600 text-xs font-bold hover:bg-rose-100">
+                            <i className="fa-solid fa-trash mr-1"></i>Delete
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {filteredProducts.length > 12 && (
+                  <div className="bg-white rounded-xl border border-slate-200/80 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-600 font-medium tabular-nums">
+                      Showing {prodStartIdx + 1}–{Math.min(prodStartIdx + productsPageSize, filteredProducts.length)} of{' '}
+                      {filteredProducts.length} products
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {prodStartIdx + productsPageSize < filteredProducts.length && (
+                        <button
+                          type="button"
+                          onClick={() => setProductsPageSize((s) => s + 12)}
+                          className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] hover:bg-blue-100 font-bold transition"
+                        >
+                          Load More (+12)
+                        </button>
                       )}
-                    </div>
-                    {/* Warehouse Stock Allocation */}
-                    <div className="mt-1.5 flex flex-wrap gap-1">
-                      {Object.entries(
-                        normalizeWarehouseStockMap(
-                          prod.warehouseStock,
-                          prod.stock,
-                          prod.primaryWarehouseId || DEFAULT_WAREHOUSE_HUB_ID
-                        )
-                      ).map(([hubId, qty]) => {
-                        const hub = warehouses.find((w) => w.id === hubId);
-                        const label = hub ? hub.name.split(' - ')[0] : 'Bawana Hub';
-                        return (
-                          <span
-                            key={hubId}
-                            className="text-[10px] font-semibold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded tabular-nums"
-                          >
-                            {label}: {qty}
-                          </span>
-                        );
-                      })}
-                    </div>
-                    <div className="mt-2.5 flex items-center gap-2">
-                      <button type="button" onClick={() => openProductModal(prod)} className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100">
-                        <i className="fa-solid fa-pen mr-1"></i>Edit
-                      </button>
-                      <button type="button" onClick={() => deleteProduct(prod)} className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-600 text-xs font-bold hover:bg-rose-100">
-                        <i className="fa-solid fa-trash mr-1"></i>Delete
-                      </button>
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={safeProdPage <= 1}
+                          onClick={() => setProductsPage((p) => Math.max(1, p - 1))}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold disabled:opacity-45 hover:border-[#2874F0]"
+                        >
+                          Prev
+                        </button>
+                        <span className="px-2 font-mono text-[11px] font-bold text-slate-600 tabular-nums">
+                          {safeProdPage} / {prodTotalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeProdPage >= prodTotalPages}
+                          onClick={() => setProductsPage((p) => Math.min(prodTotalPages, p + 1))}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold disabled:opacity-45 hover:border-[#2874F0]"
+                        >
+                          Next
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                )}
+              </>
+            )}
           </div>
-        )}
+          );
+        })()}
 
         {adminTab === 'orders' && (() => {
           const returnRequestedCount = liveOrders.filter((o) => o.status === 'Return Requested').length;
-          const visibleOrders =
-            orderFraudFilter === 'flagged'
-              ? liveOrders.filter((o) => fraudMap.get(o.id)?.flagged)
-              : liveOrders;
+          const ordQuery = orderSearch.trim().toLowerCase();
+          const visibleOrders = liveOrders.filter((o) => {
+            if (orderFraudFilter === 'flagged' && !fraudMap.get(o.id)?.flagged) return false;
+            if (orderStatusFilter === 'delivered' && o.status !== 'Delivered') return false;
+            if (
+              orderStatusFilter === 'cancelled' &&
+              !['Cancelled', 'Return Requested', 'Return Approved', 'Refunded'].includes(o.status)
+            ) {
+              return false;
+            }
+            if (
+              orderStatusFilter === 'active' &&
+              ['Delivered', 'Cancelled', 'Refunded'].includes(o.status)
+            ) {
+              return false;
+            }
+            if (orderPaymentFilter === 'prepaid' && !isOnlinePaidOrder(o)) return false;
+            if (orderPaymentFilter === 'cod' && isOnlinePaidOrder(o)) return false;
+            if (ordQuery) {
+              const matchesOrder =
+                String(o.id).includes(ordQuery) ||
+                (o.name || '').toLowerCase().includes(ordQuery) ||
+                (o.email || '').toLowerCase().includes(ordQuery) ||
+                (o.phone || '').toLowerCase().includes(ordQuery) ||
+                (o.pincode || '').toLowerCase().includes(ordQuery) ||
+                (o.trackingId || '').toLowerCase().includes(ordQuery) ||
+                (o.razorpayPaymentId || '').toLowerCase().includes(ordQuery) ||
+                o.items.some((it) => (it.product_name || '').toLowerCase().includes(ordQuery));
+              if (!matchesOrder) return false;
+            }
+            return true;
+          });
+          const ordersTotalPages = Math.max(1, Math.ceil(visibleOrders.length / ordersPageSize));
+          const safeOrdersPage = Math.min(ordersPage, ordersTotalPages);
+          const ordersStartIdx = (safeOrdersPage - 1) * ordersPageSize;
+          const paginatedOrders = visibleOrders.slice(ordersStartIdx, ordersStartIdx + ordersPageSize);
           return (
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <h1 className="text-xl font-extrabold text-slate-900">Orders ({liveOrders.length})</h1>
+                  <h1 className="text-xl font-extrabold text-slate-900">
+                    Orders ({visibleOrders.length}
+                    {visibleOrders.length !== liveOrders.length ? ` / ${liveOrders.length}` : ''})
+                  </h1>
                   {flaggedOrdersCount > 0 && (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-100 border border-rose-300 text-rose-900 text-xs font-extrabold">
                       <i className="fa-solid fa-triangle-exclamation text-[11px]"></i>
@@ -2226,7 +2601,7 @@ export const AdminView: React.FC<Props> = ({
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-500 mt-0.5">Update any order status, review automated fraud alerts, courier tracking, or process 7-day return/refund requests live</p>
+                <p className="text-xs text-slate-500 mt-0.5">Update any order status, filter by status or payment mode, review fraud alerts, and export filtered Sales &amp; Orders CSV</p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5">
@@ -2254,33 +2629,98 @@ export const AdminView: React.FC<Props> = ({
                     <span>Fraud Alerts ({flaggedOrdersCount})</span>
                   </button>
                 </div>
+                <select
+                  value={orderStatusFilter}
+                  onChange={(e) =>
+                    setOrderStatusFilter(
+                      e.target.value as 'all' | 'active' | 'delivered' | 'cancelled'
+                    )
+                  }
+                  aria-label="Filter orders by status"
+                  className="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-800 focus:border-[#2874F0] focus:outline-none"
+                >
+                  <option value="all">Status: All</option>
+                  <option value="active">Active / In-Progress</option>
+                  <option value="delivered">Delivered Only</option>
+                  <option value="cancelled">Cancelled / Returns</option>
+                </select>
+                <select
+                  value={orderPaymentFilter}
+                  onChange={(e) =>
+                    setOrderPaymentFilter(e.target.value as 'all' | 'prepaid' | 'cod')
+                  }
+                  aria-label="Filter orders by payment method"
+                  className="h-9 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-800 focus:border-[#2874F0] focus:outline-none"
+                >
+                  <option value="all">Payment: All</option>
+                  <option value="prepaid">Razorpay Prepaid</option>
+                  <option value="cod">Cash on Delivery</option>
+                </select>
                 <button
                   type="button"
                   onClick={() => {
-                    const res = exportOrdersToCsv(visibleOrders, 'smart-basket-admin-orders');
+                    if (visibleOrders.length === 0) {
+                      showModal({
+                        title: 'No Filtered Orders',
+                        message: 'No orders match the current filter selection to export.',
+                        type: 'info',
+                      });
+                      return;
+                    }
+                    const res = exportOrdersToCsv(
+                      visibleOrders,
+                      `smart-basket-sales-orders-${orderStatusFilter}-${orderPaymentFilter}`,
+                      globalCommissionPercent
+                    );
                     showModal({
-                      title: 'CSV Report Exported',
-                      message: `Downloaded ${res.filename} with ${res.exportedCount} order record${res.exportedCount === 1 ? '' : 's'}.`,
+                      title: 'Sales & Orders CSV Exported',
+                      message: `Downloaded ${res.filename} with ${res.exportedCount} filtered order & payment record${res.exportedCount === 1 ? '' : 's'} (${globalCommissionPercent}% default commission).`,
                       type: 'success',
                     });
                   }}
-                  className="px-3.5 py-2 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition shrink-0"
+                  className="h-9 px-3.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition shrink-0"
                 >
                   <i className="fa-solid fa-file-csv text-[#FFE500]"></i>
-                  <span>Export Orders CSV</span>
+                  <span>Export Sales &amp; Orders CSV ({visibleOrders.length})</span>
                 </button>
               </div>
             </div>
+            {/* Quick Search Bar for Orders */}
+            <div className="bg-white rounded-xl border border-slate-200/80 p-3">
+              <div className="relative flex items-center">
+                <i className="fa-solid fa-magnifying-glass text-slate-400 text-xs absolute left-3.5 pointer-events-none"></i>
+                <input
+                  type="text"
+                  value={orderSearch}
+                  onChange={(e) => setOrderSearch(e.target.value)}
+                  placeholder="Search orders by Order #ID, customer name, phone, pincode, AWB, payment ID, or product..."
+                  className="w-full h-9 pl-9 pr-8 rounded-lg bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                />
+                {orderSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setOrderSearch('')}
+                    aria-label="Clear order search"
+                    className="absolute right-2.5 text-slate-400 hover:text-slate-700"
+                  >
+                    <i className="fa-solid fa-xmark text-xs"></i>
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* Mobile Responsive Order Cards (Zero horizontal overflow on 360px–414px) */}
             <div className="md:hidden space-y-3">
               {visibleOrders.length === 0 ? (
                 <div className="bg-white rounded-xl border border-slate-200/80 p-8 text-center text-xs text-slate-500">
-                  {orderFraudFilter === 'flagged'
+                  {orderSearch
+                    ? 'No orders match your search query.'
+                    : orderFraudFilter === 'flagged'
                     ? 'No suspicious orders flagged by automated fraud checks.'
                     : 'No orders placed yet.'}
                 </div>
               ) : (
-                visibleOrders.map((ord) => {
+                paginatedOrders.map((ord) => {
                   const normalizedValue = normalizeOrderStatus(ord.status);
                   const isReturnReq = normalizedValue === 'Return Requested';
                   const isReturnApproved = normalizedValue === 'Return Approved';
@@ -2578,13 +3018,15 @@ export const AdminView: React.FC<Props> = ({
                     {visibleOrders.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="py-8 text-center text-xs text-slate-500">
-                          {orderFraudFilter === 'flagged'
+                          {orderSearch
+                            ? 'No orders match your search query.'
+                            : orderFraudFilter === 'flagged'
                             ? 'No suspicious orders flagged by automated fraud checks.'
                             : 'No orders placed yet.'}
                         </td>
                       </tr>
                     ) : (
-                      visibleOrders.map((ord) => {
+                      paginatedOrders.map((ord) => {
                         const normalizedValue = normalizeOrderStatus(ord.status);
                         const isReturnReq = normalizedValue === 'Return Requested';
                         const isReturnApproved = normalizedValue === 'Return Approved';
@@ -2841,6 +3283,47 @@ export const AdminView: React.FC<Props> = ({
                 </table>
               </div>
             </div>
+
+            {visibleOrders.length > 12 && (
+              <div className="bg-white rounded-xl border border-slate-200/80 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600 font-medium tabular-nums">
+                  Showing {ordersStartIdx + 1}–{Math.min(ordersStartIdx + ordersPageSize, visibleOrders.length)} of{' '}
+                  {visibleOrders.length} orders
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {ordersStartIdx + ordersPageSize < visibleOrders.length && (
+                    <button
+                      type="button"
+                      onClick={() => setOrdersPageSize((s) => s + 12)}
+                      className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] hover:bg-blue-100 font-bold transition"
+                    >
+                      Load More (+12)
+                    </button>
+                  )}
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={safeOrdersPage <= 1}
+                      onClick={() => setOrdersPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold disabled:opacity-45 hover:border-[#2874F0]"
+                    >
+                      Prev
+                    </button>
+                    <span className="px-2 font-mono text-[11px] font-bold text-slate-600 tabular-nums">
+                      {safeOrdersPage} / {ordersTotalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeOrdersPage >= ordersTotalPages}
+                      onClick={() => setOrdersPage((p) => Math.min(ordersTotalPages, p + 1))}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold disabled:opacity-45 hover:border-[#2874F0]"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
           );
         })()}
@@ -3661,9 +4144,38 @@ export const AdminView: React.FC<Props> = ({
           </div>
         )}
 
-        {adminTab === 'sellers' && (
+        {adminTab === 'sellers' && (() => {
+          const sellerCounts = {
+            all: liveSellers.length,
+            pending: liveSellers.filter((s) => normalizeSellerStatus(s.status) === 'pending').length,
+            approved: liveSellers.filter((s) => normalizeSellerStatus(s.status) === 'approved').length,
+            rejected: liveSellers.filter((s) => normalizeSellerStatus(s.status) === 'rejected').length,
+            suspended: liveSellers.filter((s) => normalizeSellerStatus(s.status) === 'suspended').length,
+          };
+          const sellerQuery = sellerSearch.trim().toLowerCase();
+          const filteredSellers = liveSellers.filter((s) => {
+            if (sellerStatusFilter !== 'all' && normalizeSellerStatus(s.status) !== sellerStatusFilter) {
+              return false;
+            }
+            if (!sellerQuery) return true;
+            return (
+              (s.storeName || '').toLowerCase().includes(sellerQuery) ||
+              (s.ownerName || '').toLowerCase().includes(sellerQuery) ||
+              (s.email || '').toLowerCase().includes(sellerQuery) ||
+              (s.phone || '').toLowerCase().includes(sellerQuery) ||
+              (s.pickupPincode || '').toLowerCase().includes(sellerQuery) ||
+              (s.gstOrPan || '').toLowerCase().includes(sellerQuery) ||
+              (s.payoutAccount || '').toLowerCase().includes(sellerQuery)
+            );
+          });
+          const sellersTotalPages = Math.max(1, Math.ceil(filteredSellers.length / sellersPageSize));
+          const safeSellersPage = Math.min(sellersPage, sellersTotalPages);
+          const sellersStartIdx = (safeSellersPage - 1) * sellersPageSize;
+          const paginatedSellers = filteredSellers.slice(sellersStartIdx, sellersStartIdx + sellersPageSize);
+
+          return (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h1 className="text-xl font-extrabold text-slate-900">Sellers Management ({liveSellers.length})</h1>
@@ -3679,22 +4191,145 @@ export const AdminView: React.FC<Props> = ({
                   )}
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Review seller KYC, Bank/UPI payout IDs, 10% platform commission earnings, approve/block stores, and settle payouts.
+                  Review seller KYC, India Post pincode, optional GSTIN/ID proof, and Bank/UPI details. Master Admin approves, rejects, suspends, or reactivates stores.
                 </p>
+              </div>
+              {!isMasterOwnerSignedIn && (
+                <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-semibold">
+                  <i className="fa-solid fa-lock mr-1.5 text-amber-600"></i>
+                  Seller approval actions are locked to Master Admin ({PRIMARY_STORE_OWNER_EMAIL}).
+                </div>
+              )}
+            </div>
+
+            {/* Global Platform Commission Rate Control (Master Admin) */}
+            <div className="bg-white rounded-xl border border-slate-200/80 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-9 h-9 rounded-lg bg-emerald-50 text-[#2E7D32] flex items-center justify-center shrink-0">
+                  <i className="fa-solid fa-percent text-sm"></i>
+                </span>
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-extrabold text-slate-900">
+                    Global Seller Commission:{' '}
+                    <span className="font-mono text-[#2E7D32]">{globalCommissionPercent}%</span>
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Default commission applied to Delivered seller orders (0%–50%). Override individually on any seller card below.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="relative">
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={0.5}
+                    disabled={!isMasterOwnerSignedIn || savingGlobalCommission}
+                    value={globalCommissionDraft}
+                    onChange={(e) => setGlobalCommissionDraft(e.target.value)}
+                    className="h-9 w-24 pl-2.5 pr-6 rounded-lg bg-slate-50 border border-slate-300 text-xs font-mono font-bold text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none disabled:opacity-55"
+                  />
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">
+                    %
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={!isMasterOwnerSignedIn || savingGlobalCommission}
+                  onClick={() => {
+                    const parsed = Number(globalCommissionDraft);
+                    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 50) {
+                      showModal({
+                        title: 'Invalid Commission %',
+                        message: 'Enter a global commission percentage between 0% and 50%.',
+                        type: 'error',
+                      });
+                      return;
+                    }
+                    void handleSaveGlobalCommission(Math.round(parsed * 100) / 100);
+                  }}
+                  className="h-9 px-3.5 rounded-lg bg-[#2874F0] hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 text-white text-xs font-extrabold transition whitespace-nowrap"
+                >
+                  {savingGlobalCommission ? 'Saving...' : 'Save Global %'}
+                </button>
               </div>
             </div>
 
-            {liveSellers.length === 0 ? (
+            {/* Seller Search & Status Filter Bar */}
+            <div className="bg-white rounded-xl border border-slate-200/80 p-3 space-y-2.5">
+              <div className="relative flex items-center">
+                <i className="fa-solid fa-magnifying-glass text-slate-400 text-xs absolute left-3.5 pointer-events-none"></i>
+                <input
+                  type="text"
+                  value={sellerSearch}
+                  onChange={(e) => setSellerSearch(e.target.value)}
+                  placeholder="Search sellers by store name, owner, email, phone, pincode, UPI, or GSTIN..."
+                  className="w-full h-9 pl-9 pr-8 rounded-lg bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                />
+                {sellerSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setSellerSearch('')}
+                    aria-label="Clear seller search"
+                    className="absolute right-2.5 text-slate-400 hover:text-slate-700"
+                  >
+                    <i className="fa-solid fa-xmark text-xs"></i>
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {(
+                  [
+                    { id: 'all', label: 'All Stores', count: sellerCounts.all },
+                    { id: 'pending', label: 'Pending', count: sellerCounts.pending },
+                    { id: 'approved', label: 'Approved', count: sellerCounts.approved },
+                    { id: 'rejected', label: 'Rejected', count: sellerCounts.rejected },
+                    { id: 'suspended', label: 'Suspended', count: sellerCounts.suspended },
+                  ] as { id: 'all' | SellerStatus; label: string; count: number }[]
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setSellerStatusFilter(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition inline-flex items-center gap-1.5 ${
+                      sellerStatusFilter === tab.id
+                        ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                        : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0]'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span
+                      className={`px-1.5 py-0.2 rounded text-[10px] font-extrabold tabular-nums ${
+                        sellerStatusFilter === tab.id
+                          ? 'bg-white/20 text-white'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredSellers.length === 0 ? (
               <div className="bg-white rounded-xl border border-slate-200/80 p-10 text-center space-y-2">
                 <i className="fa-solid fa-store text-3xl text-slate-300"></i>
-                <p className="text-sm font-bold text-slate-700">No sellers registered yet</p>
+                <p className="text-sm font-bold text-slate-700">
+                  {liveSellers.length === 0
+                    ? 'No sellers registered yet'
+                    : sellerSearch
+                    ? 'No sellers match your search query'
+                    : `No ${sellerStatusFilter} sellers found`}
+                </p>
                 <p className="text-xs text-slate-500">
-                  When a user registers via Become a Seller / Seller Hub, their KYC &amp; payout details will appear here.
+                  When a user applies via Sell on Smart Basket, their store details &amp; KYC will appear here with Pending status.
                 </p>
               </div>
             ) : (
               <div className="space-y-4">
-                {liveSellers.map((seller) => {
+                {paginatedSellers.map((seller) => {
                   const status = normalizeSellerStatus(seller.status);
                   const sellerProducts = products.filter(
                     (p) =>
@@ -3710,7 +4345,15 @@ export const AdminView: React.FC<Props> = ({
                       const scoped = filterOrderForSeller(ord, sellerId, seller.email, sellerProductIdSet);
                       return sum + (scoped ? scoped.total_amount : 0);
                     }, 0);
-                  const earnings = calculateSellerEarnings(sellerDeliveredSales, seller);
+                  const earnings = calculateSellerEarnings(
+                    sellerDeliveredSales,
+                    seller,
+                    globalCommissionPercent
+                  );
+                  const sellerKey = seller.docId || seller.uid || seller.id;
+                  const sellerCommDraft =
+                    sellerCommissionDraftById[sellerKey] ??
+                    (earnings.hasCustomCommission ? String(earnings.commissionPercent) : '');
                   const hasRequestedPayout = earnings.pendingPayout > 0;
                   const payoutActionAmount = hasRequestedPayout
                     ? earnings.pendingPayout
@@ -3725,7 +4368,7 @@ export const AdminView: React.FC<Props> = ({
                           : 'border-slate-200/80'
                       }`}
                     >
-                      {/* Top Header & Actions */}
+                      {/* Top Header & Master Admin Actions */}
                       <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
@@ -3734,12 +4377,20 @@ export const AdminView: React.FC<Props> = ({
                               className={`px-2 py-0.5 rounded text-[11px] font-extrabold uppercase ${
                                 status === 'approved'
                                   ? 'bg-emerald-50 text-[#2E7D32] border border-emerald-200'
-                                  : status === 'blocked'
+                                  : status === 'rejected'
                                   ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                  : status === 'suspended'
+                                  ? 'bg-slate-900 text-white border border-slate-800'
                                   : 'bg-amber-50 text-amber-800 border border-amber-200'
                               }`}
                             >
-                              {status === 'approved' ? 'Approved' : status === 'blocked' ? 'Blocked' : 'Pending Approval'}
+                              {status === 'approved'
+                                ? 'Approved'
+                                : status === 'rejected'
+                                ? 'Rejected'
+                                : status === 'suspended'
+                                ? 'Suspended'
+                                : 'Pending Approval'}
                             </span>
                             {hasRequestedPayout && (
                               <span className="px-2 py-0.5 rounded bg-amber-500 text-white text-[10px] font-extrabold uppercase tracking-wide">
@@ -3753,51 +4404,95 @@ export const AdminView: React.FC<Props> = ({
                               {sellerProductCount} listed product{sellerProductCount === 1 ? '' : 's'}
                             </span>
                           </p>
+                          {seller.rejectionReason && (status === 'rejected' || status === 'suspended') && (
+                            <p className="text-[11px] text-rose-700 font-medium">
+                              <strong>Admin Note:</strong> {seller.rejectionReason}
+                            </p>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleSellerApprovalToggle(seller, 'approved')}
-                            disabled={status === 'approved'}
-                            className={`px-3 py-2 rounded-lg text-xs font-bold transition ${
-                              status === 'approved'
-                                ? 'bg-[#2E7D32] text-white cursor-default'
-                                : 'bg-emerald-50 text-[#2E7D32] hover:bg-emerald-100'
-                            }`}
-                          >
-                            <i className="fa-solid fa-circle-check mr-1"></i>
-                            {status === 'approved' ? 'Approved' : 'Approve Seller'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSellerApprovalToggle(seller, 'pending')}
-                            disabled={status === 'pending'}
-                            className={`px-3 py-2 rounded-lg text-xs font-bold transition ${
-                              status === 'pending'
-                                ? 'bg-amber-600 text-white cursor-default'
-                                : 'bg-amber-50 text-amber-800 hover:bg-amber-100'
-                            }`}
-                          >
-                            Pending
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSellerApprovalToggle(seller, 'blocked')}
-                            disabled={status === 'blocked'}
-                            className={`px-3 py-2 rounded-lg text-xs font-bold transition ${
-                              status === 'blocked'
-                                ? 'bg-rose-600 text-white cursor-default'
-                                : 'bg-rose-50 text-rose-600 hover:bg-rose-100'
-                            }`}
-                          >
-                            <i className="fa-solid fa-ban mr-1"></i>
-                            {status === 'blocked' ? 'Blocked' : 'Block Seller'}
-                          </button>
+                          {status === 'pending' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={!isMasterOwnerSignedIn}
+                                onClick={() => handleSellerApprovalToggle(seller, 'approved')}
+                                className="px-3 py-2 rounded-lg text-xs font-bold bg-[#2E7D32] text-white hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed transition"
+                              >
+                                <i className="fa-solid fa-circle-check mr-1"></i>
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!isMasterOwnerSignedIn}
+                                onClick={() => {
+                                  setRejectSellerReason(seller.rejectionReason || '');
+                                  setRejectingSellerModal(seller);
+                                }}
+                                className="px-3 py-2 rounded-lg text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-45 disabled:cursor-not-allowed transition"
+                              >
+                                <i className="fa-solid fa-circle-xmark mr-1"></i>
+                                Reject
+                              </button>
+                            </>
+                          )}
+
+                          {status === 'approved' && (
+                            <button
+                              type="button"
+                              disabled={!isMasterOwnerSignedIn}
+                              onClick={() =>
+                                showModal({
+                                  title: 'Suspend Seller Store?',
+                                  message: `Suspend "${seller.storeName}"? Their products will immediately be hidden from shoppers and new product listing will be locked until you reactivate them.`,
+                                  type: 'error',
+                                  confirmText: 'Suspend Seller',
+                                  onConfirm: () => {
+                                    void handleSellerApprovalToggle(seller, 'suspended');
+                                  },
+                                })
+                              }
+                              className="px-3 py-2 rounded-lg text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-45 disabled:cursor-not-allowed transition"
+                            >
+                              <i className="fa-solid fa-ban mr-1"></i>
+                              Suspend
+                            </button>
+                          )}
+
+                          {(status === 'suspended' || status === 'rejected') && (
+                            <button
+                              type="button"
+                              disabled={!isMasterOwnerSignedIn}
+                              onClick={() =>
+                                handleSellerApprovalToggle(seller, 'approved', { isReactivate: true })
+                              }
+                              className="px-3 py-2 rounded-lg text-xs font-bold bg-[#2E7D32] text-white hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed transition"
+                            >
+                              <i className="fa-solid fa-rotate-right mr-1"></i>
+                              {status === 'suspended' ? 'Reactivate' : 'Approve & Activate'}
+                            </button>
+                          )}
+
+                          {status === 'suspended' && (
+                            <button
+                              type="button"
+                              disabled={!isMasterOwnerSignedIn}
+                              onClick={() => {
+                                setRejectSellerReason(seller.rejectionReason || '');
+                                setRejectingSellerModal(seller);
+                              }}
+                              className="px-3 py-2 rounded-lg text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 disabled:opacity-45 disabled:cursor-not-allowed transition"
+                            >
+                              <i className="fa-solid fa-circle-xmark mr-1"></i>
+                              Reject
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => handleMarkSellerPayoutPaid(seller, payoutActionAmount)}
-                            disabled={payoutActionAmount <= 0}
+                            disabled={!isMasterOwnerSignedIn || payoutActionAmount <= 0}
                             className="px-3.5 py-2 rounded-lg bg-[#2874F0] text-white text-xs font-extrabold hover:bg-[#1e60d5] disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed transition inline-flex items-center gap-1.5"
                           >
                             <i className="fa-solid fa-money-check-dollar"></i>
@@ -3830,10 +4525,32 @@ export const AdminView: React.FC<Props> = ({
                           )}
                         </div>
                         <div>
-                          <p className="text-[10px] font-bold uppercase text-slate-400">GSTIN / Tax KYC</p>
+                          <p className="text-[10px] font-bold uppercase text-slate-400">Optional GSTIN &amp; ID Proof</p>
                           <p className="font-mono font-bold text-slate-800 mt-0.5">
-                            {seller.gstOrPan || 'Not Provided'}
+                            {seller.gstOrPan || 'GSTIN Not Provided'}
                           </p>
+                          {seller.idProofPhoto ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSellerIdProofPreview({
+                                  storeName: seller.storeName,
+                                  label: seller.idProofLabel || 'Uploaded ID Proof',
+                                  photo: seller.idProofPhoto!,
+                                })
+                              }
+                              className="mt-1.5 inline-flex items-center gap-2 px-2 py-1 rounded-lg bg-white border border-blue-200 text-[#2874F0] hover:bg-blue-50 text-[11px] font-bold transition"
+                            >
+                              <img
+                                src={seller.idProofPhoto}
+                                alt="Seller ID proof"
+                                className="w-6 h-6 rounded object-cover border border-slate-200"
+                              />
+                              <span>View ID Proof</span>
+                            </button>
+                          ) : (
+                            <p className="text-[11px] text-slate-400 mt-0.5">ID Proof: Not uploaded</p>
+                          )}
                         </div>
                         <div>
                           <p className="text-[10px] font-bold uppercase text-slate-400">Bank Account / UPI ID</p>
@@ -3848,6 +4565,75 @@ export const AdminView: React.FC<Props> = ({
                         </div>
                       </div>
 
+                      {/* Per-Seller Commission Override & Earnings Strip */}
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-blue-50/50 border border-blue-100 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-slate-700">Commission Rate:</span>
+                          <span
+                            className={`px-2 py-0.5 rounded font-mono text-[11px] font-extrabold ${
+                              earnings.hasCustomCommission
+                                ? 'bg-[#2874F0] text-white'
+                                : 'bg-white border border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {earnings.commissionPercent}% {earnings.hasCustomCommission ? 'Custom' : 'Global Default'}
+                          </span>
+                        </div>
+                        {isMasterOwnerSignedIn && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="number"
+                              min={0}
+                              max={50}
+                              step={0.5}
+                              placeholder={`${globalCommissionPercent}%`}
+                              value={sellerCommDraft}
+                              onChange={(e) =>
+                                setSellerCommissionDraftById((prev) => ({
+                                  ...prev,
+                                  [sellerKey]: e.target.value,
+                                }))
+                              }
+                              className="h-8 w-20 px-2 rounded-lg bg-white border border-slate-300 text-xs font-mono font-bold text-slate-900 focus:border-[#2874F0] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingSellerCommissionId === sellerKey}
+                              onClick={() => {
+                                const raw = sellerCommDraft.trim();
+                                if (raw === '') {
+                                  void handleSaveSellerCommission(seller, null);
+                                  return;
+                                }
+                                const parsed = Number(raw);
+                                if (!Number.isFinite(parsed) || parsed < 0 || parsed > 50) {
+                                  showModal({
+                                    title: 'Invalid Commission %',
+                                    message: 'Commission must be between 0% and 50%.',
+                                    type: 'error',
+                                  });
+                                  return;
+                                }
+                                void handleSaveSellerCommission(seller, Math.round(parsed * 100) / 100);
+                              }}
+                              className="h-8 px-2.5 rounded-lg bg-[#2874F0] hover:bg-blue-700 text-white text-[11px] font-bold transition"
+                            >
+                              {savingSellerCommissionId === sellerKey ? 'Saving...' : 'Save %'}
+                            </button>
+                            {earnings.hasCustomCommission && (
+                              <button
+                                type="button"
+                                disabled={savingSellerCommissionId === sellerKey}
+                                onClick={() => void handleSaveSellerCommission(seller, null)}
+                                className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-bold transition"
+                              >
+                                Use Global
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
                       {/* Seller Earnings & Pending Payout Strip */}
                       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
                         <div className="rounded-lg border border-slate-200/80 px-3 py-2">
@@ -3857,7 +4643,9 @@ export const AdminView: React.FC<Props> = ({
                           </p>
                         </div>
                         <div className="rounded-lg border border-rose-100 bg-rose-50/40 px-3 py-2">
-                          <p className="text-[10px] font-semibold text-rose-700">Platform Fee (10%)</p>
+                          <p className="text-[10px] font-semibold text-rose-700">
+                            Commission ({earnings.commissionPercent}%)
+                          </p>
                           <p className="font-mono font-extrabold text-rose-700 tabular-nums mt-0.5">
                             {formatINR(earnings.platformFee)}
                           </p>
@@ -3886,7 +4674,7 @@ export const AdminView: React.FC<Props> = ({
                               hasRequestedPayout ? 'text-amber-900' : 'text-slate-500'
                             }`}
                           >
-                            {hasRequestedPayout ? 'Pending Payout' : 'Unsettled Balance'}
+                            {hasRequestedPayout ? 'Pending Payout' : 'Available Balance'}
                           </p>
                           <p
                             className={`font-mono font-extrabold tabular-nums mt-0.5 ${
@@ -3900,10 +4688,150 @@ export const AdminView: React.FC<Props> = ({
                     </div>
                   );
                 })}
+
+                {filteredSellers.length > 8 && (
+                  <div className="bg-white rounded-xl border border-slate-200/80 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-600 font-medium tabular-nums">
+                      Showing {sellersStartIdx + 1}–{Math.min(sellersStartIdx + sellersPageSize, filteredSellers.length)} of{' '}
+                      {filteredSellers.length} sellers
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {sellersStartIdx + sellersPageSize < filteredSellers.length && (
+                        <button
+                          type="button"
+                          onClick={() => setSellersPageSize((s) => s + 8)}
+                          className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] hover:bg-blue-100 font-bold transition"
+                        >
+                          Load More (+8)
+                        </button>
+                      )}
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={safeSellersPage <= 1}
+                          onClick={() => setSellersPage((p) => Math.max(1, p - 1))}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold disabled:opacity-45 hover:border-[#2874F0]"
+                        >
+                          Prev
+                        </button>
+                        <span className="px-2 font-mono text-[11px] font-bold text-slate-600 tabular-nums">
+                          {safeSellersPage} / {sellersTotalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeSellersPage >= sellersTotalPages}
+                          onClick={() => setSellersPage((p) => Math.min(sellersTotalPages, p + 1))}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-bold disabled:opacity-45 hover:border-[#2874F0]"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Reject Seller Reason Modal */}
+            {rejectingSellerModal && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs">
+                <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+                    <div>
+                      <h2 className="text-sm font-extrabold text-slate-900">
+                        Reject Seller Application
+                      </h2>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        {rejectingSellerModal.storeName} · {rejectingSellerModal.email}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setRejectingSellerModal(null)}
+                      className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100"
+                    >
+                      <i className="fa-solid fa-xmark"></i>
+                    </button>
+                  </div>
+                  <div className="p-5 space-y-3">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Rejection Reason <span className="text-slate-400 font-normal">(shown to seller so they can fix &amp; re-apply)</span>
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={rejectSellerReason}
+                      onChange={(e) => setRejectSellerReason(e.target.value)}
+                      placeholder="e.g. Pickup address incomplete or UPI/Bank details need verification."
+                      className="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setRejectingSellerModal(null)}
+                        className="px-4 py-2 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const target = rejectingSellerModal;
+                          const reason = rejectSellerReason.trim();
+                          setRejectingSellerModal(null);
+                          await handleSellerApprovalToggle(target, 'rejected', {
+                            rejectionReason: reason,
+                          });
+                        }}
+                        className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700"
+                      >
+                        Confirm Rejection
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Seller ID Proof Preview Modal */}
+            {sellerIdProofPreview && (
+              <div
+                onClick={() => setSellerIdProofPreview(null)}
+                className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs"
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-lg bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden"
+                >
+                  <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+                    <div>
+                      <h2 className="text-sm font-extrabold text-slate-900">
+                        {sellerIdProofPreview.storeName} — ID Proof
+                      </h2>
+                      <p className="text-[11px] text-slate-500">
+                        {sellerIdProofPreview.label || 'Uploaded KYC Document'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSellerIdProofPreview(null)}
+                      className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100"
+                    >
+                      <i className="fa-solid fa-xmark"></i>
+                    </button>
+                  </div>
+                  <div className="p-4 bg-slate-50 flex items-center justify-center">
+                    <img
+                      src={sellerIdProofPreview.photo}
+                      alt="Seller KYC ID proof"
+                      className="max-h-[70vh] w-auto rounded-xl border border-slate-200 bg-white object-contain"
+                    />
+                  </div>
+                </div>
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {adminTab === 'users' && (
           <AdminUsersPanel
@@ -3915,137 +4843,143 @@ export const AdminView: React.FC<Props> = ({
         )}
 
         {adminTab === 'settings' && (
-          <div className="max-w-4xl grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-            {/* Store Banner (Home Screen) — Firestore settings/banner */}
-            <form
-              onSubmit={handleSaveStoreBanner}
-              className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
-                    Store Banner (Home Screen)
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Saved to Firestore (<span className="font-mono">settings/banner</span>). Leave blank to hide all promo banners from Home.
+          <div className="space-y-5 max-w-5xl">
+            {/* Settings Sub-Tab Navigation: Store & Security vs Banners & Offers vs Audit Logs */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-xl font-extrabold text-slate-900">
+                  {settingsSubTab === 'banners_offers'
+                    ? 'Banners & Offers'
+                    : settingsSubTab === 'audit_logs'
+                    ? 'Admin Activity Audit Logs'
+                    : 'Store Settings & Security'}
+                </h1>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {settingsSubTab === 'banners_offers'
+                    ? 'Manage promotional Home Screen banners and push live broadcast notifications to all Smart Basket customers.'
+                    : settingsSubTab === 'audit_logs'
+                    ? 'Immutable Firestore admin_logs trail capturing seller approvals, payouts, cancellations/refunds, settings & promo codes.'
+                    : 'Configure Store Profile, GSTIN, Firebase Admin RBAC, Fraud Protection & Store Backups.'}
+                </p>
+              </div>
+              <div className="inline-flex flex-wrap rounded-xl bg-slate-200/80 p-1 text-xs font-extrabold">
+                <button
+                  type="button"
+                  onClick={() => setSettingsSubTab('store')}
+                  className={`px-3 py-2 rounded-lg transition inline-flex items-center gap-1.5 ${
+                    settingsSubTab === 'store'
+                      ? 'bg-white text-[#2874F0] shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <i className="fa-solid fa-gear text-[11px]"></i>
+                  <span>Store &amp; Security</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsSubTab('banners_offers')}
+                  className={`px-3 py-2 rounded-lg transition inline-flex items-center gap-1.5 ${
+                    settingsSubTab === 'banners_offers'
+                      ? 'bg-white text-[#2874F0] shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <i className="fa-solid fa-bullhorn text-[11px]"></i>
+                  <span>Banners &amp; Offers</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsSubTab('audit_logs')}
+                  className={`px-3 py-2 rounded-lg transition inline-flex items-center gap-1.5 ${
+                    settingsSubTab === 'audit_logs'
+                      ? 'bg-white text-[#2874F0] shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <i className="fa-solid fa-clipboard-list text-[11px]"></i>
+                  <span>Audit Logs ({liveAdminLogs.length})</span>
+                </button>
+              </div>
+            </div>
+
+            {settingsSubTab === 'banners_offers' ? (
+              <div className="space-y-6">
+                <AdminBannersPanel
+                  storeBanner={storeBanner}
+                  isMasterAdmin={isMasterOwnerSignedIn}
+                  masterAdminEmail={PRIMARY_STORE_OWNER_EMAIL}
+                  onBannersSaved={(nextBanner) => setStoreBanner(nextBanner)}
+                  onToast={(text, type) =>
+                    showModal({
+                      title:
+                        type === 'error'
+                          ? 'Banner Action Blocked'
+                          : 'Home Banner Updated',
+                      message: text,
+                      type: type || 'success',
+                    })
+                  }
+                />
+                <AdminBroadcastPanel
+                  broadcasts={broadcastNotifications}
+                  isMasterAdmin={isMasterOwnerSignedIn}
+                  masterAdminEmail={PRIMARY_STORE_OWNER_EMAIL}
+                  onToast={(text, type) =>
+                    showModal({
+                      title: type === 'error' ? 'Broadcast Error' : 'Notification Broadcast',
+                      message: text,
+                      type: type || 'success',
+                    })
+                  }
+                />
+              </div>
+            ) : settingsSubTab === 'audit_logs' ? (
+              <AdminAuditLogsPanel
+                logs={liveAdminLogs}
+                masterAdminEmail={PRIMARY_STORE_OWNER_EMAIL}
+              />
+            ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+              {/* Quick shortcut card into Banners & Offers */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                      Homepage Banners &amp; Broadcasts
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Add/toggle multiple promotional Home banners and send in-app customer notifications.
+                    </p>
+                  </div>
+                  <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-[11px] font-extrabold text-[#2874F0] shrink-0">
+                    {broadcastNotifications.length} Broadcasts
+                  </span>
+                </div>
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs text-slate-600 space-y-1">
+                  <p className="font-bold text-slate-800">
+                    <i className="fa-solid fa-images text-[#2874F0] mr-1.5"></i>
+                    Active Home Banners:{' '}
+                    <span className="font-mono text-[#2E7D32]">
+                      {storeBanner?.banners
+                        ? storeBanner.banners.filter((b) => b.active).length
+                        : storeBanner && (storeBanner.title || storeBanner.imageUrl) && storeBanner.active !== false
+                        ? 1
+                        : 0}
+                    </span>
+                  </p>
+                  <p>
+                    Open the <strong>Banners &amp; Offers</strong> tab to add banners, toggle them live/hidden, or push instant customer broadcasts.
                   </p>
                 </div>
-                {storeBanner && (storeBanner.title || storeBanner.imageUrl) && (
-                  <span className="text-[11px] font-bold text-[#2E7D32] shrink-0">Live</span>
-                )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Banner Title
-                </label>
-                <input
-                  type="text"
-                  value={bannerTitle}
-                  onChange={(e) => setBannerTitle(e.target.value)}
-                  placeholder="e.g. Festive Deals Live Now"
-                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Subtitle (optional)
-                </label>
-                <input
-                  type="text"
-                  value={bannerSubtitle}
-                  onChange={(e) => setBannerSubtitle(e.target.value)}
-                  placeholder="Short description shown on the banner"
-                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    Banner Image URL
-                  </label>
-                  <label className="text-[11px] font-bold text-[#2874F0] hover:underline cursor-pointer">
-                    <i className="fa-solid fa-upload mr-1"></i>
-                    {bannerUploading ? 'Compressing...' : 'Upload Image'}
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleBannerPhotoUpload}
-                      disabled={bannerUploading}
-                      className="hidden"
-                    />
-                  </label>
-                </div>
-                <input
-                  type="text"
-                  value={bannerImageUrl}
-                  onChange={(e) => setBannerImageUrl(e.target.value)}
-                  placeholder="https://example.com/banner.jpg (or leave blank)"
-                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
-              </div>
-
-              {/* Live Preview */}
-              <div className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50">
-                {bannerImageUrl.trim() || bannerTitle.trim() ? (
-                  bannerImageUrl.trim() ? (
-                    <div className="relative aspect-[16/6] bg-slate-200">
-                      <img
-                        src={bannerImageUrl.trim()}
-                        alt={bannerTitle || 'Banner preview'}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
-                      {(bannerTitle.trim() || bannerSubtitle.trim()) && (
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex flex-col justify-end p-3">
-                          {bannerTitle.trim() && (
-                            <p className="text-sm font-extrabold text-white leading-tight">
-                              {bannerTitle.trim()}
-                            </p>
-                          )}
-                          {bannerSubtitle.trim() && (
-                            <p className="text-[11px] text-white/90 line-clamp-1 mt-0.5">
-                              {bannerSubtitle.trim()}
-                            </p>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="p-4 bg-[#2874F0] text-white">
-                      <p className="text-sm font-extrabold">{bannerTitle.trim()}</p>
-                      {bannerSubtitle.trim() && (
-                        <p className="text-xs text-blue-100 mt-0.5">{bannerSubtitle.trim()}</p>
-                      )}
-                    </div>
-                  )
-                ) : (
-                  <div className="p-4 text-center text-xs text-slate-500">
-                    No active banner — Home Screen stays clean without promotional ads.
-                  </div>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2.5 pt-1">
                 <button
-                  type="submit"
-                  className="flex-1 h-11 rounded-xl bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition"
+                  type="button"
+                  onClick={() => setSettingsSubTab('banners_offers')}
+                  className="w-full h-11 rounded-xl bg-[#2874F0] hover:bg-[#1e60d5] text-white text-sm font-bold transition inline-flex items-center justify-center gap-2"
                 >
-                  Save Store Banner
+                  <i className="fa-solid fa-bullhorn"></i>
+                  <span>Open Banners &amp; Offers Manager</span>
                 </button>
-                {(storeBanner || bannerTitle || bannerSubtitle || bannerImageUrl) && (
-                  <button
-                    type="button"
-                    onClick={handleClearStoreBanner}
-                    className="h-11 px-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold hover:bg-rose-100 transition whitespace-nowrap"
-                  >
-                    Remove
-                  </button>
-                )}
               </div>
-            </form>
 
             {/* Firestore Store Settings & Authorized Firebase Admins (RBAC) */}
             <div className="space-y-4">
@@ -4241,21 +5175,20 @@ export const AdminView: React.FC<Props> = ({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* 2FA Policies */}
+                {/* Master Admin Google Sign-In Lock & Payout Security */}
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
                   <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
-                    2FA Security Enforcement
+                    Admin Access &amp; Payout Security
                   </p>
-                  <label className="flex items-center justify-between gap-3 text-xs font-semibold text-slate-800 cursor-pointer">
-                    <span>Require 2FA Verification for Admin Portal</span>
-                    <input
-                      type="checkbox"
-                      checked={securitySettings.requireAdmin2FA}
-                      disabled={savingSecurity}
-                      onChange={(e) => handleToggleSecurityFlag('requireAdmin2FA', e.target.checked)}
-                      className="w-4 h-4 accent-[#2874F0]"
-                    />
-                  </label>
+                  <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-[11px] text-emerald-900 space-y-1">
+                    <p className="font-extrabold flex items-center gap-1.5">
+                      <i className="fa-solid fa-shield-check text-[#2E7D32]"></i>
+                      <span>Strict Master Admin Lock Active</span>
+                    </p>
+                    <p className="text-emerald-800 leading-relaxed">
+                      Locked exclusively to <span className="font-mono font-bold">{PRIMARY_STORE_OWNER_EMAIL}</span> and active Firestore <span className="font-mono font-bold">admins</span> records via Google Sign-In (no extra 2FA login lockout).
+                    </p>
+                  </div>
                   <label className="flex items-center justify-between gap-3 text-xs font-semibold text-slate-800 cursor-pointer">
                     <span>Require 2FA Verification for Seller Payouts</span>
                     <input
@@ -4268,6 +5201,19 @@ export const AdminView: React.FC<Props> = ({
                       className="w-4 h-4 accent-[#2874F0]"
                     />
                   </label>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsSubTab('audit_logs')}
+                    className="w-full py-2 px-3 rounded-lg bg-white border border-slate-200 hover:border-[#2874F0] text-[#2874F0] text-xs font-bold transition flex items-center justify-between"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <i className="fa-solid fa-clipboard-list"></i>
+                      <span>Open Admin Activity Audit Logs</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-blue-50 text-[10px] font-extrabold tabular-nums">
+                      {liveAdminLogs.length}
+                    </span>
+                  </button>
                 </div>
 
                 {/* Blocked Pincodes */}
@@ -4421,6 +5367,8 @@ export const AdminView: React.FC<Props> = ({
                 }
               />
             </div>
+            </div>
+            )}
           </div>
         )}
 
@@ -4432,7 +5380,12 @@ export const AdminView: React.FC<Props> = ({
             deliveryBoys={liveDeliveryBoys}
             payoutRequests={livePayoutRequests}
             adminUsername={activeAdminDisplayName}
+            globalCommissionPercent={globalCommissionPercent}
+            isMasterAdmin={isMasterOwnerSignedIn}
+            onSaveGlobalCommission={handleSaveGlobalCommission}
+            onSaveSellerCommission={handleSaveSellerCommission}
             onMarkPayoutPaid={handleFinanceMarkPayoutPaid}
+            onRejectPayout={handleFinanceRejectPayout}
             onSettleRiderCod={handleFinanceSettleRiderCod}
             showModal={showModal}
           />
@@ -4440,8 +5393,23 @@ export const AdminView: React.FC<Props> = ({
 
         {adminTab === 'promos' && (
           <div className="space-y-6">
+            <AdminBannersPanel
+              storeBanner={storeBanner}
+              isMasterAdmin={isMasterOwnerSignedIn}
+              masterAdminEmail={PRIMARY_STORE_OWNER_EMAIL}
+              onBannersSaved={(nextBanner) => setStoreBanner(nextBanner)}
+              onToast={(text, type) =>
+                showModal({
+                  title: type === 'error' ? 'Banner Action Blocked' : 'Home Banner Updated',
+                  message: text,
+                  type: type || 'success',
+                })
+              }
+            />
             <AdminBroadcastPanel
               broadcasts={broadcastNotifications}
+              isMasterAdmin={isMasterOwnerSignedIn}
+              masterAdminEmail={PRIMARY_STORE_OWNER_EMAIL}
               onToast={(text, type) =>
                 showModal({
                   title: type === 'error' ? 'Broadcast Error' : 'Notification Broadcast',

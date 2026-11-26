@@ -50,6 +50,7 @@ import {
   extractPincodeFromAddress,
   formatINR,
   getOrderParcelCode,
+  getOrderStatusLabel,
   isOnlinePaidOrder,
 } from '../types';
 import {
@@ -1843,7 +1844,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                           ? 'Delivered'
                           : isOutForDelivery
                           ? 'Out for Delivery'
-                          : 'Packed / Ready for Pickup'}
+                          : `${getOrderStatusLabel(order.status)} · Ready for Pickup`}
                       </span>
                     </div>
                     <span className="text-[11px] font-medium text-slate-500 flex items-center gap-1 tabular-nums">

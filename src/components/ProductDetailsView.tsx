@@ -15,6 +15,7 @@ import {
   getProductGalleryImages,
 } from '../types';
 import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
+import { getSimilarProducts } from '../utils/recommendations';
 
 interface Props {
   product: Product;
@@ -50,6 +51,8 @@ interface Props {
   hasPriceDropAlert?: boolean;
   onTogglePriceDropAlert?: (product: Product) => void;
   recentlyViewedProducts?: Product[];
+  wishlistIds?: number[];
+  onBrowseCategory?: (catId: number) => void;
   lang?: AppLanguage;
 }
 
@@ -122,6 +125,8 @@ export const ProductDetailsView: React.FC<Props> = ({
   hasPriceDropAlert = false,
   onTogglePriceDropAlert,
   recentlyViewedProducts = [],
+  wishlistIds = [],
+  onBrowseCategory,
   lang = 'en',
 }) => {
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
@@ -279,12 +284,19 @@ export const ProductDetailsView: React.FC<Props> = ({
     return rows;
   }, [detailCategory, sellerDisplayName, product.stock, variantGroups, lang]);
 
-  // Similar products strictly from the same category
-  const similarProducts = useMemo(() => {
-    return allProducts
-      .filter((p) => p.id !== product.id && p.cat_id === product.cat_id)
-      .slice(0, 8);
-  }, [allProducts, product.id, product.cat_id]);
+  // Live Firestore Similar Products (same category first, ranked by keyword/price/rating similarity)
+  const similarProductsResult = useMemo(
+    () =>
+      getSimilarProducts({
+        product,
+        allProducts,
+        reviewStats: productReviewStats,
+        limit: 8,
+      }),
+    [product, allProducts, productReviewStats]
+  );
+  const similarProducts = similarProductsResult.products;
+  const similarSameCategoryCount = similarProductsResult.sameCategoryCount;
 
   // Recently viewed shelf excluding current product
   const otherRecentlyViewed = useMemo(() => {
@@ -1251,21 +1263,40 @@ export const ProductDetailsView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Bottom "Similar / Recommended Products" Horizontal Row from Same Category */}
+        {/* Bottom "Similar Products" Horizontal Row from Live Firestore Catalog */}
         {similarProducts.length > 0 && (
           <section className="bg-white sm:rounded-xl border-y sm:border border-slate-200/80 p-4">
-            <div className="flex items-center justify-between mb-3">
-              <div>
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="min-w-0">
                 <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                  {lang === 'hi' ? 'मिलते-जुलते प्रोडक्ट्स' : 'Similar Products'}
+                  {t(lang, 'similarProducts')}
                 </h2>
-                <p className="text-[11px] text-slate-500">
-                  {lang === 'hi' ? `${detailCategory} में और देखें` : `More from ${detailCategory}`}
+                <p className="text-[11px] text-slate-500 truncate">
+                  {similarSameCategoryCount === similarProducts.length
+                    ? lang === 'hi'
+                      ? `${detailCategory} में और देखें`
+                      : `More from ${detailCategory}`
+                    : similarSameCategoryCount > 0
+                    ? lang === 'hi'
+                      ? `${detailCategory} और मिलते-जुलते प्रोडक्ट्स`
+                      : `From ${detailCategory} & similar live picks`
+                    : t(lang, 'relatedCatalogPicks')}
                 </p>
               </div>
-              <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
-                {similarProducts.length} {lang === 'hi' ? 'आइटम' : 'items'}
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                  {similarProducts.length} {lang === 'hi' ? 'आइटम' : 'items'}
+                </span>
+                {onBrowseCategory && (
+                  <button
+                    type="button"
+                    onClick={() => onBrowseCategory(product.cat_id)}
+                    className="px-2.5 py-1 rounded-md bg-[#2874F0] hover:bg-[#1e60d5] text-white text-[11px] font-bold transition whitespace-nowrap"
+                  >
+                    {t(lang, 'viewAll')}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="flex items-stretch gap-2.5 sm:gap-3 overflow-x-auto no-scrollbar pb-1">
@@ -1274,12 +1305,22 @@ export const ProductDetailsView: React.FC<Props> = ({
                 const simDiscount = getDiscountPercent(sim.price, simMrp);
                 const simStats = productReviewStats.get(sim.id);
                 const simOut = sim.stock <= 0;
+                const simWishlisted = wishlistIds.includes(sim.id);
+                const rawSimCat = categories.find((c) => c.id === sim.cat_id)?.name;
+                const simCatLabel = rawSimCat ? getLocalizedCategoryName(rawSimCat, lang) : '';
                 return (
-                  <button
+                  <div
                     key={sim.docId || sim.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => onOpenProduct(sim)}
-                    className="w-36 sm:w-44 shrink-0 rounded-lg border border-slate-200/80 bg-white hover:border-[#2874F0]/50 overflow-hidden text-left flex flex-col transition group"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onOpenProduct(sim);
+                      }
+                    }}
+                    className="w-40 sm:w-48 shrink-0 rounded-lg border border-slate-200/80 bg-white hover:border-[#2874F0]/50 hover:shadow-sm overflow-hidden text-left flex flex-col transition group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2874F0]"
                   >
                     <div className="relative aspect-square bg-slate-50 p-2 overflow-hidden">
                       <img
@@ -1290,6 +1331,21 @@ export const ProductDetailsView: React.FC<Props> = ({
                           simOut ? 'opacity-50 grayscale' : ''
                         }`}
                       />
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleWishlist(sim.id);
+                        }}
+                        aria-label={simWishlisted ? 'Remove from wishlist' : 'Add to wishlist'}
+                        className={`absolute top-2.5 right-2.5 w-7 h-7 rounded-full bg-white/95 border border-slate-200/80 shadow-xs flex items-center justify-center transition active:scale-90 ${
+                          simWishlisted ? 'text-[#E53935]' : 'text-slate-400 hover:text-[#E53935]'
+                        }`}
+                      >
+                        <i
+                          className={`${simWishlisted ? 'fa-solid' : 'fa-regular'} fa-heart text-[11px]`}
+                        ></i>
+                      </button>
                       {simOut && (
                         <span className="absolute bottom-2 left-2 right-2 text-center py-0.5 rounded bg-slate-900/85 text-white text-[9px] font-bold">
                           {t(lang, 'outOfStock')}
@@ -1297,6 +1353,11 @@ export const ProductDetailsView: React.FC<Props> = ({
                       )}
                     </div>
                     <div className="p-2.5 flex-1 flex flex-col">
+                      {simCatLabel && (
+                        <span className="text-[10px] font-semibold text-slate-400 truncate mb-0.5">
+                          {simCatLabel}
+                        </span>
+                      )}
                       <p className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug group-hover:text-[#2874F0]">
                         {sim.name}
                       </p>
@@ -1311,10 +1372,15 @@ export const ProductDetailsView: React.FC<Props> = ({
                           </span>
                         </div>
                       )}
-                      <div className="mt-auto pt-1.5 flex flex-wrap items-baseline gap-x-1.5">
+                      <div className="mt-auto pt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
                         <span className="text-xs sm:text-sm font-extrabold text-slate-900 font-mono tabular-nums">
                           {formatINR(sim.price)}
                         </span>
+                        {simMrp > sim.price && (
+                          <span className="text-[10px] text-slate-400 line-through font-mono tabular-nums">
+                            {formatINR(simMrp)}
+                          </span>
+                        )}
                         {simDiscount > 0 && (
                           <span className="text-[10px] font-bold text-[#2E7D32] tabular-nums">
                             {simDiscount}% {t(lang, 'offLabel')}
@@ -1322,7 +1388,7 @@ export const ProductDetailsView: React.FC<Props> = ({
                         )}
                       </div>
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>

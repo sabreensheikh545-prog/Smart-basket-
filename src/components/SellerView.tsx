@@ -14,9 +14,13 @@ import {
   registerOrUpdateSellerFirestore,
   requestSellerPayoutFirestore,
   saveProductFirestore,
+  subscribeProductReviewsFirestore,
   subscribeSecuritySettingsFirestore,
   subscribeSellerOrdersFirestore,
+  subscribeSellerPayoutRequestsFirestore,
   subscribeSellerProfileFirestore,
+  subscribeStoreSettingsFirestore,
+  subscribeUserNotificationsFirestore,
   syncUserProfileFirestore,
   updateOrderStatusFirestore,
   updateOrderTrackingFirestore,
@@ -27,29 +31,38 @@ import {
   deleteProductLocal,
   getBootstrapData,
   getSellerByEmailOrUidLocal,
+  getStoreSettingsLocal,
   saveProductLocal,
   setStoredCurrentSeller,
   syncFirebaseCustomerLocal,
 } from '../store/localStore';
 import {
+  AppNotification,
   COURIER_PARTNERS,
   Category,
-  ORDER_STATUS_OPTIONS,
+  DEFAULT_SELLER_COMMISSION_PERCENT,
+  DEFAULT_STORE_SETTINGS,
+  LOW_STOCK_THRESHOLD,
   Order,
   OrderStatus,
+  PayoutRequest,
   Product,
+  ProductReview,
   SellerProfile,
+  StoreSettings,
   User,
   buildWhatsAppOrderShareUrl,
   calculateSellerEarnings,
   formatINR,
   formatVariantSpecString,
   getCourierTrackingUrl,
+  getDiscountPercent,
   getEffectiveMrp,
   getOrderStatusLabel,
   normalizeOrderStatus,
   normalizeSellerStatus,
   parseVariantSpecString,
+  sanitizeCommissionPercent,
 } from '../types';
 import {
   EmailVerificationField,
@@ -57,8 +70,10 @@ import {
   IndianPincodeField,
   MobileAvailabilityState,
 } from './IndianVerificationFields';
+import { NotificationBell } from './NotificationBell';
 import { TaxInvoiceModal } from './TaxInvoiceModal';
 import { TwoFactorModal } from './TwoFactorModal';
+import { SellerPerformanceCards } from './SellerPerformanceCards';
 import {
   PincodeLookupResult,
   isValidIndianMobile,
@@ -67,6 +82,42 @@ import {
 import { exportOrdersToCsv } from '../utils/csvExport';
 
 type SellerTab = 'dashboard' | 'products' | 'orders' | 'order_detail' | 'profile';
+
+const SELLER_FULFILLMENT_STATUS_OPTIONS: { value: OrderStatus; label: string }[] = [
+  { value: 'Confirmed', label: 'Confirmed' },
+  { value: 'Processing', label: 'Processing' },
+  { value: 'Packed', label: 'Packed (Ready for Pickup)' },
+  { value: 'Shipped', label: 'Shipped / Dispatched' },
+];
+
+const SELLER_ALLOWED_STATUS_SET = new Set<OrderStatus>([
+  'Confirmed',
+  'Processing',
+  'Packed',
+  'Shipped',
+]);
+
+function getSellerNextStage(status: OrderStatus): { status: OrderStatus; label: string } | null {
+  const norm = normalizeOrderStatus(status);
+  if (norm === 'Pending') return { status: 'Confirmed', label: 'Confirm Order' };
+  if (norm === 'Confirmed') return { status: 'Processing', label: 'Mark Processing' };
+  if (norm === 'Processing') return { status: 'Packed', label: 'Mark Packed' };
+  return null;
+}
+
+function getSellerMaskedPaymentLabel(ord: Order): { label: string; isPrepaid: boolean } {
+  const rawMethod = (ord.paymentMethod || '').toLowerCase();
+  const isPrepaid =
+    ord.paymentStatus === 'PAID' ||
+    rawMethod.includes('online') ||
+    rawMethod.includes('razorpay') ||
+    rawMethod.includes('prepaid') ||
+    rawMethod.includes('upi') ||
+    rawMethod.includes('card');
+  return isPrepaid
+    ? { label: 'Prepaid Online (Token Masked)', isPrepaid: true }
+    : { label: 'Cash on Delivery (COD)', isPrepaid: false };
+}
 
 function compressImageFileToDataUrl(file: File, maxDimension = 500, quality = 0.7): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -123,6 +174,7 @@ interface Props {
   currentUser: User | null;
   categories: Category[];
   products: Product[];
+  allReviews?: ProductReview[];
   onUserSignedIn: (user: User) => void;
   onRefresh: () => void;
   onExitSeller: () => void;
@@ -141,6 +193,7 @@ export const SellerView: React.FC<Props> = ({
   currentUser,
   categories,
   products,
+  allReviews,
   onUserSignedIn,
   onRefresh,
   onExitSeller,
@@ -155,6 +208,7 @@ export const SellerView: React.FC<Props> = ({
   const [sellerTab, setSellerTab] = useState<SellerTab>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sellerOrders, setSellerOrders] = useState<Order[]>([]);
+  const [fallbackReviews, setFallbackReviews] = useState<ProductReview[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
   const [trackingModalOrder, setTrackingModalOrder] = useState<Order | null>(null);
   const [invoiceModalOrder, setInvoiceModalOrder] = useState<Order | null>(null);
@@ -184,12 +238,23 @@ export const SellerView: React.FC<Props> = ({
   });
   const [verifiedSellerEmail, setVerifiedSellerEmail] = useState<string | null>(null);
   const [pickupAddress, setPickupAddress] = useState('');
-  const [pickupPincode, setPickupPincode] = useState('');
+  const [pickupPincode, setPickupPincode] = useState('110039');
   const [sellerPostOffice, setSellerPostOffice] = useState('');
   const [sellerPincodeResult, setSellerPincodeResult] = useState<PincodeLookupResult | null>(null);
   const [gstOrPan, setGstOrPan] = useState('');
+  const [idProofPhoto, setIdProofPhoto] = useState('');
+  const [idProofLabel, setIdProofLabel] = useState('');
+  const [idProofUploading, setIdProofUploading] = useState(false);
   const [payoutAccount, setPayoutAccount] = useState('');
   const [regError, setRegError] = useState('');
+  const [sellerNotifications, setSellerNotifications] = useState<AppNotification[]>([]);
+  const [productsFilter, setProductsFilter] = useState<'all' | 'low_stock'>('all');
+  const [storeSettings, setStoreSettings] = useState<StoreSettings>(
+    () => getStoreSettingsLocal() || DEFAULT_STORE_SETTINGS
+  );
+  const [sellerPayoutRequests, setSellerPayoutRequests] = useState<PayoutRequest[]>([]);
+  const [payoutAmountDraft, setPayoutAmountDraft] = useState<string>('');
+  const [walletHistoryTab, setWalletHistoryTab] = useState<'all' | 'orders' | 'payouts'>('all');
 
   // Product Modal State (Seller's own products only)
   const [prodModalOpen, setProdModalOpen] = useState(false);
@@ -202,7 +267,8 @@ export const SellerView: React.FC<Props> = ({
   const [prodPrice, setProdPrice] = useState('');
   const [prodMrp, setProdMrp] = useState('');
   const [prodStock, setProdStock] = useState('15');
-  const [prodImage, setProdImage] = useState(ASSETS.smartphone);
+  const [prodImages, setProdImages] = useState<string[]>([ASSETS.smartphone]);
+  const [prodImageUrlInput, setProdImageUrlInput] = useState('');
   const [imageCompressing, setImageCompressing] = useState(false);
   const [imageUploadError, setImageUploadError] = useState('');
 
@@ -211,6 +277,7 @@ export const SellerView: React.FC<Props> = ({
     let active = true;
     if (!currentUser) {
       setSellerProfile(null);
+      setSellerNotifications([]);
       setLoadingProfile(false);
       return;
     }
@@ -228,7 +295,7 @@ export const SellerView: React.FC<Props> = ({
       setVerifiedSellerEmail(null);
     }
     setPickupAddress(currentUser.address || '');
-    const pinFromAddr = (currentUser.address || '').match(/\b\d{6}\b/)?.[0] || '';
+    const pinFromAddr = (currentUser.address || '').match(/\b\d{6}\b/)?.[0] || '110039';
     setPickupPincode(pinFromAddr);
 
     const activeUid = currentUser.uid || auth.currentUser?.uid;
@@ -245,9 +312,11 @@ export const SellerView: React.FC<Props> = ({
         }
         setPickupAddress(found.pickupAddress);
         const resolvedPin =
-          found.pickupPincode || found.pickupAddress.match(/\b\d{6}\b/)?.[0] || '';
+          found.pickupPincode || found.pickupAddress.match(/\b\d{6}\b/)?.[0] || '110039';
         setPickupPincode(resolvedPin);
         setGstOrPan(found.gstOrPan || '');
+        setIdProofPhoto(found.idProofPhoto || '');
+        setIdProofLabel(found.idProofLabel || '');
         setPayoutAccount(found.payoutAccount || '');
       }
     };
@@ -270,9 +339,30 @@ export const SellerView: React.FC<Props> = ({
       }
     );
 
+    const unsubNotifs = activeUid
+      ? subscribeUserNotificationsFirestore(activeUid, (list) => {
+          if (active) setSellerNotifications(list);
+        })
+      : () => {};
+
+    const unsubPayouts = subscribeSellerPayoutRequestsFirestore(
+      activeUid || '',
+      currentUser.email,
+      (reqs) => {
+        if (active) setSellerPayoutRequests(reqs);
+      }
+    );
+
+    const unsubStoreSettings = subscribeStoreSettingsFirestore((settings) => {
+      if (active) setStoreSettings(settings);
+    });
+
     return () => {
       active = false;
       unsubProfile();
+      unsubNotifs();
+      unsubPayouts();
+      unsubStoreSettings();
     };
   }, [currentUser]);
 
@@ -290,6 +380,11 @@ export const SellerView: React.FC<Props> = ({
     if (!sellerProfile) return [];
     return products.filter((p) => isOwnProduct(p, sellerProfile));
   }, [products, sellerProfile]);
+
+  const lowStockProducts = useMemo(
+    () => myProducts.filter((p) => p.stock < LOW_STOCK_THRESHOLD),
+    [myProducts]
+  );
 
   const myProductIdsKey = useMemo(
     () =>
@@ -340,6 +435,27 @@ export const SellerView: React.FC<Props> = ({
       unsub();
     };
   }, [sellerProfile, myProductIdsKey]);
+
+  // Subscribe to live Firestore product reviews only if parent did not pass allReviews
+  useEffect(() => {
+    if (allReviews !== undefined) return;
+    const unsub = subscribeProductReviewsFirestore((list) => {
+      setFallbackReviews(list);
+    });
+    return () => unsub();
+  }, [allReviews]);
+
+  const sellerReviews = useMemo(() => {
+    const source = allReviews ?? fallbackReviews;
+    if (myProducts.length === 0 || source.length === 0) return [];
+    const prodIdSet = new Set(myProducts.map((p) => p.id));
+    const prodDocIdSet = new Set(myProducts.map((p) => p.docId).filter(Boolean) as string[]);
+    return source.filter(
+      (rev) =>
+        prodIdSet.has(rev.productId) ||
+        (Boolean(rev.productDocId) && prodDocIdSet.has(rev.productDocId as string))
+    );
+  }, [allReviews, fallbackReviews, myProducts]);
 
   // Guest seller login / signup via Firebase Auth
   const handleSellerAccountAuth = async (e: React.FormEvent) => {
@@ -499,6 +615,23 @@ export const SellerView: React.FC<Props> = ({
     isSellerPincodeVerified &&
     payoutAccount.trim().length >= 3;
 
+  const handleIdProofUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setRegError('');
+    setIdProofUploading(true);
+    try {
+      const compressed = await compressImageFileToDataUrl(file, 720, 0.72);
+      setIdProofPhoto(compressed);
+      setIdProofLabel(file.name.slice(0, 60));
+    } catch (err) {
+      setRegError(err instanceof Error ? err.message : 'Unable to process ID proof image.');
+    } finally {
+      setIdProofUploading(false);
+    }
+  };
+
   const handleSellerRegistrationOrUpdate = async (e: React.FormEvent, isProfileUpdate = false) => {
     e.preventDefault();
     if (!currentUser) return;
@@ -536,6 +669,7 @@ export const SellerView: React.FC<Props> = ({
         ? `${baseAddress}, ${postOfficeLabel ? `${postOfficeLabel}, ` : ''}${districtState}`
         : baseAddress;
 
+    const wasRejected = sellerProfile ? normalizeSellerStatus(sellerProfile.status) === 'rejected' : false;
     showLoader(isProfileUpdate ? 'Saving store & KYC profile...' : 'Submitting seller KYC registration...');
 
     const res = await registerOrUpdateSellerFirestore({
@@ -545,6 +679,8 @@ export const SellerView: React.FC<Props> = ({
       ownerName,
       phone: cleanPhone,
       gstOrPan,
+      idProofPhoto,
+      idProofLabel: idProofPhoto ? idProofLabel || 'Uploaded ID Proof' : '',
       pickupAddress: enrichedPickupAddress,
       pickupPincode: cleanPin,
       payoutAccount,
@@ -556,12 +692,18 @@ export const SellerView: React.FC<Props> = ({
       setSellerProfile({ ...res.seller, status: normalizedStatus });
       onRefresh();
       showModal({
-        title: isProfileUpdate ? 'Store & KYC Updated' : 'Seller KYC Submitted',
-        message: isProfileUpdate
-          ? 'Your seller store, KYC, and Bank/UPI payout details have been updated.'
+        title: wasRejected
+          ? 'Application Resubmitted'
+          : isProfileUpdate
+          ? 'Store & KYC Updated'
+          : 'Seller Application Submitted',
+        message: wasRejected
+          ? `${res.seller.storeName} details have been updated and resubmitted to Master Admin for approval.`
+          : isProfileUpdate
+          ? 'Your seller store, optional KYC, and Bank/UPI payout details have been updated.'
           : normalizedStatus === 'approved'
           ? `${res.seller.storeName} is approved and live! You can list your products now.`
-          : `${res.seller.storeName} has been registered with status "Pending Approval". Once approved by Smart Basket Admin, your products will appear live on the storefront.`,
+          : `${res.seller.storeName} has been saved with status "Pending Approval". Active product listing will unlock once Master Admin approves your store.`,
         type: 'success',
       });
     } else {
@@ -582,13 +724,14 @@ export const SellerView: React.FC<Props> = ({
     return () => unsub();
   }, []);
 
-  const executeSellerPayoutRequest = async (withdrawableBalance: number, savedDestination: string) => {
+  const executeSellerPayoutRequest = async (requestedAmount: number, savedDestination: string) => {
     if (!sellerProfile) return;
     showLoader('Recording payout request...');
-    const res = await requestSellerPayoutFirestore(sellerProfile, withdrawableBalance, savedDestination);
+    const res = await requestSellerPayoutFirestore(sellerProfile, requestedAmount, savedDestination);
     hideLoader();
     if (res.success && res.seller) {
       setSellerProfile({ ...res.seller, status: normalizeSellerStatus(res.seller.status) });
+      setPayoutAmountDraft('');
       onRefresh();
       showModal({
         title: 'Payout Requested',
@@ -604,7 +747,11 @@ export const SellerView: React.FC<Props> = ({
     }
   };
 
-  const handleRequestSellerPayout = (withdrawableBalance: number) => {
+  const handleRequestSellerPayout = (
+    requestedAmount: number,
+    maxWithdrawableBalance: number,
+    activeCommissionPercent: number
+  ) => {
     if (!sellerProfile) return;
     const savedDestination = (sellerProfile.payoutAccount || payoutAccount || '').trim();
     if (savedDestination.length < 3) {
@@ -617,32 +764,68 @@ export const SellerView: React.FC<Props> = ({
       });
       return;
     }
-    if (withdrawableBalance <= 0) {
+    if (maxWithdrawableBalance <= 0) {
       showModal({
-        title: 'No Withdrawable Balance',
-        message: 'Payouts are unlocked once customer orders for your products reach Delivered status (after 10% Smart Basket platform fee).',
+        title: 'No Available Balance',
+        message: `Payouts unlock only from Delivered orders (after ${activeCommissionPercent}% platform commission).`,
         type: 'info',
+      });
+      return;
+    }
+    const cleanRequested = Math.round((Number(requestedAmount) || 0) * 100) / 100;
+    if (!Number.isFinite(cleanRequested) || cleanRequested <= 0) {
+      showModal({
+        title: 'Invalid Payout Amount',
+        message: 'Enter a positive withdrawal amount to request payout.',
+        type: 'error',
+      });
+      return;
+    }
+    if (cleanRequested > maxWithdrawableBalance + 0.01) {
+      showModal({
+        title: 'Amount Exceeds Available Balance',
+        message: `You can request up to ${formatINR(maxWithdrawableBalance)} based on your Delivered orders.`,
+        type: 'error',
       });
       return;
     }
 
     if (requireSellerPayout2FA) {
-      setPendingPayout2FA({ amount: withdrawableBalance, destination: savedDestination });
+      setPendingPayout2FA({ amount: cleanRequested, destination: savedDestination });
       return;
     }
 
     showModal({
       title: 'Confirm Payout Request',
-      message: `Request withdrawal of ${formatINR(withdrawableBalance)} to "${savedDestination}"? Smart Basket Admin will review and transfer your payout.`,
+      message: `Submit payout request of ${formatINR(cleanRequested)} to "${savedDestination}"? Master Admin will review and approve or update your payout status.`,
       type: 'info',
-      confirmText: 'Request Payout',
+      confirmText: 'Submit Payout Request',
       onConfirm: () => {
-        void executeSellerPayoutRequest(withdrawableBalance, savedDestination);
+        void executeSellerPayoutRequest(cleanRequested, savedDestination);
       },
     });
   };
 
   const openProductModal = (prod?: Product) => {
+    if (!sellerProfile || normalizeSellerStatus(sellerProfile.status) !== 'approved') {
+      const currentStatus = sellerProfile ? normalizeSellerStatus(sellerProfile.status) : 'pending';
+      showModal({
+        title:
+          currentStatus === 'suspended'
+            ? 'Store Suspended'
+            : currentStatus === 'rejected'
+            ? 'Application Rejected'
+            : 'Admin Approval Required',
+        message:
+          currentStatus === 'suspended'
+            ? 'Your seller store is currently suspended. Active product listing is locked until Master Admin reactivates your account.'
+            : currentStatus === 'rejected'
+            ? 'Your seller application was rejected. Update your Store Profile & KYC details to resubmit for Master Admin approval.'
+            : 'Product listing is restricted until Smart Basket Master Admin approves your seller account.',
+        type: 'info',
+      });
+      return;
+    }
     if (prod && !isOwnProduct(prod, sellerProfile)) {
       showModal({
         title: 'Access Denied',
@@ -660,21 +843,46 @@ export const SellerView: React.FC<Props> = ({
     setProdPrice(prod ? String(prod.price) : '');
     setProdMrp(prod ? String(getEffectiveMrp(prod.price, prod.mrp)) : '');
     setProdStock(prod ? String(prod.stock) : '15');
-    setProdImage(prod ? prod.image : ASSETS.smartphone);
+    const initialGallery = prod
+      ? Array.from(
+          new Set(
+            [prod.image, ...(Array.isArray(prod.images) ? prod.images : [])]
+              .map((u) => (u || '').trim())
+              .filter(Boolean)
+          )
+        ).slice(0, 4)
+      : [ASSETS.smartphone];
+    setProdImages(initialGallery.length > 0 ? initialGallery : [ASSETS.smartphone]);
+    setProdImageUrlInput('');
     setImageCompressing(false);
     setImageUploadError('');
     setProdModalOpen(true);
   };
 
   const handleProductPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
+    const remainingSlots = Math.max(0, 4 - prodImages.length);
+    if (remainingSlots === 0) {
+      setImageUploadError('Maximum 4 product images allowed. Remove one to add another.');
+      return;
+    }
     setImageUploadError('');
     setImageCompressing(true);
     try {
-      const compressed = await compressImageFileToDataUrl(file, 500, 0.7);
-      setProdImage(compressed);
+      const toProcess = files.slice(0, remainingSlots);
+      const uploaded: string[] = [];
+      for (const file of toProcess) {
+        const compressed = await compressImageFileToDataUrl(file, 500, 0.7);
+        uploaded.push(compressed);
+      }
+      setProdImages((prev) => {
+        // If user still only had the single default placeholder, replace it on first custom upload
+        const base =
+          prev.length === 1 && prev[0] === ASSETS.smartphone && !editingProd ? [] : prev;
+        return Array.from(new Set([...base, ...uploaded])).slice(0, 4);
+      });
     } catch (err) {
       setImageUploadError(err instanceof Error ? err.message : 'Unable to process image.');
     } finally {
@@ -682,24 +890,71 @@ export const SellerView: React.FC<Props> = ({
     }
   };
 
+  const handleAddProductImageUrl = () => {
+    const clean = prodImageUrlInput.trim();
+    setImageUploadError('');
+    if (!clean) return;
+    if (!/^https?:\/\/.+/i.test(clean)) {
+      setImageUploadError('Enter a valid image URL starting with https:// or http://');
+      return;
+    }
+    if (prodImages.includes(clean)) {
+      setProdImageUrlInput('');
+      return;
+    }
+    if (prodImages.length >= 4) {
+      setImageUploadError('Maximum 4 product images allowed. Remove one before adding another.');
+      return;
+    }
+    setProdImages((prev) => {
+      const base =
+        prev.length === 1 && prev[0] === ASSETS.smartphone && !editingProd ? [] : prev;
+      return [...base, clean].slice(0, 4);
+    });
+    setProdImageUrlInput('');
+  };
+
   const handleSaveSellerProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!sellerProfile) return;
+    if (normalizeSellerStatus(sellerProfile.status) !== 'approved') {
+      showModal({
+        title: 'Admin Approval Required',
+        message: 'Only Master Admin approved sellers can list or publish products on Smart Basket.',
+        type: 'error',
+      });
+      return;
+    }
     if (editingProd && !isOwnProduct(editingProd, sellerProfile)) {
       showModal({ title: 'Access Denied', message: 'You can only modify your own products.', type: 'error' });
       return;
     }
 
     const priceNum = Number(prodPrice);
-    const mrpNum = Number(prodMrp);
-    const stockNum = Math.max(0, Math.floor(Number(prodStock)));
+    const mrpNum = prodMrp.trim() ? Number(prodMrp) : 0;
+    const rawStockNum = Number(prodStock);
     if (!prodName.trim() || !Number.isFinite(priceNum) || priceNum <= 0) {
-      showModal({ title: 'Validation Error', message: 'Enter a valid product name and selling price.', type: 'error' });
+      showModal({ title: 'Validation Error', message: 'Enter a valid product name and positive selling price.', type: 'error' });
       return;
     }
+    if (!Number.isFinite(rawStockNum) || rawStockNum < 0) {
+      showModal({ title: 'Validation Error', message: 'Product stock cannot be negative.', type: 'error' });
+      return;
+    }
+    if (prodMrp.trim() && (!Number.isFinite(mrpNum) || mrpNum < 0)) {
+      showModal({ title: 'Validation Error', message: 'Product MRP cannot be negative.', type: 'error' });
+      return;
+    }
+    const stockNum = Math.max(0, Math.floor(rawStockNum));
+    const cleanGallery = prodImages.map((u) => u.trim()).filter(Boolean).slice(0, 4);
+    if (cleanGallery.length === 0) {
+      showModal({ title: 'Validation Error', message: 'Add at least one product image.', type: 'error' });
+      return;
+    }
+    const primaryImage = cleanGallery[0];
 
-    const sellerId = sellerProfile.uid || sellerProfile.id;
-    const sellerEmail = sellerProfile.email.trim().toLowerCase();
+    const sellerId = auth.currentUser?.uid || sellerProfile.uid || sellerProfile.id;
+    const sellerEmail = (auth.currentUser?.email || sellerProfile.email).trim().toLowerCase();
     const sellerName = sellerProfile.storeName;
     const parsedVariants = parseVariantSpecString(prodVariantsSpec);
     const parsedHighlights = prodHighlightsSpec
@@ -719,17 +974,24 @@ export const SellerView: React.FC<Props> = ({
       rating: editingProd?.rating,
       reviews: editingProd?.reviews,
       stock: stockNum,
-      image: prodImage,
+      image: primaryImage,
+      images: cleanGallery,
       variants: parsedVariants.length > 0 ? parsedVariants : undefined,
       highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
       created_at: editingProd?.created_at,
       sellerId,
       sellerEmail,
       sellerName,
+      enforceSellerOwnership: true,
     });
 
     if (!fsRes.success) {
-      // Fallback to localStore if Firestore rules restrict direct product writes
+      if (fsRes.message.toLowerCase().includes('access denied')) {
+        hideLoader();
+        showModal({ title: 'Access Denied', message: fsRes.message, type: 'error' });
+        return;
+      }
+      // Fallback to localStore only if offline/network error (never when unapproved)
       const localRes = saveProductLocal({
         id: editingProd?.id || 0,
         cat_id: prodCatId,
@@ -739,7 +1001,8 @@ export const SellerView: React.FC<Props> = ({
         mrp: mrpNum > priceNum ? mrpNum : undefined,
         rating: editingProd?.rating,
         stock: stockNum,
-        image: prodImage,
+        image: primaryImage,
+        images: cleanGallery,
         variants: parsedVariants.length > 0 ? parsedVariants : undefined,
         highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
         sellerId,
@@ -760,7 +1023,14 @@ export const SellerView: React.FC<Props> = ({
     hideLoader();
     setProdModalOpen(false);
     onRefresh();
-    showModal({ title: 'Saved', message: fsRes.message, type: 'success' });
+    showModal({
+      title: stockNum < LOW_STOCK_THRESHOLD ? 'Saved · Low Stock Alert' : 'Saved',
+      message:
+        stockNum < LOW_STOCK_THRESHOLD
+          ? `${fsRes.message} Note: Stock is below ${LOW_STOCK_THRESHOLD} units (${stockNum} left) — a Low Stock Alert has been added to your notifications.`
+          : fsRes.message,
+      type: 'success',
+    });
   };
 
   const handleDeleteSellerProduct = (prod: Product) => {
@@ -775,7 +1045,15 @@ export const SellerView: React.FC<Props> = ({
       confirmText: 'Delete',
       onConfirm: async () => {
         showLoader('Deleting product...');
-        const fsRes = await deleteProductFirestore(prod);
+        const fsRes = await deleteProductFirestore(prod, {
+          uid: auth.currentUser?.uid || sellerProfile?.uid || sellerProfile?.id,
+          email: auth.currentUser?.email || sellerProfile?.email,
+        });
+        if (!fsRes.success && fsRes.message.toLowerCase().includes('access denied')) {
+          hideLoader();
+          showModal({ title: 'Access Denied', message: fsRes.message, type: 'error' });
+          return;
+        }
         if (!fsRes.success) {
           deleteProductLocal(prod.id);
         }
@@ -786,7 +1064,10 @@ export const SellerView: React.FC<Props> = ({
   };
 
   const populateTrackingDrafts = (ord: Order) => {
-    setOrderStatusDraft(normalizeOrderStatus(ord.status));
+    const normStatus = normalizeOrderStatus(ord.status);
+    setOrderStatusDraft(
+      SELLER_ALLOWED_STATUS_SET.has(normStatus) ? normStatus : 'Confirmed'
+    );
     setTrackingCourierDraft(ord.courierName || 'Delhivery');
     setTrackingIdDraft(ord.trackingId || '');
     setTrackingUrlDraft(ord.trackingUrl || '');
@@ -798,10 +1079,68 @@ export const SellerView: React.FC<Props> = ({
     setTrackingModalOrder(ord);
   };
 
+  const handleQuickSellerOrderStage = async (targetOrder: Order, nextStatus: OrderStatus) => {
+    if (!sellerOrders.some((o) => o.id === targetOrder.id)) {
+      showModal({
+        title: 'Access Denied',
+        message: 'You can only update orders that contain your listed products.',
+        type: 'error',
+      });
+      return;
+    }
+    if (!SELLER_ALLOWED_STATUS_SET.has(nextStatus)) {
+      showModal({
+        title: 'Action Not Permitted',
+        message: 'Sellers can update fulfillment stages up to Confirmed, Processing, Packed, or Shipped. Delivery completion is verified via Delivery Partner QR + OTP.',
+        type: 'error',
+      });
+      return;
+    }
+    showLoader(`Updating order #${targetOrder.id} to ${nextStatus}...`);
+    const res = await updateOrderStatusFirestore(targetOrder, nextStatus);
+    hideLoader();
+    if (res.success) {
+      setSellerOrders((prev) =>
+        prev.map((o) => (o.id === targetOrder.id ? { ...o, status: nextStatus } : o))
+      );
+      if (selectedOrderId === targetOrder.id) {
+        setOrderStatusDraft(nextStatus);
+      }
+      onRefresh();
+    }
+    showModal({
+      title: res.success ? `Order Marked ${nextStatus}` : 'Update Failed',
+      message: res.message,
+      type: res.success ? 'success' : 'error',
+    });
+  };
+
   const handleSaveSellerOrderTracking = async (targetOrder: Order, e: React.FormEvent) => {
     e.preventDefault();
+    if (!sellerOrders.some((o) => o.id === targetOrder.id)) {
+      showModal({
+        title: 'Access Denied',
+        message: 'You can only update orders that contain your listed products.',
+        type: 'error',
+      });
+      return;
+    }
+    const currentNorm = normalizeOrderStatus(targetOrder.status);
+    const isFinalizedByDeliveryOrAdmin =
+      currentNorm === 'Out for Delivery' ||
+      currentNorm === 'Delivered' ||
+      currentNorm === 'Cancelled' ||
+      currentNorm === 'Return Requested' ||
+      currentNorm === 'Return Approved' ||
+      currentNorm === 'Refunded';
+    const nextStatus = isFinalizedByDeliveryOrAdmin
+      ? currentNorm
+      : SELLER_ALLOWED_STATUS_SET.has(orderStatusDraft)
+      ? orderStatusDraft
+      : 'Confirmed';
+
     const payload = {
-      status: orderStatusDraft,
+      status: nextStatus,
       courierName: trackingCourierDraft.trim(),
       trackingId: trackingIdDraft.trim(),
       trackingUrl: trackingUrlDraft.trim(),
@@ -1150,6 +1489,57 @@ export const SellerView: React.FC<Props> = ({
                 </div>
               </div>
 
+              {/* Optional ID Proof Upload (Aadhaar / PAN / Shop License) */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      ID Proof Upload <span className="text-slate-400 font-normal">(Optional — Aadhaar / PAN / Shop License)</span>
+                    </label>
+                    <p className="text-[11px] text-slate-500">
+                      Helps Master Admin verify your store faster.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold cursor-pointer hover:bg-blue-100 shrink-0">
+                    <i className="fa-solid fa-id-card"></i>
+                    <span>{idProofUploading ? 'Uploading...' : idProofPhoto ? 'Change File' : 'Upload ID'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleIdProofUpload}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                {idProofPhoto && (
+                  <div className="flex items-center justify-between gap-3 p-2 rounded-lg bg-white border border-emerald-200">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <img
+                        src={idProofPhoto}
+                        alt="Uploaded ID proof preview"
+                        className="w-12 h-12 rounded-md object-cover border border-slate-200 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-emerald-800 truncate">
+                          {idProofLabel || 'ID Proof Attached'}
+                        </p>
+                        <p className="text-[10px] text-slate-500">Compressed &amp; ready for Admin KYC review</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIdProofPhoto('');
+                        setIdProofLabel('');
+                      }}
+                      className="px-2 py-1 rounded text-[11px] font-bold text-rose-600 hover:bg-rose-50 shrink-0"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </div>
+
               {/* Mandatory Verification Readiness Status */}
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-semibold">
                 <span className={isSellerEmailVerified ? 'text-emerald-700' : 'text-slate-500'}>
@@ -1181,17 +1571,17 @@ export const SellerView: React.FC<Props> = ({
               <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 flex items-start gap-2.5 text-[11px] text-amber-900">
                 <i className="fa-solid fa-shield-halved text-amber-600 mt-0.5 shrink-0"></i>
                 <p className="leading-relaxed">
-                  New seller registrations are created with <strong>Pending Approval</strong> status until verified by the Smart Basket Admin. Sales payouts are settled directly to your saved Bank Account / UPI ID after a 10% platform fee.
+                  New seller applications are saved with <strong>Pending Approval</strong> status. Active product listing unlocks once Master Admin approves your store. Sales payouts are calculated from Delivered orders and settled directly to your saved UPI ID / Bank Account after the configured platform commission.
                 </p>
               </div>
 
               <button
                 type="submit"
-                disabled={!canSubmitSellerForm}
+                disabled={!canSubmitSellerForm || idProofUploading}
                 className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
               >
                 <i className="fa-solid fa-store"></i>
-                <span>Submit Verified Seller Registration &amp; KYC</span>
+                <span>Apply to Sell on Smart Basket</span>
               </button>
             </form>
           </div>
@@ -1202,14 +1592,100 @@ export const SellerView: React.FC<Props> = ({
 
   // STEP 3: Active Seller Dashboard (Strictly Isolated to Seller's Own Products & Orders)
   const sellerApprovalStatus = normalizeSellerStatus(sellerProfile.status);
+  const globalCommissionPercent = sanitizeCommissionPercent(
+    storeSettings.defaultSellerCommissionPercent,
+    DEFAULT_SELLER_COMMISSION_PERCENT
+  );
   const myRevenue = sellerOrders
     .filter((o) => o.status !== 'Cancelled' && o.status !== 'Refunded')
     .reduce((sum, o) => sum + o.total_amount, 0);
   const deliveredOrders = sellerOrders.filter((o) => o.status === 'Delivered');
   const deliveredSales = deliveredOrders.reduce((sum, o) => sum + o.total_amount, 0);
-  const earnings = calculateSellerEarnings(deliveredSales, sellerProfile);
+  const earnings = calculateSellerEarnings(
+    deliveredSales,
+    sellerProfile,
+    globalCommissionPercent
+  );
   const myTotalStock = myProducts.reduce((sum, p) => sum + p.stock, 0);
   const activeOrder = sellerOrders.find((o) => o.id === selectedOrderId) || null;
+
+  // Unified Payout Requests history (live Firestore payout_requests + legacy sellerProfile.payoutHistory fallback)
+  const mergedPayoutRecords = (() => {
+    const seenIds = new Set<string>();
+    const list: {
+      id: string;
+      amount: number;
+      payoutAccount: string;
+      status: 'pending' | 'paid' | 'rejected';
+      requestedAt: string;
+      paidAt?: string;
+      rejectedAt?: string;
+      utrNumber?: string;
+      rejectionReason?: string;
+    }[] = [];
+
+    sellerPayoutRequests.forEach((req) => {
+      seenIds.add(req.id);
+      list.push({
+        id: req.id,
+        amount: req.amount,
+        payoutAccount: req.payoutAccount,
+        status: req.status,
+        requestedAt: req.requestedAt,
+        paidAt: req.paidAt,
+        rejectedAt: req.rejectedAt,
+        utrNumber: req.utrNumber,
+        rejectionReason: req.rejectionReason,
+      });
+    });
+
+    (sellerProfile.payoutHistory || []).forEach((rec) => {
+      if (seenIds.has(rec.id)) return;
+      seenIds.add(rec.id);
+      list.push({
+        id: rec.id,
+        amount: rec.amount,
+        payoutAccount: rec.payoutAccount,
+        status:
+          rec.status === 'paid'
+            ? 'paid'
+            : rec.status === 'rejected'
+            ? 'rejected'
+            : 'pending',
+        requestedAt: rec.requestedAt,
+        paidAt: rec.paidAt,
+        rejectedAt: rec.rejectedAt,
+        utrNumber: rec.utrNumber,
+        rejectionReason: rec.rejectionReason,
+      });
+    });
+
+    return list.sort(
+      (a, b) =>
+        new Date(b.paidAt || b.rejectedAt || b.requestedAt).getTime() -
+        new Date(a.paidAt || a.rejectedAt || a.requestedAt).getTime()
+    );
+  })();
+
+  const deliveredOrderTransactions = deliveredOrders.map((ord) => {
+    const gross = Math.round((Number(ord.total_amount) || 0) * 100) / 100;
+    const fee = Math.round(gross * (earnings.commissionPercent / 100) * 100) / 100;
+    const net = Math.max(0, Math.round((gross - fee) * 100) / 100);
+    return {
+      id: `ORD-${ord.id}`,
+      orderId: ord.id,
+      date: ord.deliveredAt || ord.created_at,
+      customerName: ord.name,
+      gross,
+      fee,
+      net,
+    };
+  });
+
+  const effectiveRequestedAmount =
+    payoutAmountDraft.trim() !== ''
+      ? Number(payoutAmountDraft)
+      : earnings.withdrawableBalance;
 
   return (
     <div className="min-h-screen bg-[#F1F3F6] pb-20 md:pb-10">
@@ -1255,11 +1731,36 @@ export const SellerView: React.FC<Props> = ({
                 className={`whitespace-nowrap transition ${sellerTab === t.id ? 'text-[#FFE500] font-bold' : 'hover:text-white'}`}
               >
                 {t.label}
+                {t.id === 'products' && lowStockProducts.length > 0 && (
+                  <span className="ml-1.5 px-1.5 py-0.2 rounded-full bg-[#FFE500] text-[#0F172A] text-[10px] font-extrabold tabular-nums">
+                    {lowStockProducts.length}
+                  </span>
+                )}
               </button>
             ))}
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <NotificationBell
+              notifications={sellerNotifications}
+              activePromos={[]}
+              lang="en"
+              isSignedIn={Boolean(currentUser)}
+              onOpenProducts={() => {
+                setProductsFilter('low_stock');
+                setSellerTab('products');
+              }}
+              onOpenOrder={(orderId) => {
+                const found = sellerOrders.find((o) => o.id === orderId);
+                if (found) {
+                  setSelectedOrderId(found.id);
+                  populateTrackingDrafts(found);
+                  setSellerTab('order_detail');
+                } else {
+                  setSellerTab('orders');
+                }
+              }}
+            />
             <div className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/15">
               <span className="w-7 h-7 rounded-full bg-[#FFE500] text-[#2874F0] text-xs font-extrabold flex items-center justify-center shrink-0">
                 {sellerProfile.storeName.charAt(0).toUpperCase()}
@@ -1269,8 +1770,10 @@ export const SellerView: React.FC<Props> = ({
                 <span className="text-[9px] font-bold uppercase text-blue-100">
                   {sellerApprovalStatus === 'approved'
                     ? 'Approved Seller'
-                    : sellerApprovalStatus === 'blocked'
-                    ? 'Blocked'
+                    : sellerApprovalStatus === 'rejected'
+                    ? 'Rejected'
+                    : sellerApprovalStatus === 'suspended'
+                    ? 'Suspended'
                     : 'Pending Approval'}
                 </span>
               </div>
@@ -1331,12 +1834,19 @@ export const SellerView: React.FC<Props> = ({
                 setSellerTab(item.id);
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium ${
+              className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium ${
                 sellerTab === item.id ? 'bg-blue-50 text-[#2874F0] font-bold' : 'text-slate-700 hover:bg-slate-100'
               }`}
             >
-              <i className={`fa-solid ${item.icon} w-5 text-center`}></i>
-              <span>{item.label}</span>
+              <span className="flex items-center gap-3">
+                <i className={`fa-solid ${item.icon} w-5 text-center`}></i>
+                <span>{item.label}</span>
+              </span>
+              {item.id === 'products' && lowStockProducts.length > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-extrabold tabular-nums">
+                  {lowStockProducts.length} low
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -1369,39 +1879,58 @@ export const SellerView: React.FC<Props> = ({
       <main className="max-w-6xl mx-auto px-4 py-5 space-y-6">
         {/* Seller Approval Status Notice */}
         <div
-          className={`rounded-xl border p-3.5 sm:p-4 flex items-start gap-3 ${
+          className={`rounded-xl border p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
             sellerApprovalStatus === 'approved'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : sellerApprovalStatus === 'blocked'
+              : sellerApprovalStatus === 'rejected'
               ? 'bg-rose-50 border-rose-200 text-rose-900'
+              : sellerApprovalStatus === 'suspended'
+              ? 'bg-slate-900 border-slate-800 text-white'
               : 'bg-amber-50 border-amber-200 text-amber-900'
           }`}
         >
-          <i
-            className={`fa-solid mt-0.5 text-base shrink-0 ${
-              sellerApprovalStatus === 'approved'
-                ? 'fa-circle-check text-[#2E7D32]'
-                : sellerApprovalStatus === 'blocked'
-                ? 'fa-ban text-rose-600'
-                : 'fa-clock text-amber-600'
-            }`}
-          ></i>
-          <div className="text-xs leading-relaxed">
-            <p className="font-extrabold">
-              {sellerApprovalStatus === 'approved'
-                ? 'Store Approved & Live'
-                : sellerApprovalStatus === 'blocked'
-                ? 'Seller Account Blocked by Admin'
-                : 'Pending Admin Approval'}
-            </p>
-            <p className="mt-0.5 opacity-90">
-              {sellerApprovalStatus === 'approved'
-                ? 'Your store is approved. All products you publish appear live on the Smart Basket storefront.'
-                : sellerApprovalStatus === 'blocked'
-                ? 'Your store is currently blocked by the Admin. Your products are hidden from public shoppers until re-approved.'
-                : 'Your seller profile is awaiting approval from Smart Basket Admin. You can add and edit your products now — they will go live on the storefront as soon as approved.'}
-            </p>
+          <div className="flex items-start gap-3">
+            <i
+              className={`fa-solid mt-0.5 text-base shrink-0 ${
+                sellerApprovalStatus === 'approved'
+                  ? 'fa-circle-check text-[#2E7D32]'
+                  : sellerApprovalStatus === 'rejected'
+                  ? 'fa-circle-xmark text-rose-600'
+                  : sellerApprovalStatus === 'suspended'
+                  ? 'fa-ban text-amber-400'
+                  : 'fa-clock text-amber-600'
+              }`}
+            ></i>
+            <div className="text-xs leading-relaxed">
+              <p className="font-extrabold">
+                {sellerApprovalStatus === 'approved'
+                  ? 'Store Approved & Live'
+                  : sellerApprovalStatus === 'rejected'
+                  ? 'Seller Application Rejected'
+                  : sellerApprovalStatus === 'suspended'
+                  ? 'Seller Account Suspended by Master Admin'
+                  : 'Pending Master Admin Approval — Product Listing Locked'}
+              </p>
+              <p className="mt-0.5 opacity-90">
+                {sellerApprovalStatus === 'approved'
+                  ? 'Your store is approved. All products you publish appear live on the Smart Basket storefront.'
+                  : sellerApprovalStatus === 'rejected'
+                  ? `${sellerProfile.rejectionReason ? `Reason: ${sellerProfile.rejectionReason}. ` : ''}Update your Store Profile & optional KYC details to resubmit for review.`
+                  : sellerApprovalStatus === 'suspended'
+                  ? 'Your store is currently suspended by Master Admin. Your products are hidden and product listing is disabled until reactivated.'
+                  : 'Your seller application has been submitted with status "Pending". Active product listing is restricted until Smart Basket Master Admin approves your store.'}
+              </p>
+            </div>
           </div>
+          {sellerApprovalStatus === 'rejected' && (
+            <button
+              type="button"
+              onClick={() => setSellerTab('profile')}
+              className="px-3.5 py-2 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 transition shrink-0 self-start sm:self-center"
+            >
+              Update KYC &amp; Re-apply
+            </button>
+          )}
         </div>
 
         {/* SELLER DASHBOARD */}
@@ -1421,17 +1950,34 @@ export const SellerView: React.FC<Props> = ({
                       className={`px-2 py-0.5 rounded-sm text-[10px] font-extrabold uppercase tracking-wide border ${
                         sellerApprovalStatus === 'approved'
                           ? 'bg-emerald-50 text-[#388E3C] border-emerald-200'
-                          : sellerApprovalStatus === 'blocked'
+                          : sellerApprovalStatus === 'rejected'
                           ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : sellerApprovalStatus === 'suspended'
+                          ? 'bg-slate-900 text-white border-slate-800'
                           : 'bg-amber-50 text-amber-800 border-amber-200'
                       }`}
                     >
                       {sellerApprovalStatus === 'approved'
                         ? 'Approved Seller'
-                        : sellerApprovalStatus === 'blocked'
-                        ? 'Blocked'
+                        : sellerApprovalStatus === 'rejected'
+                        ? 'Rejected'
+                        : sellerApprovalStatus === 'suspended'
+                        ? 'Suspended'
                         : 'Pending Approval'}
                     </span>
+                    {lowStockProducts.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProductsFilter('low_stock');
+                          setSellerTab('products');
+                        }}
+                        className="px-2 py-0.5 rounded-sm bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-extrabold uppercase tracking-wide inline-flex items-center gap-1 hover:bg-amber-200 transition"
+                      >
+                        <i className="fa-solid fa-triangle-exclamation text-amber-700"></i>
+                        <span>Low Stock Alert ({lowStockProducts.length})</span>
+                      </button>
+                    )}
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5 truncate">
                     {sellerProfile.ownerName} · {sellerProfile.email}
@@ -1443,10 +1989,14 @@ export const SellerView: React.FC<Props> = ({
                   type="button"
                   onClick={() => {
                     const slug = sellerProfile.storeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24) || 'seller';
-                    const res = exportOrdersToCsv(sellerOrders, `smart-basket-${slug}-orders`);
+                    const res = exportOrdersToCsv(
+                      sellerOrders,
+                      `smart-basket-${slug}-orders`,
+                      earnings.commissionPercent
+                    );
                     showModal({
                       title: 'CSV Report Exported',
-                      message: `Downloaded ${res.filename} with ${res.exportedCount} store order record${res.exportedCount === 1 ? '' : 's'}.`,
+                      message: `Downloaded ${res.filename} with ${res.exportedCount} store order record${res.exportedCount === 1 ? '' : 's'} (${earnings.commissionPercent}% commission).`,
                       type: 'success',
                     });
                   }}
@@ -1457,16 +2007,93 @@ export const SellerView: React.FC<Props> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={sellerApprovalStatus !== 'approved'}
                   onClick={() => {
                     setSellerTab('products');
                     openProductModal();
                   }}
-                  className="px-4 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] transition"
+                  className="px-4 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition"
                 >
-                  <i className="fa-solid fa-plus mr-1.5"></i>Add New Product
+                  <i className={`fa-solid ${sellerApprovalStatus === 'approved' ? 'fa-plus' : 'fa-lock'} mr-1.5`}></i>
+                  {sellerApprovalStatus === 'approved' ? 'Add New Product' : 'Approval Required'}
                 </button>
               </div>
             </div>
+
+            {/* Low Stock Alert Panel on Seller Home (< 5 units) */}
+            {lowStockProducts.length > 0 && (
+              <section className="rounded-xl border border-amber-300 bg-amber-50/90 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <span className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shrink-0">
+                      <i className="fa-solid fa-triangle-exclamation text-sm"></i>
+                    </span>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h2 className="text-sm font-extrabold text-amber-950">Low Stock Alert</h2>
+                        <span className="px-2 py-0.5 rounded bg-amber-600 text-white text-[10px] font-extrabold uppercase tabular-nums">
+                          {lowStockProducts.length} Product{lowStockProducts.length === 1 ? '' : 's'} Below {LOW_STOCK_THRESHOLD} Units
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-amber-800">
+                        Restock these items soon to prevent missed customer orders on Smart Basket.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProductsFilter('low_stock');
+                      setSellerTab('products');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-bold hover:bg-amber-100 transition"
+                  >
+                    View All Low Stock
+                  </button>
+                </div>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {lowStockProducts.slice(0, 6).map((prod) => (
+                    <div
+                      key={prod.docId || prod.id}
+                      className="rounded-lg bg-white border border-amber-200 p-2.5 flex items-center justify-between gap-2.5"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <img
+                          src={prod.image}
+                          alt={prod.name}
+                          referrerPolicy="no-referrer"
+                          className="w-10 h-10 rounded-md object-cover bg-slate-100 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-900 truncate">{prod.name}</p>
+                          <span
+                            className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[10px] font-extrabold ${
+                              prod.stock <= 0
+                                ? 'bg-rose-100 text-rose-700'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {prod.stock <= 0 ? 'Out of Stock (0)' : `Only ${prod.stock} left`}
+                          </span>
+                        </div>
+                      </div>
+                      {sellerApprovalStatus === 'approved' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSellerTab('products');
+                            openProductModal(prod);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#2874F0] text-white text-[11px] font-bold hover:bg-[#1e60d5] shrink-0"
+                        >
+                          Restock
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5 sm:gap-4">
               {[
@@ -1489,7 +2116,20 @@ export const SellerView: React.FC<Props> = ({
               ))}
             </div>
 
-            {/* Earnings, Commission (10%) & Payout Card */}
+            {/* Live Store Performance KPIs & Top-Selling Products */}
+            <SellerPerformanceCards
+              sellerProducts={myProducts}
+              sellerOrders={sellerOrders}
+              sellerReviews={sellerReviews}
+              onEditProduct={(prod) => {
+                setSellerTab('products');
+                openProductModal(prod);
+              }}
+              onViewProducts={() => setSellerTab('products')}
+              onViewOrders={() => setSellerTab('orders')}
+            />
+
+            {/* Seller Wallet, Dynamic Commission & Transaction History */}
             <section className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
                 <div className="flex items-center gap-2.5">
@@ -1497,9 +2137,16 @@ export const SellerView: React.FC<Props> = ({
                     <i className="fa-solid fa-wallet text-base"></i>
                   </span>
                   <div>
-                    <h2 className="text-sm sm:text-base font-extrabold text-slate-900">Earnings &amp; Payout Summary</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                        Seller Wallet &amp; Payouts
+                      </h2>
+                      <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-[#2874F0] font-mono text-[10px] font-extrabold">
+                        {earnings.commissionPercent}% {earnings.hasCustomCommission ? 'Custom Rate' : 'Platform Rate'}
+                      </span>
+                    </div>
                     <p className="text-[11px] text-slate-500">
-                      Calculated from {deliveredOrders.length} delivered order{deliveredOrders.length === 1 ? '' : 's'} · 10% Smart Basket platform fee
+                      Calculated strictly from {deliveredOrders.length} Delivered order{deliveredOrders.length === 1 ? '' : 's'} · Cancelled/pending orders excluded
                     </p>
                   </div>
                 </div>
@@ -1519,12 +2166,12 @@ export const SellerView: React.FC<Props> = ({
               </div>
 
               <div className="p-5 space-y-4">
-                <div className="grid sm:grid-cols-3 gap-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4">
                     <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                      Total Delivered Sales
+                      Total Sales (Delivered)
                     </p>
-                    <p className="mt-1.5 text-xl sm:text-2xl font-extrabold text-slate-900 font-mono tabular-nums">
+                    <p className="mt-1.5 text-xl font-extrabold text-slate-900 font-mono tabular-nums">
                       {formatINR(earnings.grossDelivered)}
                     </p>
                     <p className="mt-1 text-[11px] text-slate-500">
@@ -1534,26 +2181,43 @@ export const SellerView: React.FC<Props> = ({
 
                   <div className="rounded-xl bg-rose-50/70 border border-rose-200/80 p-4">
                     <p className="text-[11px] font-bold uppercase tracking-wide text-rose-700">
-                      Smart Basket Platform Fee (10%)
+                      Commission Deducted ({earnings.commissionPercent}%)
                     </p>
-                    <p className="mt-1.5 text-xl sm:text-2xl font-extrabold text-rose-700 font-mono tabular-nums">
+                    <p className="mt-1.5 text-xl font-extrabold text-rose-700 font-mono tabular-nums">
                       -{formatINR(earnings.platformFee)}
                     </p>
                     <p className="mt-1 text-[11px] text-rose-600/90">
-                      Marketplace &amp; payment processing fee
+                      {earnings.commissionPercent === 0
+                        ? '0% introductory seller commission'
+                        : earnings.hasCustomCommission
+                        ? 'Custom rate set by Master Admin'
+                        : 'Global platform commission rate'}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl bg-blue-50/60 border border-blue-200/80 p-4">
+                    <p className="text-[11px] font-bold uppercase tracking-wide text-[#2874F0]">
+                      Net Earnings
+                    </p>
+                    <p className="mt-1.5 text-xl font-extrabold text-slate-900 font-mono tabular-nums">
+                      {formatINR(earnings.netEarnings)}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-600">
+                      Paid Out: <strong className="font-mono text-[#2E7D32]">{formatINR(earnings.totalPaidOut)}</strong>
                     </p>
                   </div>
 
                   <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4">
                     <p className="text-[11px] font-bold uppercase tracking-wide text-[#1B5E20]">
-                      Available Balance for Payout
+                      Available Balance
                     </p>
-                    <p className="mt-1.5 text-xl sm:text-2xl font-extrabold text-[#2E7D32] font-mono tabular-nums">
+                    <p className="mt-1.5 text-xl font-extrabold text-[#2E7D32] font-mono tabular-nums">
                       {formatINR(earnings.withdrawableBalance)}
                     </p>
                     <p className="mt-1 text-[11px] text-emerald-800">
-                      90% Net Earned: <strong className="font-mono">{formatINR(earnings.netEarnings)}</strong>
-                      {earnings.totalPaidOut > 0 ? ` · Paid: ${formatINR(earnings.totalPaidOut)}` : ''}
+                      {earnings.pendingPayout > 0
+                        ? `Pending review: ${formatINR(earnings.pendingPayout)}`
+                        : 'Ready for UPI / Bank withdrawal'}
                     </p>
                   </div>
                 </div>
@@ -1565,7 +2229,7 @@ export const SellerView: React.FC<Props> = ({
                       <span>
                         <strong>Pending Payout Request:</strong>{' '}
                         <span className="font-mono font-extrabold">{formatINR(earnings.pendingPayout)}</span>{' '}
-                        awaiting transfer to <strong className="font-mono">{sellerProfile.payoutAccount || 'your UPI/Bank'}</strong>
+                        awaiting Master Admin approval to <strong className="font-mono">{sellerProfile.payoutAccount || 'your UPI/Bank'}</strong>
                       </span>
                     </div>
                     {sellerProfile.payoutRequestedAt && (
@@ -1576,7 +2240,7 @@ export const SellerView: React.FC<Props> = ({
                   </div>
                 )}
 
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-1">
                   <div className="text-xs text-slate-500">
                     {earnings.totalPaidOut > 0 ? (
                       <span className="inline-flex items-center gap-1.5 font-semibold text-[#2E7D32]">
@@ -1590,60 +2254,170 @@ export const SellerView: React.FC<Props> = ({
                       </span>
                     ) : (
                       <span>
-                        Only delivered orders (excluding returns/cancellations) are eligible for direct UPI/Bank payout.
+                        Only <strong>Delivered</strong> orders count toward your Available Balance. Submit a payout request to your saved UPI ID or Bank Account.
                       </span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleRequestSellerPayout(earnings.withdrawableBalance)}
-                    disabled={earnings.withdrawableBalance <= 0}
-                    className="px-5 py-2.5 rounded-xl bg-[#2E7D32] text-white text-xs sm:text-sm font-extrabold hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition inline-flex items-center justify-center gap-2 shrink-0"
-                  >
-                    <i className="fa-solid fa-building-columns"></i>
-                    <span>
-                      {earnings.withdrawableBalance > 0
-                        ? `Request Payout to UPI/Bank (${formatINR(earnings.withdrawableBalance)})`
-                        : earnings.pendingPayout > 0
-                        ? 'Payout Requested (Pending Admin)'
-                        : 'Request Payout to UPI/Bank'}
-                    </span>
-                  </button>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="flex items-center rounded-xl border border-slate-300 bg-slate-50 overflow-hidden h-10">
+                      <span className="px-2.5 text-xs font-bold text-slate-500">₹</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={Math.max(1, earnings.withdrawableBalance)}
+                        step="0.01"
+                        disabled={earnings.withdrawableBalance <= 0}
+                        value={
+                          payoutAmountDraft !== ''
+                            ? payoutAmountDraft
+                            : earnings.withdrawableBalance > 0
+                            ? String(earnings.withdrawableBalance)
+                            : ''
+                        }
+                        onChange={(e) => setPayoutAmountDraft(e.target.value)}
+                        placeholder="0.00"
+                        className="w-24 h-full bg-transparent text-xs font-mono font-bold text-slate-900 focus:outline-none disabled:opacity-50"
+                      />
+                      {earnings.withdrawableBalance > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setPayoutAmountDraft(String(earnings.withdrawableBalance))}
+                          className="px-2 h-full text-[10px] font-extrabold text-[#2874F0] hover:bg-blue-50 border-l border-slate-200"
+                        >
+                          MAX
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleRequestSellerPayout(
+                          effectiveRequestedAmount,
+                          earnings.withdrawableBalance,
+                          earnings.commissionPercent
+                        )
+                      }
+                      disabled={earnings.withdrawableBalance <= 0}
+                      className="h-10 px-4 rounded-xl bg-[#2E7D32] text-white text-xs sm:text-sm font-extrabold hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition inline-flex items-center justify-center gap-2"
+                    >
+                      <i className="fa-solid fa-building-columns"></i>
+                      <span>
+                        {earnings.withdrawableBalance > 0
+                          ? 'Request Payout'
+                          : earnings.pendingPayout > 0
+                          ? 'Payout Pending Review'
+                          : 'Request Payout'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
 
-                {sellerProfile.payoutHistory && sellerProfile.payoutHistory.length > 0 && (
-                  <div className="pt-3 border-t border-slate-100">
-                    <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500 mb-2">
-                      Recent Payout Requests
+                {/* Transaction History (Delivered Orders + Payout Requests) */}
+                <div className="pt-4 border-t border-slate-100 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                      Transaction History
                     </p>
-                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-100 bg-slate-50/50">
-                      {sellerProfile.payoutHistory.slice(0, 6).map((rec) => (
-                        <div key={rec.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                          <div className="min-w-0">
-                            <p className="font-bold text-slate-800 truncate">
-                              <span className="font-mono">{formatINR(rec.amount)}</span> →{' '}
-                              <span className="font-mono text-slate-600">{rec.payoutAccount}</span>
-                            </p>
-                            <p className="text-[10px] text-slate-500">
-                              Requested {new Date(rec.requestedAt).toLocaleDateString('en-IN')}
-                              {rec.paidAt ? ` · Paid ${new Date(rec.paidAt).toLocaleDateString('en-IN')}` : ''}
-                              {rec.utrNumber ? ` · UTR: ${rec.utrNumber}` : ''}
-                            </p>
-                          </div>
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase shrink-0 ${
-                              rec.status === 'paid'
-                                ? 'bg-emerald-100 text-[#2E7D32]'
-                                : 'bg-amber-100 text-amber-800'
-                            }`}
-                          >
-                            {rec.status === 'paid' ? 'Paid ✓' : 'Pending'}
-                          </span>
-                        </div>
+                    <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 text-[11px] font-bold">
+                      {(
+                        [
+                          { id: 'all', label: `All (${deliveredOrderTransactions.length + mergedPayoutRecords.length})` },
+                          { id: 'orders', label: `Delivered Credits (${deliveredOrderTransactions.length})` },
+                          { id: 'payouts', label: `Payout Requests (${mergedPayoutRecords.length})` },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setWalletHistoryTab(tab.id)}
+                          className={`px-2.5 py-1 rounded-md transition ${
+                            walletHistoryTab === tab.id
+                              ? 'bg-white text-[#2874F0] shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
                       ))}
                     </div>
                   </div>
-                )}
+
+                  {deliveredOrderTransactions.length === 0 && mergedPayoutRecords.length === 0 ? (
+                    <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-4 text-center text-xs text-slate-500">
+                      No delivered order credits or payout transactions yet. Once orders reach Delivered status, earnings appear here automatically.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-100 bg-slate-50/40 max-h-80 overflow-y-auto">
+                      {(walletHistoryTab === 'all' || walletHistoryTab === 'payouts') &&
+                        mergedPayoutRecords.map((rec) => (
+                          <div key={`pay_${rec.id}`} className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="px-1.5 py-0.2 rounded bg-slate-200/80 text-slate-700 font-mono text-[10px] font-bold">
+                                  PAYOUT
+                                </span>
+                                <p className="font-bold text-slate-900 truncate">
+                                  <span className="font-mono">{formatINR(rec.amount)}</span> →{' '}
+                                  <span className="font-mono text-slate-600">{rec.payoutAccount}</span>
+                                </p>
+                              </div>
+                              <p className="text-[11px] text-slate-500">
+                                ID: <span className="font-mono">{rec.id}</span> · Requested{' '}
+                                {new Date(rec.requestedAt).toLocaleDateString('en-IN')}
+                                {rec.paidAt ? ` · Paid ${new Date(rec.paidAt).toLocaleDateString('en-IN')}` : ''}
+                                {rec.utrNumber ? ` · UTR: ${rec.utrNumber}` : ''}
+                              </p>
+                              {rec.status === 'rejected' && rec.rejectionReason && (
+                                <p className="text-[11px] font-semibold text-rose-700">
+                                  Reason: {rec.rejectionReason} (Balance restored)
+                                </p>
+                              )}
+                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase shrink-0 ${
+                                rec.status === 'paid'
+                                  ? 'bg-emerald-100 text-[#2E7D32]'
+                                  : rec.status === 'rejected'
+                                  ? 'bg-rose-100 text-rose-700'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {rec.status === 'paid'
+                                ? 'Approved & Paid ✓'
+                                : rec.status === 'rejected'
+                                ? 'Rejected'
+                                : 'Pending Review'}
+                            </span>
+                          </div>
+                        ))}
+
+                      {(walletHistoryTab === 'all' || walletHistoryTab === 'orders') &&
+                        deliveredOrderTransactions.map((tx) => (
+                          <div key={tx.id} className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-[#2E7D32] font-mono text-[10px] font-bold">
+                                  DELIVERED
+                                </span>
+                                <p className="font-bold text-slate-900">
+                                  Order <span className="font-mono">#{tx.orderId}</span> · {tx.customerName}
+                                </p>
+                              </div>
+                              <p className="text-[11px] text-slate-500">
+                                {new Date(tx.date).toLocaleDateString('en-IN')} · Gross{' '}
+                                <span className="font-mono">{formatINR(tx.gross)}</span>
+                                {tx.fee > 0 ? ` · Commission -${formatINR(tx.fee)}` : ' · 0% Commission'}
+                              </p>
+                            </div>
+                            <span className="font-mono font-extrabold text-[#2E7D32] tabular-nums shrink-0">
+                              +{formatINR(tx.net)}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </section>
 
@@ -1652,14 +2426,17 @@ export const SellerView: React.FC<Props> = ({
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <button
                   type="button"
+                  disabled={sellerApprovalStatus !== 'approved'}
                   onClick={() => {
                     setSellerTab('products');
                     openProductModal();
                   }}
-                  className="p-4 rounded-xl bg-[#2874F0] text-white hover:bg-[#1e60d5] transition flex items-center gap-3"
+                  className="p-4 rounded-xl bg-[#2874F0] text-white hover:bg-[#1e60d5] disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center gap-3"
                 >
-                  <i className="fa-solid fa-plus-circle text-lg text-[#FFE500]"></i>
-                  <span className="text-xs font-bold">Add Product</span>
+                  <i className={`fa-solid ${sellerApprovalStatus === 'approved' ? 'fa-plus-circle text-[#FFE500]' : 'fa-lock text-slate-400'} text-lg`}></i>
+                  <span className="text-xs font-bold">
+                    {sellerApprovalStatus === 'approved' ? 'Add Product' : 'Approval Locked'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -1691,91 +2468,192 @@ export const SellerView: React.FC<Props> = ({
         )}
 
         {/* MY PRODUCTS (Strictly filtered to seller's own products) */}
-        {sellerTab === 'products' && (
+        {sellerTab === 'products' && (() => {
+          const displayedProducts =
+            productsFilter === 'low_stock' ? lowStockProducts : myProducts;
+
+          return (
           <div className="space-y-5">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h1 className="text-xl font-extrabold text-slate-900">My Products ({myProducts.length})</h1>
-                <p className="text-xs text-slate-500">Only products listed by {sellerProfile.storeName} are shown here.</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-xl font-extrabold text-slate-900">My Products ({myProducts.length})</h1>
+                  {lowStockProducts.length > 0 && (
+                    <span className="px-2.5 py-0.5 rounded-md bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold inline-flex items-center gap-1">
+                      <i className="fa-solid fa-triangle-exclamation text-amber-700"></i>
+                      Low Stock Alert: {lowStockProducts.length}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Manage products listed by {sellerProfile.storeName} with multiple photos, MRP/auto-discount, and stock alerts.
+                </p>
               </div>
               <button
                 type="button"
+                disabled={sellerApprovalStatus !== 'approved'}
                 onClick={() => openProductModal()}
-                className="px-4 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] transition shrink-0"
+                className="px-4 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition shrink-0"
               >
-                <i className="fa-solid fa-plus mr-1.5"></i>Add Product
+                <i className={`fa-solid ${sellerApprovalStatus === 'approved' ? 'fa-plus' : 'fa-lock'} mr-1.5`}></i>
+                {sellerApprovalStatus === 'approved' ? 'Add Product' : 'Approval Required'}
               </button>
             </div>
 
-            {myProducts.length === 0 ? (
-              <div className="bg-white rounded-xl border border-slate-200 p-10 text-center space-y-3">
-                <div className="w-14 h-14 rounded-full bg-blue-50 text-[#2874F0] flex items-center justify-center mx-auto">
-                  <i className="fa-solid fa-box-open text-2xl"></i>
-                </div>
-                <h2 className="text-base font-bold text-slate-900">No products listed yet</h2>
-                <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                  Add your first product to make it live on Smart Basket and start receiving customer orders.
-                </p>
+            {myProducts.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => openProductModal()}
-                  className="px-5 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] transition"
+                  onClick={() => setProductsFilter('all')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
+                    productsFilter === 'all'
+                      ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0]'
+                  }`}
                 >
-                  <i className="fa-solid fa-plus mr-1.5"></i>Add First Product
+                  All Products ({myProducts.length})
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setProductsFilter('low_stock')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition inline-flex items-center gap-1.5 ${
+                    productsFilter === 'low_stock'
+                      ? 'bg-amber-600 text-white border-amber-600'
+                      : 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+                  }`}
+                >
+                  <i className="fa-solid fa-triangle-exclamation"></i>
+                  <span>Low Stock Alert (&lt; {LOW_STOCK_THRESHOLD}) ({lowStockProducts.length})</span>
+                </button>
+              </div>
+            )}
+
+            {displayedProducts.length === 0 ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-10 text-center space-y-3">
+                <div className="w-14 h-14 rounded-full bg-blue-50 text-[#2874F0] flex items-center justify-center mx-auto">
+                  <i className={`fa-solid ${productsFilter === 'low_stock' ? 'fa-circle-check text-emerald-600' : 'fa-box-open'} text-2xl`}></i>
+                </div>
+                <h2 className="text-base font-bold text-slate-900">
+                  {productsFilter === 'low_stock'
+                    ? 'All products are well stocked!'
+                    : sellerApprovalStatus === 'approved'
+                    ? 'No products listed yet'
+                    : 'Product Listing Locked Until Approval'}
+                </h2>
+                <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                  {productsFilter === 'low_stock'
+                    ? `None of your products are currently below ${LOW_STOCK_THRESHOLD} units.`
+                    : sellerApprovalStatus === 'approved'
+                    ? 'Add your first product to make it live on Smart Basket and start receiving customer orders.'
+                    : 'Once Master Admin approves your store in Sellers Management, you can add and publish products here.'}
+                </p>
+                {productsFilter === 'low_stock' ? (
+                  <button
+                    type="button"
+                    onClick={() => setProductsFilter('all')}
+                    className="px-5 py-2.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
+                  >
+                    Show All Products
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={sellerApprovalStatus !== 'approved'}
+                    onClick={() => openProductModal()}
+                    className="px-5 py-2.5 rounded-lg bg-[#FB641B] text-white text-xs font-bold hover:bg-[#e55812] disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition"
+                  >
+                    <i className={`fa-solid ${sellerApprovalStatus === 'approved' ? 'fa-plus' : 'fa-lock'} mr-1.5`}></i>
+                    {sellerApprovalStatus === 'approved' ? 'Add First Product' : 'Waiting for Master Admin Approval'}
+                  </button>
+                )}
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {myProducts.map((prod) => (
-                  <div key={prod.docId || prod.id} className="bg-white rounded-xl border border-slate-200/80 p-4 flex gap-3.5 items-center">
-                    <img
-                      src={prod.image}
-                      alt={prod.name}
-                      referrerPolicy="no-referrer"
-                      className="w-20 h-20 rounded-lg object-cover bg-slate-100 shrink-0"
-                    />
-                    <div className="flex-1 min-w-0">
-                      <p className="text-[11px] font-medium text-slate-500 truncate">
-                        {categories.find((c) => c.id === prod.cat_id)?.name || 'General'}
-                      </p>
-                      <h3 className="text-sm font-bold text-slate-900 truncate">{prod.name}</h3>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-extrabold text-slate-900 font-mono tabular-nums">{formatINR(prod.price)}</span>
-                        {prod.stock <= 0 ? (
-                          <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-extrabold uppercase">
-                            Out of Stock
+                {displayedProducts.map((prod) => {
+                  const discountPct = getDiscountPercent(prod.price, prod.mrp);
+                  const photoCount = Array.isArray(prod.images) && prod.images.length > 0 ? prod.images.length : 1;
+                  const isLowStock = prod.stock < LOW_STOCK_THRESHOLD;
+
+                  return (
+                    <div
+                      key={prod.docId || prod.id}
+                      className={`bg-white rounded-xl border p-4 flex gap-3.5 items-start ${
+                        isLowStock ? 'border-amber-300 shadow-xs' : 'border-slate-200/80'
+                      }`}
+                    >
+                      <div className="relative shrink-0">
+                        <img
+                          src={prod.image}
+                          alt={prod.name}
+                          referrerPolicy="no-referrer"
+                          className="w-20 h-20 rounded-lg object-cover bg-slate-100"
+                        />
+                        {photoCount > 1 && (
+                          <span className="absolute bottom-1 right-1 px-1.5 py-0.2 rounded bg-slate-900/80 text-white text-[9px] font-bold">
+                            {photoCount} photos
                           </span>
-                        ) : prod.stock <= 5 ? (
-                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-extrabold">
-                            Low Stock: {prod.stock}
-                          </span>
-                        ) : (
-                          <span className="font-semibold text-[#388E3C]">Stock: {prod.stock}</span>
                         )}
                       </div>
-                      <div className="mt-2.5 flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => openProductModal(prod)}
-                          className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100"
-                        >
-                          <i className="fa-solid fa-pen mr-1"></i>Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteSellerProduct(prod)}
-                          className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-600 text-xs font-bold hover:bg-rose-100"
-                        >
-                          <i className="fa-solid fa-trash mr-1"></i>Delete
-                        </button>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-[11px] font-medium text-slate-500 truncate">
+                          {categories.find((c) => c.id === prod.cat_id)?.name || 'General'}
+                        </p>
+                        <h3 className="text-sm font-bold text-slate-900 truncate">{prod.name}</h3>
+                        <div className="mt-1 flex flex-wrap items-baseline gap-1.5 text-xs">
+                          <span className="font-extrabold text-slate-900 font-mono tabular-nums">{formatINR(prod.price)}</span>
+                          {discountPct > 0 && prod.mrp && (
+                            <>
+                              <span className="text-[11px] text-slate-400 line-through font-mono">
+                                {formatINR(prod.mrp)}
+                              </span>
+                              <span className="text-[11px] font-extrabold text-[#388E3C]">
+                                {discountPct}% off
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {prod.stock <= 0 ? (
+                            <span className="px-2 py-0.5 rounded bg-rose-100 border border-rose-200 text-rose-700 text-[10px] font-extrabold uppercase inline-flex items-center gap-1">
+                              <i className="fa-solid fa-triangle-exclamation"></i>
+                              Low Stock Alert · Out of Stock
+                            </span>
+                          ) : prod.stock < LOW_STOCK_THRESHOLD ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-extrabold inline-flex items-center gap-1">
+                              <i className="fa-solid fa-triangle-exclamation text-amber-700"></i>
+                              Low Stock Alert · {prod.stock} left
+                            </span>
+                          ) : (
+                            <span className="text-xs font-semibold text-[#388E3C]">Stock: {prod.stock}</span>
+                          )}
+                        </div>
+                        <div className="mt-2.5 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={sellerApprovalStatus !== 'approved'}
+                            onClick={() => openProductModal(prod)}
+                            className="px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100 disabled:opacity-45 disabled:cursor-not-allowed"
+                          >
+                            <i className="fa-solid fa-pen mr-1"></i>Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={sellerApprovalStatus !== 'approved'}
+                            onClick={() => handleDeleteSellerProduct(prod)}
+                            className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-600 text-xs font-bold hover:bg-rose-100 disabled:opacity-45 disabled:cursor-not-allowed"
+                          >
+                            <i className="fa-solid fa-trash mr-1"></i>Delete
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {/* MY ORDERS (Strictly filtered to orders containing seller's own items) */}
         {sellerTab === 'orders' && (
@@ -1784,17 +2662,21 @@ export const SellerView: React.FC<Props> = ({
               <div>
                 <h1 className="text-xl font-extrabold text-slate-900">My Store Orders ({sellerOrders.length})</h1>
                 <p className="text-xs text-slate-500">
-                  Showing only orders containing your listed products and your store subtotal.
+                  Showing only orders containing your listed products. Sensitive customer payment tokens &amp; delivery OTPs are masked.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => {
                   const slug = sellerProfile.storeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24) || 'seller';
-                  const res = exportOrdersToCsv(sellerOrders, `smart-basket-${slug}-orders`);
+                  const res = exportOrdersToCsv(
+                    sellerOrders,
+                    `smart-basket-${slug}-orders`,
+                    earnings.commissionPercent
+                  );
                   showModal({
                     title: 'CSV Report Exported',
-                    message: `Downloaded ${res.filename} with ${res.exportedCount} store order record${res.exportedCount === 1 ? '' : 's'}.`,
+                    message: `Downloaded ${res.filename} with ${res.exportedCount} store order record${res.exportedCount === 1 ? '' : 's'} (${earnings.commissionPercent}% commission).`,
                     type: 'success',
                   });
                 }}
@@ -1810,10 +2692,10 @@ export const SellerView: React.FC<Props> = ({
                   <thead>
                     <tr className="border-b border-slate-100 bg-slate-50 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                       <th className="py-3 px-4">Order ID</th>
-                      <th className="py-3 px-4">Customer</th>
-                      <th className="py-3 px-4">My Payout</th>
-                      <th className="py-3 px-4">Status &amp; Courier</th>
-                      <th className="py-3 px-4 text-right">Tracking</th>
+                      <th className="py-3 px-4">Delivery Name &amp; Area</th>
+                      <th className="py-3 px-4">My Store Subtotal</th>
+                      <th className="py-3 px-4">Fulfillment Status</th>
+                      <th className="py-3 px-4 text-right">Stage &amp; Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
@@ -1824,63 +2706,93 @@ export const SellerView: React.FC<Props> = ({
                         </td>
                       </tr>
                     ) : (
-                      sellerOrders.map((ord) => (
-                        <tr
-                          key={ord.docId || ord.id}
-                          onClick={() => {
-                            setSelectedOrderId(ord.id);
-                            populateTrackingDrafts(ord);
-                            setSellerTab('order_detail');
-                          }}
-                          className="hover:bg-slate-50 cursor-pointer transition"
-                        >
-                          <td className="py-3.5 px-4 font-mono font-bold text-slate-900 tabular-nums">
-                            <div>#{ord.id}</div>
-                            <div className="text-[10px] font-sans font-normal text-slate-400">
-                              {new Date(ord.created_at).toLocaleDateString('en-IN')} ·{' '}
-                              {ord.items.reduce((acc, it) => acc + it.quantity, 0)} item(s)
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-4 font-semibold text-slate-800">{ord.name}</td>
-                          <td className="py-3.5 px-4 font-mono font-bold text-[#388E3C] tabular-nums">
-                            {formatINR(ord.total_amount)}
-                          </td>
-                          <td className="py-3 px-4 text-xs">
-                            <span className="font-bold text-[#2874F0] block">
-                              {getOrderStatusLabel(ord.status)}
-                            </span>
-                            {(ord.courierName || ord.trackingId) && (
-                              <span className="text-[11px] text-slate-500 font-mono block truncate max-w-[180px]">
-                                {ord.courierName || 'Courier'}
-                                {ord.trackingId ? ` · ${ord.trackingId}` : ''}
-                              </span>
-                            )}
-                          </td>
-                          <td
-                            className="py-2.5 px-4 text-right"
-                            onClick={(e) => e.stopPropagation()}
+                      sellerOrders.map((ord) => {
+                        const nextStage = getSellerNextStage(ord.status);
+                        const payInfo = getSellerMaskedPaymentLabel(ord);
+                        return (
+                          <tr
+                            key={ord.docId || ord.id}
+                            onClick={() => {
+                              setSelectedOrderId(ord.id);
+                              populateTrackingDrafts(ord);
+                              setSellerTab('order_detail');
+                            }}
+                            className="hover:bg-slate-50 cursor-pointer transition"
                           >
-                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setInvoiceModalOrder(ord)}
-                                className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition whitespace-nowrap inline-flex items-center gap-1"
+                            <td className="py-3.5 px-4 font-mono font-bold text-slate-900 tabular-nums">
+                              <div>#{ord.id}</div>
+                              <div className="text-[10px] font-sans font-normal text-slate-400">
+                                {new Date(ord.created_at).toLocaleDateString('en-IN')} ·{' '}
+                                {ord.items.reduce((acc, it) => acc + it.quantity, 0)} item(s)
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 max-w-[260px]">
+                              <p className="font-semibold text-slate-900 truncate">{ord.name}</p>
+                              <p className="text-[11px] text-slate-500 truncate">
+                                <i className="fa-solid fa-location-dot text-slate-400 mr-1"></i>
+                                {ord.address || 'Bawana, Delhi 110039'}
+                              </p>
+                              <span
+                                className={`inline-flex items-center gap-1 mt-1 px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                                  payInfo.isPrepaid
+                                    ? 'bg-emerald-50 text-[#2E7D32]'
+                                    : 'bg-amber-50 text-amber-800'
+                                }`}
                               >
-                                <i className="fa-solid fa-print text-[11px] text-[#2874F0]"></i>
-                                <span>Print Invoice</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openTrackingModal(ord)}
-                                className="px-3 py-1.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap inline-flex items-center gap-1.5"
-                              >
-                                <i className="fa-solid fa-truck-fast text-[11px]"></i>
-                                <span>Update Tracking</span>
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))
+                                <i className={`fa-solid ${payInfo.isPrepaid ? 'fa-shield-halved' : 'fa-money-bill-wave'} text-[9px]`}></i>
+                                {payInfo.label}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 font-mono font-bold text-[#388E3C] tabular-nums">
+                              {formatINR(ord.total_amount)}
+                            </td>
+                            <td className="py-3 px-4 text-xs">
+                              <span className="font-bold text-[#2874F0] block">
+                                {getOrderStatusLabel(ord.status)}
+                              </span>
+                              {(ord.courierName || ord.trackingId) && (
+                                <span className="text-[11px] text-slate-500 font-mono block truncate max-w-[180px]">
+                                  {ord.courierName || 'Courier'}
+                                  {ord.trackingId ? ` · ${ord.trackingId}` : ''}
+                                </span>
+                              )}
+                            </td>
+                            <td
+                              className="py-2.5 px-4 text-right"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                {nextStage && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleQuickSellerOrderStage(ord, nextStage.status)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#2E7D32] hover:bg-emerald-800 text-white text-xs font-extrabold transition whitespace-nowrap inline-flex items-center gap-1"
+                                  >
+                                    <i className="fa-solid fa-circle-check text-[11px]"></i>
+                                    <span>{nextStage.label}</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setInvoiceModalOrder(ord)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition whitespace-nowrap inline-flex items-center gap-1"
+                                >
+                                  <i className="fa-solid fa-print text-[11px] text-[#2874F0]"></i>
+                                  <span>Invoice</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openTrackingModal(ord)}
+                                  className="px-3 py-1.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap inline-flex items-center gap-1.5"
+                                >
+                                  <i className="fa-solid fa-truck-fast text-[11px]"></i>
+                                  <span>Tracking</span>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -1996,7 +2908,7 @@ export const SellerView: React.FC<Props> = ({
 
             <div className="grid md:grid-cols-2 gap-4">
               <div className="bg-white rounded-xl border border-slate-200/80 p-5 space-y-2.5">
-                <h2 className="text-xs font-bold text-slate-500 uppercase">Shipping Details</h2>
+                <h2 className="text-xs font-bold text-slate-500 uppercase">Delivery &amp; Privacy-Safe Payment</h2>
                 <p className="text-sm font-bold text-slate-900">{activeOrder.name}</p>
                 <p className="text-xs text-slate-600">
                   <i className="fa-solid fa-phone mr-1.5"></i>
@@ -2005,10 +2917,14 @@ export const SellerView: React.FC<Props> = ({
                 <p className="text-xs text-slate-600">
                   <i className="fa-solid fa-location-dot mr-1.5"></i>
                   {activeOrder.address}
+                  {activeOrder.pincode ? ` · PIN ${activeOrder.pincode}` : ''}
                 </p>
                 <p className="text-xs text-slate-600">
-                  <i className="fa-solid fa-wallet mr-1.5"></i>
-                  {activeOrder.paymentMethod || 'Cash on Delivery'}
+                  <i className="fa-solid fa-shield-halved text-[#2E7D32] mr-1.5"></i>
+                  {getSellerMaskedPaymentLabel(activeOrder).label}
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Customer email, Razorpay payment tokens, and Delivery OTP are hidden for buyer privacy.
                 </p>
                 {(activeOrder.courierName || activeOrder.trackingId || activeOrder.trackingNote) && (
                   <div className="pt-2.5 mt-2 border-t border-slate-100 space-y-1 text-xs">
@@ -2039,21 +2955,54 @@ export const SellerView: React.FC<Props> = ({
                 onSubmit={(e) => handleSaveSellerOrderTracking(activeOrder, e)}
                 className="bg-white rounded-xl border border-slate-200/80 p-5 space-y-3"
               >
-                <h2 className="text-xs font-bold text-slate-500 uppercase">Update Tracking</h2>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Order Status</label>
-                  <select
-                    value={orderStatusDraft}
-                    onChange={(e) => setOrderStatusDraft(e.target.value as OrderStatus)}
-                    className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-900"
-                  >
-                    {ORDER_STATUS_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-xs font-bold text-slate-500 uppercase">Seller Fulfillment &amp; Tracking</h2>
+                  <span className="text-[10px] font-bold text-slate-500">Confirmed → Processing → Packed</span>
                 </div>
+
+                {!['Out for Delivery', 'Delivered', 'Cancelled', 'Return Requested', 'Return Approved', 'Refunded'].includes(
+                  normalizeOrderStatus(activeOrder.status)
+                ) ? (
+                  <>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['Confirmed', 'Processing', 'Packed'] as OrderStatus[]).map((stage) => {
+                        const isActiveStage = normalizeOrderStatus(activeOrder.status) === stage;
+                        return (
+                          <button
+                            key={stage}
+                            type="button"
+                            onClick={() => void handleQuickSellerOrderStage(activeOrder, stage)}
+                            className={`py-2 px-2 rounded-lg text-[11px] font-extrabold border transition ${
+                              isActiveStage
+                                ? 'bg-[#2E7D32] text-white border-[#2E7D32]'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+                            }`}
+                          >
+                            {stage}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Fulfillment Stage</label>
+                      <select
+                        value={orderStatusDraft}
+                        onChange={(e) => setOrderStatusDraft(e.target.value as OrderStatus)}
+                        className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-900"
+                      >
+                        {SELLER_FULFILLMENT_STATUS_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                ) : (
+                  <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-700">
+                    Current Status: <strong className="text-[#2874F0]">{getOrderStatusLabel(activeOrder.status)}</strong>. Final delivery confirmation is handled by Delivery Partner QR + 4-digit OTP.
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">Courier Partner</label>
@@ -2245,12 +3194,58 @@ export const SellerView: React.FC<Props> = ({
                   className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-mono uppercase"
                 />
               </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      ID Proof Upload <span className="text-slate-400 font-normal">(Optional)</span>
+                    </label>
+                    <p className="text-[11px] text-slate-500">Aadhaar / PAN / Shop License photo</p>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold cursor-pointer hover:bg-blue-100 shrink-0">
+                    <i className="fa-solid fa-id-card"></i>
+                    <span>{idProofUploading ? 'Uploading...' : idProofPhoto ? 'Change ID' : 'Upload ID'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleIdProofUpload}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                {idProofPhoto && (
+                  <div className="flex items-center justify-between gap-2.5 p-2 rounded-lg bg-white border border-emerald-200">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <img
+                        src={idProofPhoto}
+                        alt="ID proof preview"
+                        className="w-11 h-11 rounded object-cover border border-slate-200 shrink-0"
+                      />
+                      <span className="text-xs font-bold text-emerald-800 truncate">
+                        {idProofLabel || 'ID Proof Uploaded'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIdProofPhoto('');
+                        setIdProofLabel('');
+                      }}
+                      className="px-2 py-1 rounded text-[11px] font-bold text-rose-600 hover:bg-rose-50 shrink-0"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 type="submit"
-                disabled={!canSubmitSellerForm}
+                disabled={!canSubmitSellerForm || idProofUploading}
                 className="w-full h-11 rounded-xl bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition"
               >
-                Save Store &amp; Payout Details
+                {sellerApprovalStatus === 'rejected'
+                  ? 'Save & Resubmit for Master Admin Approval'
+                  : 'Save Store & Payout Details'}
               </button>
             </form>
           </div>
@@ -2272,12 +3267,17 @@ export const SellerView: React.FC<Props> = ({
               key={b.id}
               type="button"
               onClick={() => setSellerTab(b.id)}
-              className={`flex flex-col items-center justify-center h-full ${
+              className={`relative flex flex-col items-center justify-center h-full ${
                 sellerTab === b.id ? 'text-[#2874F0]' : 'text-slate-500'
               }`}
             >
               <i className={`fa-solid ${b.icon} text-base`}></i>
               <span className="text-[10px] font-semibold mt-0.5">{b.label}</span>
+              {b.id === 'products' && lowStockProducts.length > 0 && (
+                <span className="absolute top-1.5 right-4 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[9px] font-extrabold flex items-center justify-center">
+                  {lowStockProducts.length}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -2333,7 +3333,7 @@ export const SellerView: React.FC<Props> = ({
 
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Price (₹)</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Selling Price (₹)</label>
                   <input
                     type="number"
                     min="1"
@@ -2350,12 +3350,12 @@ export const SellerView: React.FC<Props> = ({
                     min="1"
                     value={prodMrp}
                     onChange={(e) => setProdMrp(e.target.value)}
-                    placeholder="Auto"
+                    placeholder="Optional"
                     className="w-full h-11 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Stock Quantity</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Stock Count</label>
                   <input
                     type="number"
                     min="0"
@@ -2367,6 +3367,46 @@ export const SellerView: React.FC<Props> = ({
                   />
                 </div>
               </div>
+
+              {/* Live Auto-Discount % & Low Stock Indicator */}
+              {(() => {
+                const pVal = Number(prodPrice);
+                const mVal = Number(prodMrp);
+                const sVal = Number(prodStock);
+                const autoDiscount = pVal > 0 && mVal > pVal ? getDiscountPercent(pVal, mVal) : 0;
+                const savings = pVal > 0 && mVal > pVal ? mVal - pVal : 0;
+                const mrpTooLow = prodMrp.trim() !== '' && pVal > 0 && mVal > 0 && mVal < pVal;
+                const stockIsLow = prodStock.trim() !== '' && Number.isFinite(sVal) && sVal >= 0 && sVal < LOW_STOCK_THRESHOLD;
+                if (!autoDiscount && !mrpTooLow && !stockIsLow) return null;
+                return (
+                  <div className="space-y-1.5">
+                    {autoDiscount > 0 && (
+                      <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-900 flex items-center justify-between">
+                        <span className="font-bold inline-flex items-center gap-1.5">
+                          <i className="fa-solid fa-tags text-[#388E3C]"></i>
+                          Auto-Calculated Discount: <strong className="text-[#2E7D32]">{autoDiscount}% OFF</strong>
+                        </span>
+                        <span className="font-mono text-[11px] font-bold text-[#2E7D32]">
+                          Customer saves {formatINR(savings)}
+                        </span>
+                      </div>
+                    )}
+                    {mrpTooLow && (
+                      <p className="text-[11px] font-semibold text-amber-700">
+                        Tip: MRP should be higher than Selling Price to display a discount badge.
+                      </p>
+                    )}
+                    {stockIsLow && (
+                      <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] font-bold text-amber-900 flex items-center gap-1.5">
+                        <i className="fa-solid fa-triangle-exclamation text-amber-600"></i>
+                        <span>
+                          Low Stock Alert: Stock is below {LOW_STOCK_THRESHOLD} units — an in-app alert will trigger upon saving.
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">Product Description</label>
@@ -2411,43 +3451,113 @@ export const SellerView: React.FC<Props> = ({
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Product Photo</label>
-                <div className="flex items-center gap-3">
-                  <img
-                    src={prodImage}
-                    alt="Preview"
-                    referrerPolicy="no-referrer"
-                    className="w-16 h-16 rounded-lg object-cover bg-slate-100 border border-slate-200 shrink-0"
-                  />
-                  <div className="flex-1 space-y-2">
-                    <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold cursor-pointer hover:bg-blue-100">
-                      <i className="fa-solid fa-camera"></i>
-                      <span>{imageCompressing ? 'Compressing...' : 'Upload Photo'}</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={handleProductPhotoUpload}
-                        className="hidden"
-                      />
-                    </label>
-                    <select
-                      value={IMAGE_CHOICES.some((ic) => ic.url === prodImage) ? prodImage : ''}
-                      onChange={(e) => {
-                        if (e.target.value) setProdImage(e.target.value);
-                      }}
-                      className="w-full h-9 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs"
-                    >
-                      <option value="">Or choose sample image...</option>
-                      {IMAGE_CHOICES.map((ic) => (
-                        <option key={ic.url} value={ic.url}>
-                          {ic.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+              {/* Multi-Image Gallery Manager (Uploads + Image URLs, up to 4 images) */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Product Photos ({prodImages.length}/4)
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold cursor-pointer hover:bg-blue-100">
+                    <i className="fa-solid fa-camera"></i>
+                    <span>{imageCompressing ? 'Compressing...' : 'Upload Photos'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={handleProductPhotoUpload}
+                      className="hidden"
+                    />
+                  </label>
                 </div>
-                {imageUploadError && <p className="mt-1 text-xs text-rose-600">{imageUploadError}</p>}
+
+                {/* Image Gallery Thumbnails */}
+                <div className="grid grid-cols-4 gap-2">
+                  {prodImages.map((imgUrl, idx) => (
+                    <div
+                      key={`${imgUrl.slice(0, 32)}_${idx}`}
+                      className={`relative rounded-lg border overflow-hidden bg-slate-50 ${
+                        idx === 0 ? 'border-[#2874F0] ring-1 ring-[#2874F0]/30' : 'border-slate-200'
+                      }`}
+                    >
+                      <img
+                        src={imgUrl}
+                        alt={`Product photo ${idx + 1}`}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-16 object-cover bg-slate-100"
+                      />
+                      {idx === 0 ? (
+                        <span className="absolute top-1 left-1 px-1.5 py-0.2 rounded bg-[#2874F0] text-white text-[9px] font-extrabold">
+                          Primary
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setProdImages((prev) => [imgUrl, ...prev.filter((_, i) => i !== idx)])
+                          }
+                          title="Set as primary photo"
+                          className="absolute top-1 left-1 px-1.5 py-0.2 rounded bg-slate-900/75 text-white text-[9px] font-bold hover:bg-[#2874F0]"
+                        >
+                          Primary
+                        </button>
+                      )}
+                      {prodImages.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setProdImages((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          aria-label="Remove photo"
+                          className="absolute top-1 right-1 w-5 h-5 rounded-full bg-rose-600/90 text-white text-[10px] flex items-center justify-center hover:bg-rose-700"
+                        >
+                          <i className="fa-solid fa-xmark"></i>
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {/* Add Image URL Input */}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="url"
+                    value={prodImageUrlInput}
+                    onChange={(e) => setProdImageUrlInput(e.target.value)}
+                    placeholder="Paste image URL (https://...)"
+                    className="flex-1 h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddProductImageUrl}
+                    disabled={!prodImageUrlInput.trim() || prodImages.length >= 4}
+                    className="px-3 h-9 rounded-lg bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    + Add URL
+                  </button>
+                </div>
+
+                {/* Sample Quick-Pick */}
+                <select
+                  value=""
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val) return;
+                    if (prodImages.length >= 4) {
+                      setImageUploadError('Maximum 4 product images allowed.');
+                      return;
+                    }
+                    setProdImages((prev) => Array.from(new Set([...prev, val])).slice(0, 4));
+                  }}
+                  className="w-full h-9 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs"
+                >
+                  <option value="">Or add a sample catalog photo...</option>
+                  {IMAGE_CHOICES.map((ic) => (
+                    <option key={ic.url} value={ic.url}>
+                      {ic.label}
+                    </option>
+                  ))}
+                </select>
+                {imageUploadError && <p className="text-xs text-rose-600 font-medium">{imageUploadError}</p>}
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2">
@@ -2498,18 +3608,26 @@ export const SellerView: React.FC<Props> = ({
               className="p-5 space-y-3.5"
             >
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Order Status</label>
-                <select
-                  value={orderStatusDraft}
-                  onChange={(e) => setOrderStatusDraft(e.target.value as OrderStatus)}
-                  className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-900"
-                >
-                  {ORDER_STATUS_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Fulfillment Stage</label>
+                {!['Out for Delivery', 'Delivered', 'Cancelled', 'Return Requested', 'Return Approved', 'Refunded'].includes(
+                  normalizeOrderStatus(trackingModalOrder.status)
+                ) ? (
+                  <select
+                    value={orderStatusDraft}
+                    onChange={(e) => setOrderStatusDraft(e.target.value as OrderStatus)}
+                    className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-900"
+                  >
+                    {SELLER_FULFILLMENT_STATUS_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                    Status locked at <strong>{getOrderStatusLabel(trackingModalOrder.status)}</strong> (Delivery completion verified via Delivery Partner QR + OTP).
+                  </div>
+                )}
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>

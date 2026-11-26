@@ -344,9 +344,9 @@ export const TaxInvoiceModal: React.FC<Props> = ({ order, storeSettings, onClose
                   <p className="text-[10px] text-slate-500">
                     Method: {order.paymentMethod || 'Cash on Delivery'}
                   </p>
-                  {order.razorpayPaymentId && (
+                  {(order.razorpay_payment_id || order.razorpayPaymentId) && (
                     <p className="text-[10px] font-mono text-slate-500">
-                      Txn ID: {order.razorpayPaymentId}
+                      Txn ID: {order.razorpay_payment_id || order.razorpayPaymentId}
                     </p>
                   )}
                 </div>
