@@ -1,5 +1,12 @@
 {
   "appId": "com.smartbasket.bawana",
   "appName": "Smart Basket",
-  "webDir": "dist"
+  "webDir": "dist",
+  "plugins": {
+    "StatusBar": {
+      "overlaysWebView": false,
+      "style": "LIGHT",
+      "backgroundColor": "#2874F0"
+    }
+  }
 }
