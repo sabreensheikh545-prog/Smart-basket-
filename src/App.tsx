@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ConfirmationResult,
   EmailAuthProvider,
+  RecaptchaVerifier,
   createUserWithEmailAndPassword,
+  fetchSignInMethodsForEmail,
   getRedirectResult,
   onAuthStateChanged,
   reauthenticateWithCredential,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
+  signInWithPhoneNumber,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -43,25 +48,30 @@ import {
   answerProductQuestionFirestore,
   applyReferralCodeFirestore,
   authenticateDeliveryBoyFirestore,
+  cancelAccountDeletionRequestFirestore,
   cancelOrderFirestore,
   checkUserBlockedFirestore,
   claimPendingReferralRewardForUserFirestore,
   doesOrderMatchUser,
   ensureUserReferralCodeFirestore,
+  fetchOrderByDocIdFirestore,
   getOrderCreatedTimeMs,
   incrementPromoCodeUsageFirestore,
   placeOrderFirestore,
   recordPaymentAuditLogFirestore,
   recordPaymentLedgerFirestore,
   recordUserRecentlyViewedFirestore,
+  requestAccountDeletionFirestore,
   requestOrderReturnFirestore,
   requestPaymentRefundFirestore,
   saveUserAddressesFirestore,
   saveUserCartFirestore,
+  saveUserRecentSearchesFirestore,
   submitProductQuestionFirestore,
   submitProductReviewFirestore,
   subscribeAdminStatusFirestore,
-  subscribeAllSellersFirestore,
+  PublicSellerDirectoryItem,
+  subscribePublicSellersFirestore,
   subscribeCategoriesFirestore,
   subscribeCustomerOrdersFirestore,
   subscribeCustomerSupportTicketsFirestore,
@@ -70,6 +80,7 @@ import {
   subscribeProductReviewsFirestore,
   subscribeProductsFirestore,
   subscribePromoCodesFirestore,
+  subscribeSecuritySettingsFirestore,
   subscribeSingleUserFirestore,
   subscribeStoreBannerFirestore,
   subscribeStoreSettingsFirestore,
@@ -80,6 +91,7 @@ import {
   subscribeUserPriceAlertsFirestore,
   subscribeUserWalletTransactionsFirestore,
   subscribeUserWishlistFirestore,
+  subscribeWarehousesFirestore,
   syncUserProfileFirestore,
   togglePriceDropAlertFirestore,
   toggleWishlistItemFirestore,
@@ -87,11 +99,24 @@ import {
   updateUserSecurityPreferencesFirestore,
 } from './services/firestoreService';
 import {
+  callCreateRazorpayOrderCloudFunction,
+  callVerifyRazorpayPaymentCloudFunction,
+} from './services/razorpayFunctionsService';
+import {
+  notifyOrderPlacedAndSeedStatus,
+  processCustomerOrderStatusNotifications,
+  registerNotificationTapHandler,
+  requestNotificationPermission,
+} from './services/notificationService';
+import {
+  addRecentSearchLocal,
+  clearRecentSearchesLocal,
   clearRecentlyViewedLocal,
   getBootstrapData,
   getDeliverySettingsLocal,
   getProductQuestionsLocal,
   getPromoCodesLocal,
+  getRecentSearchesLocal,
   getRecentlyViewedIdsLocal,
   getReviewsLocal,
   getSavedAddressLocal,
@@ -104,6 +129,8 @@ import {
   getSupportTicketsLocal,
   getWishlistIdsLocal,
   recordRecentlyViewedLocal,
+  removeRecentSearchLocal,
+  saveRecentSearchesLocal,
   saveStructuredAddressLocal,
   setStoredCurrentRider,
   setStoredCurrentUser,
@@ -119,6 +146,7 @@ import {
   CatalogSortOption,
   Category,
   DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_SECURITY_SETTINGS,
   DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
   DeliverySettings,
@@ -133,17 +161,23 @@ import {
   PromoCode,
   SMART_BASKET_PLUS_REQUIRED_ORDERS,
   SavedAddress,
+  SecuritySettings,
   SellerProfile,
   StoreBannerSettings,
   StoreSettings,
   SupportTicket,
   User,
   WalletTransaction,
+  WarehouseHub,
   buildWhatsAppOrderShareUrl,
+  calculateProfileCompletion,
   calculatePromoDiscount,
+  checkPincodeServiceability,
+  evaluatePromoForCart,
   extractPincodeFromAddress,
   formatINR,
   formatSavedAddressLine,
+  isPromoExpired,
   getActiveHomeBanners,
   getCartEntryKey,
   getCourierTrackingUrl,
@@ -153,7 +187,10 @@ import {
   getOrderStatusLabel,
   getOrderStepIndex,
   getReturnWindowInfo,
+  isCategoryActive,
   isOrderCancellable,
+  isProductStorefrontVisible,
+  isUserAccountSuspended,
   normalizeSellerStatus,
 } from './types';
 import {
@@ -173,6 +210,12 @@ import {
   t,
 } from './utils/i18n';
 import { getRecommendedForYouProducts } from './utils/recommendations';
+import {
+  computeRealProductOrderCounts,
+  findDidYouMeanSuggestion,
+} from './utils/productSearch';
+
+const SHOP_PAGE_SIZE = 12;
 
 type LegalPolicyKey = 'privacy' | 'terms' | 'refund' | 'contact';
 
@@ -353,7 +396,19 @@ export default function App() {
   // Real-time Firestore data (localStorage used strictly as temporary offline fallback cache)
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
-  const [sellers, setSellers] = useState<SellerProfile[]>(() => getStoredSellersLocal());
+  const [publicSellers, setPublicSellers] = useState<PublicSellerDirectoryItem[]>(() =>
+    getStoredSellersLocal().map((s) => ({
+      id: s.id,
+      uid: s.uid,
+      docId: s.docId || s.uid || s.id,
+      storeName: s.storeName,
+      city: s.city,
+      shopLogo: s.shopLogo,
+      productCategories: s.productCategories,
+      status: normalizeSellerStatus(s.status),
+      updatedAt: s.updatedAt,
+    }))
+  );
   const [orders, setOrders] = useState<Order[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -467,6 +522,13 @@ export default function App() {
   const [maxPrice, setMaxPrice] = useState<number>(0);
   const [sortBy, setSortBy] = useState<CatalogSortOption>('relevance');
   const [catalogFilters, setCatalogFilters] = useState<CatalogFilterState>(EMPTY_CATALOG_FILTERS);
+  const [shopVisibleCount, setShopVisibleCount] = useState<number>(SHOP_PAGE_SIZE);
+
+  // Per-User Recent Search History (users/{uid} + localStorage)
+  const activeSearchUserScope = currentUser?.uid || currentUser?.docId || '';
+  const [recentSearches, setRecentSearches] = useState<string[]>(() =>
+    getRecentSearchesLocal(currentUser?.uid || currentUser?.docId || '')
+  );
 
   // Product Detail, Wishlist & Pincode Estimator
   const [selectedProductId, setSelectedProductId] = useState<number | null>(null);
@@ -549,16 +611,47 @@ export default function App() {
   } | null>(null);
   const [invoiceModalOrder, setInvoiceModalOrder] = useState<Order | null>(null);
 
-  // Customer Email/Password & Google Auth
+  // Customer Email/Password, Phone OTP & Google Auth
   const [authTab, setAuthTab] = useState<'login' | 'signup'>('login');
+  const [loginMethod, setLoginMethod] = useState<'email' | 'phone'>('email');
   const [authName, setAuthName] = useState('');
   const [authPhone, setAuthPhone] = useState('');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [showAuthPassword, setShowAuthPassword] = useState(false);
+  const [acceptedSignupTerms, setAcceptedSignupTerms] = useState(false);
+  const [duplicateAccountNotice, setDuplicateAccountNotice] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
   const isAuthActionInFlightRef = useRef(false);
+
+  // Forgot Password (Real Firebase sendPasswordResetEmail)
+  const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
+  const [forgotPasswordEmail, setForgotPasswordEmail] = useState('');
+  const [forgotPasswordBusy, setForgotPasswordBusy] = useState(false);
+  const [forgotPasswordFeedback, setForgotPasswordFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // Real Firebase Phone OTP Login (only when enabled in Firebase Auth; never simulated)
+  const [phoneOtpNumber, setPhoneOtpNumber] = useState('');
+  const [phoneOtpCode, setPhoneOtpCode] = useState('');
+  const [phoneOtpStep, setPhoneOtpStep] = useState<'phone' | 'verify'>('phone');
+  const [phoneOtpCooldown, setPhoneOtpCooldown] = useState(0);
+  const [phoneOtpInfo, setPhoneOtpInfo] = useState('');
+  const phoneConfirmationRef = useRef<ConfirmationResult | null>(null);
+  const recaptchaVerifierRef = useRef<RecaptchaVerifier | null>(null);
+
+  // Security Settings & Warehouse Hubs (for real PIN code serviceability & blocked pincodes)
+  const [securitySettings, setSecuritySettings] = useState<SecuritySettings>(DEFAULT_SECURITY_SETTINGS);
+  const [warehouses, setWarehouses] = useState<WarehouseHub[]>([]);
+
+  // Account Deletion Compliance Request Modal
+  const [deleteAccountModalOpen, setDeleteAccountModalOpen] = useState(false);
+  const [deleteAccountReason, setDeleteAccountReason] = useState('');
+  const [deleteAccountConfirmed, setDeleteAccountConfirmed] = useState(false);
+  const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
 
   // Checkout Form
   const [checkoutName, setCheckoutName] = useState(() => getSavedAddressLocal()?.name || '');
@@ -572,6 +665,7 @@ export default function App() {
   const [isCheckoutProcessing, setIsCheckoutProcessing] = useState(false);
   const checkoutLockRef = useRef(false);
   const activeIdempotencyKeyRef = useRef<string | null>(null);
+  const activeCheckoutFingerprintRef = useRef<string | null>(null);
   const [checkoutPaymentBanner, setCheckoutPaymentBanner] = useState<{
     type: 'success' | 'failed' | 'cancelled';
     title: string;
@@ -653,7 +747,19 @@ export default function App() {
 
   const refreshLocalSession = useCallback(() => {
     const data = getBootstrapData();
-    setSellers(getStoredSellersLocal());
+    setPublicSellers(
+      getStoredSellersLocal().map((s) => ({
+        id: s.id,
+        uid: s.uid,
+        docId: s.docId || s.uid || s.id,
+        storeName: s.storeName,
+        city: s.city,
+        shopLogo: s.shopLogo,
+        productCategories: s.productCategories,
+        status: normalizeSellerStatus(s.status),
+        updatedAt: s.updatedAt,
+      }))
+    );
     setCart(data.cart);
     setCurrentUser(data.currentUser);
   }, []);
@@ -702,23 +808,13 @@ export default function App() {
     previousPageRef.current = page;
   }, [page, cart.length]);
 
-  // Real-time Firestore sync for categories, products, sellers, delivery, banner, store settings, promos, reviews & Q&A
+  // Real-time Firestore sync for categories, sellers, delivery, banner, store settings, promos, reviews & Q&A
   useEffect(() => {
     const unsubCategories = subscribeCategoriesFirestore((list) => {
       setCategories(list);
     });
-    const unsubProducts = subscribeProductsFirestore(
-      (list) => {
-        setProducts(list);
-        setProductsLoaded(true);
-      },
-      (errMsg) => {
-        setProductsLoaded(true);
-        showModal({ title: 'Catalog Sync Notice', message: errMsg, type: 'error' });
-      }
-    );
-    const unsubSellers = subscribeAllSellersFirestore((list) => {
-      setSellers(list);
+    const unsubSellers = subscribePublicSellersFirestore((list) => {
+      setPublicSellers(list);
     });
     const unsubDelivery = subscribeDeliverySettingsFirestore((settings) => {
       setDeliverySettings(settings);
@@ -739,9 +835,14 @@ export default function App() {
     const unsubQuestions = subscribeProductQuestionsFirestore((questions) => {
       setProductQuestions(questions);
     });
+    const unsubSecurity = subscribeSecuritySettingsFirestore((settings) => {
+      setSecuritySettings(settings);
+    });
+    const unsubWarehouses = subscribeWarehousesFirestore((list) => {
+      setWarehouses(list);
+    });
     return () => {
       unsubCategories();
-      unsubProducts();
       unsubSellers();
       unsubDelivery();
       unsubBanner();
@@ -749,8 +850,56 @@ export default function App() {
       unsubPromos();
       unsubReviews();
       unsubQuestions();
+      unsubSecurity();
+      unsubWarehouses();
     };
-  }, [showModal]);
+  }, []);
+
+  // Role-scoped real-time products sync: public storefront queries strictly approved products; admins see all; sellers also see their own
+  useEffect(() => {
+    const unsubProducts = subscribeProductsFirestore(
+      (list) => {
+        setProducts(list);
+        setProductsLoaded(true);
+      },
+      (errMsg) => {
+        setProductsLoaded(true);
+        showModal({ title: 'Catalog Sync Notice', message: errMsg, type: 'error' });
+      },
+      {
+        includeUnapproved: isVerifiedAdmin,
+        sellerUid: currentUser?.uid || undefined,
+      }
+    );
+    return () => {
+      unsubProducts();
+    };
+  }, [isVerifiedAdmin, currentUser?.uid, showModal]);
+
+  const extraServiceablePincodes = useMemo(
+    () =>
+      warehouses
+        .filter((w) => w.active !== false && w.pincode)
+        .map((w) => String(w.pincode).replace(/\D/g, '').slice(0, 6))
+        .filter((p) => p.length === 6),
+    [warehouses]
+  );
+
+  const profileCompletion = useMemo(
+    () => calculateProfileCompletion(currentUser, savedAddresses),
+    [currentUser, savedAddresses]
+  );
+
+  const checkoutPincodeServiceability = useMemo(() => {
+    const activePin =
+      savedAddress?.pincode ||
+      extractPincodeFromAddress(checkoutAddress) ||
+      deliveryPincode;
+    return checkPincodeServiceability(activePin, {
+      extraServiceablePincodes,
+      blockedPincodes: securitySettings.blockedPincodes,
+    });
+  }, [savedAddress?.pincode, checkoutAddress, deliveryPincode, extraServiceablePincodes, securitySettings.blockedPincodes]);
 
   // Real-time Firestore sync for signed-in customer's cart, wishlist, saved addresses, orders, tickets & Admin RBAC role
   const activeCustomerUid = currentUser?.uid || auth.currentUser?.uid || '';
@@ -808,6 +957,12 @@ export default function App() {
       activeCustomerUid || activeCustomerEmail || activeCustomerPhoneNumber || activeCustomerPhone
     );
 
+    const customerNotifKey =
+      activeCustomerUid ||
+      activeCustomerEmail ||
+      activeCustomerPhoneNumber ||
+      (activeCustomerNumericId ? String(activeCustomerNumericId) : '');
+
     const unsubOrders = hasUserIdentity
       ? subscribeCustomerOrdersFirestore(
           {
@@ -819,6 +974,13 @@ export default function App() {
           },
           (list) => {
             setOrders(list);
+            if (customerNotifKey) {
+              void processCustomerOrderStatusNotifications(customerNotifKey, list, {
+                uid: activeCustomerUid || undefined,
+                email: activeCustomerEmail || undefined,
+                numericId: activeCustomerNumericId ?? undefined,
+              });
+            }
           },
           (errMsg) => {
             showModal({ title: 'Orders Sync Notice', message: errMsg, type: 'error' });
@@ -884,11 +1046,11 @@ export default function App() {
     let active = true;
 
     const syncSignedInUser = async (fbUser: NonNullable<typeof auth.currentUser>) => {
-      if (!fbUser.email) return null;
+      if (!fbUser.email && !fbUser.phoneNumber) return null;
       const fsSync = await syncUserProfileFirestore({
         uid: fbUser.uid,
         name: fbUser.displayName || undefined,
-        email: fbUser.email,
+        email: fbUser.email || undefined,
         phone: fbUser.phoneNumber || undefined,
       });
       if (fsSync.success && fsSync.user) {
@@ -903,6 +1065,11 @@ export default function App() {
           role: fsSync.user.role,
           isSeller: fsSync.user.isSeller,
           sellerStoreName: fsSync.user.sellerStoreName,
+          termsAcceptedAt: fsSync.user.termsAcceptedAt,
+          deletionRequested: fsSync.user.deletionRequested,
+          deletionRequestedAt: fsSync.user.deletionRequestedAt,
+          deletionReason: fsSync.user.deletionReason,
+          deletionStatus: fsSync.user.deletionStatus,
         });
         return localSync.user || fsSync.user;
       }
@@ -914,7 +1081,7 @@ export default function App() {
         uid: fbUser.uid,
         docId: fbUser.uid,
         name: fbUser.displayName || undefined,
-        email: fbUser.email,
+        email: fbUser.email || undefined,
         phone: fbUser.phoneNumber || undefined,
       });
       return fallback.user || null;
@@ -922,7 +1089,7 @@ export default function App() {
 
     getRedirectResult(auth)
       .then(async (result) => {
-        if (!active || !result?.user?.email) return;
+        if (!active || (!result?.user?.email && !result?.user?.phoneNumber)) return;
         const user = await syncSignedInUser(result.user);
         if (active && user) {
           refreshLocalSession();
@@ -954,11 +1121,12 @@ export default function App() {
         setFirebaseAuthResolved(true);
         return;
       }
-      if (fbUser?.email) {
+      if (fbUser && (fbUser.email || fbUser.phoneNumber)) {
         const user = await syncSignedInUser(fbUser);
         if (active && user) {
           setCurrentUser(user);
           markOnboarded();
+          void requestNotificationPermission({ silentIfPromptedBefore: true });
         }
       }
       if (active) {
@@ -972,6 +1140,42 @@ export default function App() {
       unsubscribe();
     };
   }, [refreshLocalSession]);
+
+  // Open My Orders directly when user taps a Smart Basket Android/Web order notification
+  useEffect(() => {
+    const unregisterTap = registerNotificationTapHandler(() => {
+      setMode('user');
+      setOrderTab('active');
+      setPage('orders');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+    return () => {
+      unregisterTap();
+    };
+  }, []);
+
+  // Countdown timer for Firebase Phone OTP resend cooldown
+  useEffect(() => {
+    if (phoneOtpCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setPhoneOtpCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [phoneOtpCooldown]);
+
+  // Cleanup reCAPTCHA verifier on unmount
+  useEffect(() => {
+    return () => {
+      if (recaptchaVerifierRef.current) {
+        try {
+          recaptchaVerifierRef.current.clear();
+        } catch {
+          // ignore cleanup errors
+        }
+        recaptchaVerifierRef.current = null;
+      }
+    };
+  }, []);
 
   // Mobile UX restrictions: disable right-click, text selection, and zoom
   useEffect(() => {
@@ -1039,6 +1243,10 @@ export default function App() {
           return merged;
         });
       }
+      if (Array.isArray(liveDoc.recentSearches)) {
+        const synced = saveRecentSearchesLocal(liveDoc.recentSearches, uid);
+        setRecentSearches(synced);
+      }
       setCurrentUser((prev) => {
         if (!prev) return prev;
         const nextCoins = liveDoc.smartCoinsBalance ?? prev.smartCoinsBalance ?? 0;
@@ -1057,6 +1265,7 @@ export default function App() {
           liveDoc.referralCoinsEarned ?? prev.referralCoinsEarned ?? 0;
         if (
           prev.status === liveDoc.status &&
+          prev.suspensionReason === liveDoc.suspensionReason &&
           prev.smartCoinsBalance === nextCoins &&
           prev.referralCode === nextReferralCode &&
           prev.referredBy === nextReferredBy &&
@@ -1072,6 +1281,10 @@ export default function App() {
         const updated: User = {
           ...prev,
           status: liveDoc.status,
+          suspensionReason: liveDoc.suspensionReason,
+          suspendedAt: liveDoc.suspendedAt,
+          suspendedBy: liveDoc.suspendedBy,
+          statusHistory: liveDoc.statusHistory || prev.statusHistory,
           smartCoinsBalance: nextCoins,
           referralCode: nextReferralCode,
           referredBy: nextReferredBy,
@@ -1083,6 +1296,7 @@ export default function App() {
           referralCount: nextReferralCount,
           referralCoinsEarned: nextReferralCoinsEarned,
           recentlyViewedIds: liveDoc.recentlyViewedIds || prev.recentlyViewedIds,
+          recentSearches: liveDoc.recentSearches ?? prev.recentSearches,
         };
         setStoredCurrentUser(updated);
         return updated;
@@ -1092,27 +1306,78 @@ export default function App() {
   }, [currentUser?.uid, currentUser?.docId]);
 
   useEffect(() => {
+    setRecentSearches(getRecentSearchesLocal(activeSearchUserScope));
+  }, [activeSearchUserScope]);
+
+  const handleAddRecentSearch = useCallback(
+    (term: string) => {
+      const next = addRecentSearchLocal(term, activeSearchUserScope);
+      setRecentSearches(next);
+      if (activeSearchUserScope) {
+        saveUserRecentSearchesFirestore(activeSearchUserScope, next).catch(() => {});
+      }
+    },
+    [activeSearchUserScope]
+  );
+
+  const handleRemoveRecentSearch = useCallback(
+    (term: string) => {
+      const next = removeRecentSearchLocal(term, activeSearchUserScope);
+      setRecentSearches(next);
+      if (activeSearchUserScope) {
+        saveUserRecentSearchesFirestore(activeSearchUserScope, next).catch(() => {});
+      }
+    },
+    [activeSearchUserScope]
+  );
+
+  const handleClearRecentSearches = useCallback(() => {
+    clearRecentSearchesLocal(activeSearchUserScope);
+    setRecentSearches([]);
+    if (activeSearchUserScope) {
+      saveUserRecentSearchesFirestore(activeSearchUserScope, []).catch(() => {});
+    }
+  }, [activeSearchUserScope]);
+
+  useEffect(() => {
     if (currentUser?.uid) {
       ensureUserReferralCodeFirestore(currentUser).catch(() => {});
     }
   }, [currentUser?.uid, currentUser?.referralCode]);
 
-  // Storefront visibility rule: show Admin/platform products + ONLY products from Approved sellers
+  const activeCategories = useMemo(
+    () => categories.filter((c) => isCategoryActive(c)),
+    [categories]
+  );
+
+  // Storefront visibility rule: show Admin/platform products + ONLY approved products from Approved sellers in Active categories
   const publicProducts = useMemo(() => {
     return products.filter((prod) => {
+      if (!isProductStorefrontVisible(prod)) return false;
+      const matchedCat = categories.find((c) => c.id === prod.cat_id);
+      if (matchedCat && !isCategoryActive(matchedCat)) return false;
       const sEmail = prod.sellerEmail?.trim().toLowerCase() || '';
       const sId = prod.sellerId?.trim() || '';
       if (!sEmail && !sId) return true; // Admin / platform catalog product
       if (sEmail === PRIMARY_STORE_OWNER_EMAIL) return true; // Store owner catalog product
-      const matchedSeller = sellers.find(
+      const matchedPublicSeller = publicSellers.find(
+        (s) => Boolean(sId) && (s.uid === sId || s.id === sId || s.docId === sId)
+      );
+      if (matchedPublicSeller) {
+        return normalizeSellerStatus(matchedPublicSeller.status) === 'approved';
+      }
+      // Firestore rules enforce isApprovedSeller() for product creation; hide if local cache explicitly marks non-approved
+      const localMatch = getStoredSellersLocal().find(
         (s) =>
           (sEmail && s.email.trim().toLowerCase() === sEmail) ||
           (sId && (s.uid === sId || s.id === sId || s.docId === sId))
       );
-      if (!matchedSeller) return false;
-      return normalizeSellerStatus(matchedSeller.status) === 'approved';
+      if (localMatch) {
+        return normalizeSellerStatus(localMatch.status) === 'approved';
+      }
+      return true;
     });
-  }, [products, sellers]);
+  }, [products, publicSellers, categories]);
 
   // Home Screen category filtering (strictly real Firestore products)
   const homeActiveCategoryLabel = useMemo(() => {
@@ -1131,18 +1396,27 @@ export default function App() {
     if (homeCategoryKey === 'all') return publicProducts;
     if (homeCategoryKey.startsWith('cat-')) {
       const targetId = Number(homeCategoryKey.replace('cat-', ''));
-      return publicProducts.filter((p) => p.cat_id === targetId);
+      const childIds = new Set<number>([
+        targetId,
+        ...activeCategories
+          .filter((c) => c.parentCategoryId === targetId)
+          .map((c) => c.id),
+      ]);
+      return publicProducts.filter((p) => childIds.has(p.cat_id));
     }
     const tile = HOME_CATEGORY_STRIP_ITEMS.find((t) => t.key === homeCategoryKey);
     if (!tile) return publicProducts;
     const matchedCatIds = new Set<number>(tile.fallbackCatIds);
-    categories.forEach((c) => {
+    activeCategories.forEach((c) => {
       if (tile.matchKeywords.some((kw) => c.name.toLowerCase().includes(kw))) {
         matchedCatIds.add(c.id);
+        activeCategories
+          .filter((sub) => sub.parentCategoryId === c.id)
+          .forEach((sub) => matchedCatIds.add(sub.id));
       }
     });
     return publicProducts.filter((p) => matchedCatIds.has(p.cat_id));
-  }, [publicProducts, homeCategoryKey, categories]);
+  }, [publicProducts, homeCategoryKey, activeCategories]);
 
   // Deals of the Day: ONLY real discounted Firestore products (mrp > price)
   const homeDiscountedDeals = useMemo(() => {
@@ -1182,7 +1456,7 @@ export default function App() {
   }, [allReviews]);
 
   const activePromoCodes = useMemo(
-    () => promoCodes.filter((p) => p.active),
+    () => promoCodes.filter((p) => p.active && !isPromoExpired(p)),
     [promoCodes]
   );
 
@@ -1272,10 +1546,20 @@ export default function App() {
     return activePromoCodes.find((p) => p.code.toUpperCase() === clean) || null;
   }, [appliedCouponCode, activePromoCodes]);
 
-  const couponDiscountAmount = useMemo(
-    () => calculatePromoDiscount(displayedCartSubtotal, appliedPromoObj),
-    [displayedCartSubtotal, appliedPromoObj]
+  const cartPromoEval = useMemo(
+    () =>
+      evaluatePromoForCart({
+        promo: appliedPromoObj,
+        cartEntries: displayedCartEntries,
+        subtotal: displayedCartSubtotal,
+        categories,
+        userId: activeCustomerUid || auth.currentUser?.uid || currentUser?.uid,
+        userOrders: orders,
+      }),
+    [appliedPromoObj, displayedCartEntries, displayedCartSubtotal, categories, activeCustomerUid, currentUser?.uid, orders]
   );
+
+  const couponDiscountAmount = cartPromoEval.eligible ? cartPromoEval.discount : 0;
 
   // Free Delivery Nudge & Delivery Charge synced live from Firestore settings/delivery
   const freeDeliveryThreshold = Math.max(0, Number(deliverySettings.freeDeliveryThreshold ?? 499));
@@ -1312,10 +1596,19 @@ export default function App() {
   );
 
   // Full cart checkout totals (exact sync across Razorpay, COD, Firestore Order, and Tax Invoice)
-  const checkoutCouponDiscount = useMemo(
-    () => calculatePromoDiscount(cartTotal, appliedPromoObj),
-    [cartTotal, appliedPromoObj]
+  const checkoutPromoEval = useMemo(
+    () =>
+      evaluatePromoForCart({
+        promo: appliedPromoObj,
+        cartEntries: normalizedCart,
+        subtotal: cartTotal,
+        categories,
+        userId: activeCustomerUid || auth.currentUser?.uid || currentUser?.uid,
+        userOrders: orders,
+      }),
+    [appliedPromoObj, normalizedCart, cartTotal, categories, activeCustomerUid, currentUser?.uid, orders]
   );
+  const checkoutCouponDiscount = checkoutPromoEval.eligible ? checkoutPromoEval.discount : 0;
   const availableSmartCoins = Math.max(0, Math.floor(Number(currentUser?.smartCoinsBalance || 0)));
   const maxRedeemableSmartCoins = useMemo(() => {
     const afterCoupon = Math.max(0, cartTotal - checkoutCouponDiscount);
@@ -1538,28 +1831,36 @@ export default function App() {
 
   const handleApplyCouponCode = (rawCode: string, targetSubtotal?: number) => {
     const code = rawCode.trim().toUpperCase();
+    const checkEntries = normalizedCart.length > 0 ? normalizedCart : displayedCartEntries;
     const checkSubtotal = targetSubtotal !== undefined ? targetSubtotal : Math.max(displayedCartSubtotal, cartTotal);
     setCouponError('');
     if (!code) {
       setCouponError('Please enter a promo code.');
       return;
     }
-    const found = activePromoCodes.find((c) => c.code.toUpperCase() === code);
-    if (!found) {
+    const foundAny = promoCodes.find((c) => c.code.toUpperCase() === code);
+    if (!foundAny || !foundAny.active) {
       setCouponError('Invalid or inactive promo code.');
       return;
     }
-    if (checkSubtotal < found.minOrderValue) {
-      setCouponError(`Minimum order value of ${formatINR(found.minOrderValue)} required for ${found.code}.`);
+    const evaluation = evaluatePromoForCart({
+      promo: foundAny,
+      cartEntries: checkEntries,
+      subtotal: checkSubtotal,
+      categories,
+      userId: activeCustomerUid || auth.currentUser?.uid || currentUser?.uid,
+      userOrders: orders,
+    });
+    if (!evaluation.eligible) {
+      setCouponError(evaluation.reason || `Promo code ${foundAny.code} is not eligible for this cart.`);
       return;
     }
-    const disc = calculatePromoDiscount(checkSubtotal, found);
-    setAppliedCouponCode(found.code);
+    setAppliedCouponCode(foundAny.code);
     setCouponDraft('');
     setCouponModalOpen(false);
     showModal({
       title: 'Promo Code Applied',
-      message: `${found.code} applied! You save ${formatINR(disc)} on this order.`,
+      message: `${foundAny.code} applied! You save ${formatINR(evaluation.discount)} on this order.`,
       type: 'success',
     });
   };
@@ -1822,6 +2123,11 @@ export default function App() {
     }
   };
 
+  const productOrderCounts = useMemo(
+    () => computeRealProductOrderCounts(publicProducts, orders),
+    [publicProducts, orders]
+  );
+
   const effectiveCatalogFilters = useMemo<CatalogFilterState>(
     () => ({
       ...catalogFilters,
@@ -1845,9 +2151,37 @@ export default function App() {
         maxPrice,
         sortBy,
         reviewStats: productReviewStats,
+        orderCounts: productOrderCounts,
+        extraServiceablePincodes,
+        blockedPincodes: securitySettings.blockedPincodes,
       }),
-    [publicProducts, categories, searchQuery, effectiveCatalogFilters, maxPrice, sortBy, productReviewStats]
+    [
+      publicProducts,
+      categories,
+      searchQuery,
+      effectiveCatalogFilters,
+      maxPrice,
+      sortBy,
+      productReviewStats,
+      productOrderCounts,
+      extraServiceablePincodes,
+      securitySettings.blockedPincodes,
+    ]
   );
+
+  useEffect(() => {
+    setShopVisibleCount(SHOP_PAGE_SIZE);
+  }, [searchQuery, effectiveCatalogFilters, maxPrice, sortBy]);
+
+  const paginatedShopProducts = useMemo(
+    () => filteredProducts.slice(0, shopVisibleCount),
+    [filteredProducts, shopVisibleCount]
+  );
+
+  const shopDidYouMean = useMemo(() => {
+    if (!searchQuery.trim() || filteredProducts.length > 0) return null;
+    return findDidYouMeanSuggestion(searchQuery, publicProducts, activeCategories);
+  }, [searchQuery, filteredProducts.length, publicProducts, activeCategories]);
 
   const selectedProduct = useMemo(
     () => publicProducts.find((p) => p.id === selectedProductId) || products.find((p) => p.id === selectedProductId) || null,
@@ -2179,6 +2513,7 @@ export default function App() {
     setAuthPassword('');
     setPage('home');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    void requestNotificationPermission({ silentIfPromptedBefore: true });
   };
 
   const handleEmailLogin = async (e: React.FormEvent) => {
@@ -2250,18 +2585,21 @@ export default function App() {
     e.preventDefault();
     if (authBusy) return;
     const name = authName.trim();
-    const cleanDigits = authPhone.replace(/\D/g, '');
-    const email = authEmail.trim();
+    const cleanDigits = authPhone.replace(/\D/g, '').slice(-10);
+    const email = authEmail.trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    setDuplicateAccountNotice(false);
 
     if (!name || name.length < 2) {
       setAuthError('Please enter your full name.');
       return;
     }
-    if (cleanDigits.length !== 10) {
-      setAuthError('Please enter a valid 10-digit Indian mobile number.');
+    if (!isValidIndianMobile(cleanDigits)) {
+      setAuthError('Please enter a valid 10-digit Indian mobile number (starting with 6–9).');
       return;
     }
-    if (!email || !email.includes('@')) {
+    if (!email || !emailRegex.test(email)) {
       setAuthError('Please enter a valid email address.');
       return;
     }
@@ -2269,13 +2607,30 @@ export default function App() {
       setAuthError('Password must be at least 6 characters long.');
       return;
     }
+    if (!acceptedSignupTerms) {
+      setAuthError('Please accept the Terms & Conditions and Privacy Policy to create your account.');
+      return;
+    }
 
     setAuthError('');
     setAuthBusy(true);
     isAuthActionInFlightRef.current = true;
-    showLoader('Creating your account...');
+    showLoader('Checking account & creating profile...');
 
     try {
+      // Duplicate account pre-check via Firebase Auth (best-effort when Email Enumeration Protection allows)
+      try {
+        const methods = await fetchSignInMethodsForEmail(auth, email);
+        if (methods && methods.length > 0) {
+          setDuplicateAccountNotice(true);
+          setAuthError('An account with this email already exists. Please sign in or reset your password.');
+          return;
+        }
+      } catch {
+        // Proceed to Firebase Auth createUserWithEmailAndPassword which enforces uniqueness authoritatively
+      }
+
+      const termsAcceptedAt = new Date().toISOString();
       const cred = await createUserWithEmailAndPassword(auth, email, authPassword);
       await updateProfile(cred.user, { displayName: name }).catch(() => {});
       const fsRes = await syncUserProfileFirestore({
@@ -2283,6 +2638,7 @@ export default function App() {
         name,
         email: cred.user.email || email,
         phone: cleanDigits,
+        termsAcceptedAt,
       });
       const res = syncFirebaseCustomerLocal({
         uid: cred.user.uid,
@@ -2294,11 +2650,171 @@ export default function App() {
         role: fsRes.user?.role,
         isSeller: fsRes.user?.isSeller,
         sellerStoreName: fsRes.user?.sellerStoreName,
+        termsAcceptedAt,
       });
       if (!res.success || !res.user) {
         setAuthError(res.message || 'Unable to create account.');
         return;
       }
+      setAcceptedSignupTerms(false);
+      completeCustomerLogin(res.user);
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code || '';
+      if (code === 'auth/email-already-in-use') {
+        setDuplicateAccountNotice(true);
+      }
+      setAuthError(getFirebaseAuthErrorMessage(error));
+    } finally {
+      isAuthActionInFlightRef.current = false;
+      hideLoader();
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSendPasswordReset = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (forgotPasswordBusy) return;
+    const cleanEmail = (forgotPasswordEmail || authEmail).trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setForgotPasswordFeedback({
+        type: 'error',
+        message: 'Please enter a valid email address to receive a password reset link.',
+      });
+      return;
+    }
+
+    setForgotPasswordBusy(true);
+    setForgotPasswordFeedback(null);
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      setForgotPasswordFeedback({
+        type: 'success',
+        message: `Password reset email sent to ${cleanEmail}. Check your inbox and spam folder to set a new password.`,
+      });
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code || '';
+      setForgotPasswordFeedback({
+        type: 'error',
+        message:
+          code === 'auth/user-not-found'
+            ? 'No account was found with this email address.'
+            : getFirebaseAuthErrorMessage(error),
+      });
+    } finally {
+      setForgotPasswordBusy(false);
+    }
+  };
+
+  const resetRecaptchaVerifier = () => {
+    if (recaptchaVerifierRef.current) {
+      try {
+        recaptchaVerifierRef.current.clear();
+      } catch {
+        // ignore clear error
+      }
+      recaptchaVerifierRef.current = null;
+    }
+  };
+
+  const handleSendPhoneOtp = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (authBusy || phoneOtpCooldown > 0) return;
+
+    const cleanDigits = phoneOtpNumber.replace(/\D/g, '').slice(-10);
+    if (!isValidIndianMobile(cleanDigits)) {
+      setAuthError('Please enter a valid 10-digit Indian mobile number (starting with 6–9).');
+      return;
+    }
+
+    setAuthError('');
+    setPhoneOtpInfo('');
+    setAuthBusy(true);
+    showLoader('Requesting Firebase SMS OTP...');
+
+    try {
+      resetRecaptchaVerifier();
+      const container = document.getElementById('sb-phone-recaptcha-container');
+      if (!container) {
+        setAuthError('Verification container is not ready. Please reload and try again.');
+        return;
+      }
+      const verifier = new RecaptchaVerifier(auth, 'sb-phone-recaptcha-container', {
+        size: 'invisible',
+      });
+      recaptchaVerifierRef.current = verifier;
+
+      const confirmation = await signInWithPhoneNumber(auth, `+91${cleanDigits}`, verifier);
+      phoneConfirmationRef.current = confirmation;
+      setPhoneOtpStep('verify');
+      setPhoneOtpCode('');
+      setPhoneOtpCooldown(60);
+      setPhoneOtpInfo(`6-digit SMS OTP sent to +91 ${cleanDigits}.`);
+    } catch (error) {
+      resetRecaptchaVerifier();
+      setAuthError(getFirebaseAuthErrorMessage(error));
+    } finally {
+      hideLoader();
+      setAuthBusy(false);
+    }
+  };
+
+  const handleVerifyPhoneOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (authBusy) return;
+    const cleanCode = phoneOtpCode.replace(/\D/g, '').slice(0, 6);
+    if (cleanCode.length !== 6) {
+      setAuthError('Please enter the 6-digit OTP sent via SMS.');
+      return;
+    }
+    if (!phoneConfirmationRef.current) {
+      setAuthError('OTP session expired. Please request a fresh OTP.');
+      setPhoneOtpStep('phone');
+      return;
+    }
+
+    setAuthError('');
+    setAuthBusy(true);
+    isAuthActionInFlightRef.current = true;
+    showLoader('Verifying OTP...');
+
+    try {
+      const cred = await phoneConfirmationRef.current.confirm(cleanCode);
+      const cleanPhone = (cred.user.phoneNumber || phoneOtpNumber).replace(/\D/g, '').slice(-10);
+      const fsRes = await syncUserProfileFirestore({
+        uid: cred.user.uid,
+        name: cred.user.displayName || undefined,
+        email: cred.user.email || undefined,
+        phone: cleanPhone,
+      });
+      if (!fsRes.success && fsRes.message.includes('suspended')) {
+        setAuthError(fsRes.message);
+        return;
+      }
+      const res = syncFirebaseCustomerLocal({
+        uid: cred.user.uid,
+        docId: cred.user.uid,
+        name: fsRes.user?.name || cred.user.displayName || undefined,
+        email: fsRes.user?.email || cred.user.email || '',
+        phone: fsRes.user?.phone || cleanPhone,
+        address: fsRes.user?.address,
+        role: fsRes.user?.role,
+        isSeller: fsRes.user?.isSeller,
+        sellerStoreName: fsRes.user?.sellerStoreName,
+        deletionRequested: fsRes.user?.deletionRequested,
+        deletionRequestedAt: fsRes.user?.deletionRequestedAt,
+        deletionReason: fsRes.user?.deletionReason,
+        deletionStatus: fsRes.user?.deletionStatus,
+      });
+      if (!res.success || !res.user) {
+        setAuthError(res.message || 'Unable to verify mobile OTP.');
+        return;
+      }
+      phoneConfirmationRef.current = null;
+      resetRecaptchaVerifier();
+      setPhoneOtpStep('phone');
+      setPhoneOtpCode('');
+      setPhoneOtpCooldown(0);
+      setPhoneOtpInfo('');
       completeCustomerLogin(res.user);
     } catch (error) {
       setAuthError(getFirebaseAuthErrorMessage(error));
@@ -2312,6 +2828,7 @@ export default function App() {
   const handleGoogleSignIn = async () => {
     if (authBusy) return;
     setAuthError('');
+    setDuplicateAccountNotice(false);
     setAuthBusy(true);
     isAuthActionInFlightRef.current = true;
     showLoader('Connecting with Google...');
@@ -2343,6 +2860,10 @@ export default function App() {
         role: fsRes.user?.role,
         isSeller: fsRes.user?.isSeller,
         sellerStoreName: fsRes.user?.sellerStoreName,
+        deletionRequested: fsRes.user?.deletionRequested,
+        deletionRequestedAt: fsRes.user?.deletionRequestedAt,
+        deletionReason: fsRes.user?.deletionReason,
+        deletionStatus: fsRes.user?.deletionStatus,
       });
       if (!res.success || !res.user) {
         setAuthError(res.message || 'Unable to sign in with Google.');
@@ -2376,8 +2897,23 @@ export default function App() {
     setStoredCurrentUser(null);
     setCurrentUser(null);
     setOrders([]);
+    setSavedAddresses([]);
+    setSelectedAddressId('');
+    setSavedAddress(null);
+    setCart([]);
+    setWishlistIds([]);
+    setAppliedCouponCode('');
     setAuthError('');
     setAuthPassword('');
+    setDuplicateAccountNotice(false);
+    setForgotPasswordOpen(false);
+    setForgotPasswordFeedback(null);
+    setPhoneOtpStep('phone');
+    setPhoneOtpCode('');
+    setPhoneOtpCooldown(0);
+    setPhoneOtpInfo('');
+    phoneConfirmationRef.current = null;
+    resetRecaptchaVerifier();
     setIsVerifiedAdmin(false);
     setVerifiedAdminRecord(null);
     setMode('user');
@@ -2403,21 +2939,22 @@ export default function App() {
     }
 
     const blockedAccount =
-      currentUser.status === 'blocked' ||
+      isUserAccountSuspended(currentUser) ||
       (await checkUserBlockedFirestore(
         currentUser.uid || auth.currentUser?.uid || String(currentUser.id),
         currentUser.email || auth.currentUser?.email || ''
       ));
     if (blockedAccount) {
-      if (currentUser.status !== 'blocked') {
-        const blockedUser: User = { ...currentUser, status: 'blocked' };
+      if (!isUserAccountSuspended(currentUser)) {
+        const blockedUser: User = { ...currentUser, status: 'suspended' };
         setCurrentUser(blockedUser);
         setStoredCurrentUser(blockedUser);
       }
       showModal({
-        title: 'Account Blocked',
-        message:
-          'Your account has been blocked by the administrator and cannot place new orders. Please contact support for assistance.',
+        title: 'Account Suspended',
+        message: currentUser.suspensionReason
+          ? `Your account has been suspended by the administrator and cannot place new orders. Reason: ${currentUser.suspensionReason}`
+          : 'Your account has been suspended by the administrator and cannot place new orders. Please contact support for assistance.',
         type: 'error',
       });
       return;
@@ -2501,16 +3038,192 @@ export default function App() {
     const buyerUid = auth.currentUser?.uid || currentUser.uid || String(currentUser.id);
     const buyerEmail = auth.currentUser?.email || currentUser.email || '';
 
-    // Acquire duplicate-submission lock & create unique idempotency key for this checkout attempt
+    // Re-validate applied coupon right before checkout (expiry, category scope, min order, per-user limit)
+    if (appliedCouponCode.trim()) {
+      const latestPromo = promoCodes.find(
+        (p) => p.code.toUpperCase() === appliedCouponCode.trim().toUpperCase()
+      );
+      const liveEval = evaluatePromoForCart({
+        promo: latestPromo,
+        cartEntries: normalizedCart,
+        subtotal: cartTotal,
+        categories,
+        userId: buyerUid,
+        userOrders: orders,
+      });
+      if (!liveEval.eligible) {
+        setAppliedCouponCode('');
+        showModal({
+          title: 'Coupon No Longer Eligible',
+          message:
+            liveEval.reason ||
+            `Promo code ${appliedCouponCode} is no longer valid for this order and has been removed. Please review your total and confirm again.`,
+          type: 'error',
+        });
+        return;
+      }
+    }
+
+    // Acquire duplicate-submission lock
     checkoutLockRef.current = true;
     setIsCheckoutProcessing(true);
     setCheckoutPaymentBanner(null);
-    const idempotencyKey = generateCheckoutIdempotencyKey(buyerUid);
-    activeIdempotencyKeyRef.current = idempotencyKey;
+
+    const checkoutFingerprint = JSON.stringify({
+      uid: buyerUid,
+      phone: cleanCheckoutPhone,
+      pincode: checkoutPincode,
+      address: cleanCheckoutAddress,
+      coupon: checkoutCouponDiscount > 0 ? appliedCouponCode : '',
+      coins: checkoutSmartCoinsDiscount,
+      total: checkoutPayableTotal,
+      items: normalizedCart.map(
+        (c) => `${c.product.docId || c.product.id}:${c.quantity}:${c.selectedVariant || ''}`
+      ),
+    });
+
+    // For online checkout, reuse the active idempotency key when the exact same cart/address is retried
+    // so Cloud Function `createRazorpayOrder` replays the existing PENDING order instead of creating duplicates.
+    // For COD, always generate an independent fresh key so COD never collides with an online payment attempt.
+    let idempotencyKey: string;
+    if (paymentMethod === 'Cash on Delivery') {
+      idempotencyKey = generateCheckoutIdempotencyKey(buyerUid);
+      activeIdempotencyKeyRef.current = null;
+      activeCheckoutFingerprintRef.current = null;
+    } else if (
+      activeIdempotencyKeyRef.current &&
+      activeCheckoutFingerprintRef.current === checkoutFingerprint
+    ) {
+      idempotencyKey = activeIdempotencyKeyRef.current;
+    } else {
+      idempotencyKey = generateCheckoutIdempotencyKey(buyerUid);
+      activeIdempotencyKeyRef.current = idempotencyKey;
+      activeCheckoutFingerprintRef.current = checkoutFingerprint;
+    }
 
     const releaseCheckoutLock = () => {
       checkoutLockRef.current = false;
       setIsCheckoutProcessing(false);
+    };
+
+    const clearCheckoutIdempotencyState = () => {
+      activeIdempotencyKeyRef.current = null;
+      activeCheckoutFingerprintRef.current = null;
+    };
+
+    const applyLocalPostOrderState = (placedOrder: Order, bannerPaymentId?: string) => {
+      clearCheckoutIdempotencyState();
+      if (checkoutCouponDiscount > 0 && appliedCouponCode) {
+        incrementPromoCodeUsageFirestore(appliedCouponCode, buyerUid).catch(() => {});
+      }
+      const qtyByProductId = new Map<number, number>();
+      orderedQuantities.forEach((item) => {
+        qtyByProductId.set(item.productId, (qtyByProductId.get(item.productId) || 0) + item.quantity);
+      });
+      setProducts((prev) =>
+        prev.map((p) => {
+          const deduct = qtyByProductId.get(p.id);
+          if (!deduct) return p;
+          return { ...p, stock: Math.max(0, Math.floor(Number(p.stock) - deduct)) };
+        })
+      );
+      void saveUserCartFirestore(activeCustomerUid || undefined, []);
+      setCart([]);
+      setAppliedCouponCode('');
+      setUseSmartCoins(false);
+      setOrderTab('active');
+      setOrders((prev) => {
+        const exists = prev.some(
+          (o) =>
+            (placedOrder.docId && o.docId === placedOrder.docId) ||
+            o.id === placedOrder.id
+        );
+        return exists
+          ? prev.map((o) =>
+              (placedOrder.docId && o.docId === placedOrder.docId) || o.id === placedOrder.id
+                ? placedOrder
+                : o
+            )
+          : [placedOrder, ...prev];
+      });
+      setShowAbandonedCartBanner(false);
+      setAbandonedCartDismissed(false);
+      setCheckoutPaymentBanner({
+        type: 'success',
+        title: 'Payment Successful',
+        message: `Order #${placedOrder.id} confirmed!`,
+        paymentId: bannerPaymentId,
+      });
+      setConfirmedOrder(placedOrder);
+      setPage('order_confirmed');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      const placedUserKey = activeCustomerUid || buyerEmail || String(currentUser.id);
+      void notifyOrderPlacedAndSeedStatus(placedUserKey, placedOrder);
+    };
+
+    // Completes UI sync for an order already created (`PENDING`) & verified (`PAID`) by Firebase Cloud Functions.
+    // NEVER calls `placeOrderFirestore` so duplicate Firestore orders can never occur.
+    const completeCloudVerifiedOrder = async (params: {
+      orderDocId: string;
+      orderNumericId: number;
+      razorpayPaymentId?: string;
+      razorpayOrderId: string;
+      methodLabel: string;
+      amountInr: number;
+      verifiedAt?: string;
+    }) => {
+      try {
+        const fetchedOrder = await fetchOrderByDocIdFirestore(params.orderDocId);
+        const nowIso = params.verifiedAt || new Date().toISOString();
+        const confirmedOrderObj: Order = fetchedOrder || {
+          id: params.orderNumericId,
+          docId: params.orderDocId,
+          user_id: currentUser.id,
+          userId: buyerUid,
+          name: cleanCheckoutName,
+          phone: cleanCheckoutPhone,
+          email: buyerEmail,
+          customerEmail: buyerEmail,
+          address: cleanCheckoutAddress,
+          pincode: checkoutPincode,
+          total_amount: params.amountInr,
+          total: params.amountInr,
+          deliveryFee: checkoutDeliveryFee,
+          platformFee: checkoutPlatformFee,
+          couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : undefined,
+          couponDiscount: checkoutCouponDiscount,
+          smartCoinsUsed: checkoutSmartCoinsDiscount,
+          smartCoinsDiscount: checkoutSmartCoinsDiscount,
+          paymentMethod: params.methodLabel,
+          paymentStatus: 'PAID',
+          paymentVerified: true,
+          razorpayPaymentId: params.razorpayPaymentId,
+          razorpayOrderId: params.razorpayOrderId,
+          paymentVerifiedAt: nowIso,
+          status: 'Confirmed',
+          stockDeducted: true,
+          created_at: nowIso,
+          createdAt: nowIso,
+          items: normalizedCart.map((c, idx) => ({
+            id: idx + 1,
+            order_id: params.orderNumericId,
+            product_id: c.product.id,
+            product_doc_id: c.product.docId,
+            product_name: c.product.name,
+            product_image: c.product.image,
+            selectedVariant: c.selectedVariant,
+            quantity: c.quantity,
+            price: c.product.price,
+            sellerId: c.product.sellerId,
+            sellerEmail: c.product.sellerEmail,
+            sellerName: c.product.sellerName,
+          })),
+        };
+        applyLocalPostOrderState(confirmedOrderObj, params.razorpayPaymentId);
+      } finally {
+        hideLoader();
+        releaseCheckoutLock();
+      }
     };
 
     const finalizeOrder = async (paymentMeta: {
@@ -2557,26 +3270,6 @@ export default function App() {
         });
         hideLoader();
         if (res.success) {
-          activeIdempotencyKeyRef.current = null;
-          if (checkoutCouponDiscount > 0 && appliedCouponCode) {
-            incrementPromoCodeUsageFirestore(appliedCouponCode).catch(() => {});
-          }
-          const qtyByProductId = new Map<number, number>();
-          orderedQuantities.forEach((item) => {
-            qtyByProductId.set(item.productId, (qtyByProductId.get(item.productId) || 0) + item.quantity);
-          });
-          setProducts((prev) =>
-            prev.map((p) => {
-              const deduct = qtyByProductId.get(p.id);
-              if (!deduct) return p;
-              return { ...p, stock: Math.max(0, Math.floor(Number(p.stock) - deduct)) };
-            })
-          );
-          void saveUserCartFirestore(activeCustomerUid || undefined, []);
-          setCart([]);
-          setAppliedCouponCode('');
-          setUseSmartCoins(false);
-          setOrderTab('active');
           if (res.order) {
             if (paymentMeta.razorpayPaymentId) {
               void recordPaymentAuditLogFirestore({
@@ -2610,27 +3303,9 @@ export default function App() {
                 verificationMessage: 'Cash on Delivery order confirmed.',
               });
             }
-            const placedOrder = res.order;
-            setOrders((prev) => {
-              const exists = prev.some(
-                (o) =>
-                  (placedOrder.docId && o.docId === placedOrder.docId) ||
-                  o.id === placedOrder.id
-              );
-              return exists ? prev : [placedOrder, ...prev];
-            });
-            setShowAbandonedCartBanner(false);
-            setAbandonedCartDismissed(false);
-            setCheckoutPaymentBanner({
-              type: 'success',
-              title: 'Payment Successful',
-              message: `Order #${placedOrder.id} confirmed!`,
-              paymentId: paymentMeta.razorpayPaymentId,
-            });
-            setConfirmedOrder(placedOrder);
-            setPage('order_confirmed');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
+            applyLocalPostOrderState(res.order, paymentMeta.razorpayPaymentId);
           } else {
+            clearCheckoutIdempotencyState();
             setPage('orders');
             showModal({ title: 'Order Confirmed', message: res.message, type: 'success' });
           }
@@ -2649,6 +3324,7 @@ export default function App() {
       }
     };
 
+    // Cash on Delivery (COD) stays 100% independent of Razorpay & Cloud Functions
     if (paymentMethod === 'Cash on Delivery') {
       await finalizeOrder({
         methodLabel: 'Cash on Delivery',
@@ -2673,49 +3349,133 @@ export default function App() {
       return;
     }
 
-    // Step 1: Probe optional server-side Razorpay order creation (fast timeout for Spark/Android APK compatibility)
-    let serverOrder: { orderId: string; amount: number; currency: string; keyId: string } | null = null;
-    try {
-      const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 3500);
-      const createRes = await fetch('/api/payments/razorpay/create-order', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          amount: checkoutPayableTotal,
-          currency: 'INR',
-          receipt: `sb_${idempotencyKey.slice(-18)}`,
-          notes: {
-            userId: buyerUid,
-            customerName: cleanCheckoutName,
-            idempotencyKey,
-          },
-        }),
-      });
-      window.clearTimeout(timeoutId);
+    // Step 1A: Prefer Firebase Cloud Function `createRazorpayOrder` (asia-south1)
+    // Validates cart/stock/pincode on server, creates Razorpay Order ID securely, and saves idempotent PENDING order.
+    type ServerCreatedRazorpayOrder = {
+      source: 'cloud_function' | 'express_api';
+      orderId: string;
+      orderDocId?: string;
+      orderNumericId?: number;
+      amount: number;
+      amountInr: number;
+      currency: string;
+      keyId: string;
+    };
 
-      const contentType = createRes.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        const createData = (await createRes.json().catch(() => ({}))) as {
-          success?: boolean;
-          orderId?: string;
-          amount?: number;
-          currency?: string;
-          keyId?: string;
-        };
-        if (createRes.ok && createData.success && createData.orderId) {
-          serverOrder = {
-            orderId: createData.orderId,
-            amount: Number(createData.amount || Math.round(checkoutPayableTotal * 100)),
-            currency: createData.currency || 'INR',
-            keyId: createData.keyId || RAZORPAY_KEY_ID,
-          };
-        }
+    let serverOrder: ServerCreatedRazorpayOrder | null = null;
+
+    if (auth.currentUser) {
+      showLoader('Preparing secure Razorpay order...');
+      const cfCreateResult = await callCreateRazorpayOrderCloudFunction({
+        idempotencyKey,
+        name: cleanCheckoutName,
+        phone: cleanCheckoutPhone,
+        address: cleanCheckoutAddress,
+        pincode: checkoutPincode,
+        couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : undefined,
+        smartCoinsUsed: checkoutSmartCoinsDiscount,
+        items: normalizedCart.map((c) => ({
+          product_doc_id: c.product.docId,
+          product_id: c.product.id,
+          product_name: c.product.name,
+          quantity: c.quantity,
+          selectedVariant: c.selectedVariant,
+        })),
+      });
+
+      if (cfCreateResult.status === 'business_error') {
+        hideLoader();
+        releaseCheckoutLock();
+        setCheckoutPaymentBanner({
+          type: 'failed',
+          title: 'Unable to Create Order',
+          message: cfCreateResult.message,
+        });
+        showModal({
+          title: 'Checkout Validation',
+          message: cfCreateResult.message,
+          type: 'error',
+        });
+        return;
       }
-    } catch {
-      // Backend unreachable (Android APK static bundle or Firebase Spark hosting) -> seamlessly use direct Live Checkout
-      serverOrder = null;
+
+      if (cfCreateResult.status === 'ok') {
+        const cfData = cfCreateResult.data;
+        // Idempotent replay guard: if this checkout attempt was already paid (e.g., via webhook),
+        // immediately display the confirmed order and never reopen Razorpay Checkout.
+        if (cfData.paymentStatus === 'PAID') {
+          await completeCloudVerifiedOrder({
+            orderDocId: cfData.orderDocId,
+            orderNumericId: cfData.orderId,
+            razorpayOrderId: cfData.razorpayOrderId,
+            methodLabel:
+              paymentMethod === 'UPI'
+                ? 'Online Paid — UPI (Razorpay)'
+                : 'Online Paid — Card/NetBanking (Razorpay)',
+            amountInr: Number(cfData.amountInr || checkoutPayableTotal),
+          });
+          return;
+        }
+
+        serverOrder = {
+          source: 'cloud_function',
+          orderId: cfData.razorpayOrderId,
+          orderDocId: cfData.orderDocId,
+          orderNumericId: cfData.orderId,
+          amount: Number(cfData.amount || Math.round(checkoutPayableTotal * 100)),
+          amountInr: Number(cfData.amountInr || checkoutPayableTotal),
+          currency: cfData.currency || 'INR',
+          keyId: cfData.keyId || RAZORPAY_KEY_ID,
+        };
+      }
+    }
+
+    // Step 1B: Fallback to optional Express `/api/payments/razorpay/create-order` if Cloud Functions are not yet deployed
+    if (!serverOrder) {
+      try {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 3500);
+        const createRes = await fetch('/api/payments/razorpay/create-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            amount: checkoutPayableTotal,
+            currency: 'INR',
+            receipt: `sb_${idempotencyKey.slice(-18)}`,
+            notes: {
+              userId: buyerUid,
+              customerName: cleanCheckoutName,
+              idempotencyKey,
+            },
+          }),
+        });
+        window.clearTimeout(timeoutId);
+
+        const contentType = createRes.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const createData = (await createRes.json().catch(() => ({}))) as {
+            success?: boolean;
+            orderId?: string;
+            amount?: number;
+            currency?: string;
+            keyId?: string;
+          };
+          if (createRes.ok && createData.success && createData.orderId) {
+            serverOrder = {
+              source: 'express_api',
+              orderId: createData.orderId,
+              amount: Number(createData.amount || Math.round(checkoutPayableTotal * 100)),
+              amountInr: checkoutPayableTotal,
+              currency: createData.currency || 'INR',
+              keyId: createData.keyId || RAZORPAY_KEY_ID,
+            };
+          }
+        }
+      } catch {
+        // Backend unreachable (Android APK static bundle or Firebase Spark hosting) -> seamlessly use direct public Live Checkout
+        serverOrder = null;
+      }
     }
     hideLoader();
 
@@ -2739,6 +3499,7 @@ export default function App() {
         userId: buyerUid,
         idempotencyKey,
         paymentOption: paymentMethod,
+        ...(serverOrder?.orderDocId ? { orderDocId: serverOrder.orderDocId } : {}),
       },
       retry: {
         enabled: true,
@@ -2780,7 +3541,7 @@ export default function App() {
             userId: buyerUid,
             userEmail: buyerEmail,
             razorpay_order_id: serverOrder?.orderId,
-            amount: checkoutPayableTotal,
+            amount: serverOrder?.amountInr || checkoutPayableTotal,
             currency: 'INR',
             method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
             status: 'CANCELLED',
@@ -2792,7 +3553,7 @@ export default function App() {
             type: 'cancelled',
             title: 'Payment Cancelled',
             message:
-              'You closed the Razorpay window before completing payment. No order was created. You can retry payment or switch to Cash on Delivery.',
+              'You closed the Razorpay window before completing payment. No paid order was confirmed. You can retry payment or switch to Cash on Delivery.',
           });
         },
       },
@@ -2807,6 +3568,10 @@ export default function App() {
         const paymentId = (response?.razorpay_payment_id || '').trim();
         const rzpOrderId = (response?.razorpay_order_id || serverOrder?.orderId || '').trim();
         const signature = (response?.razorpay_signature || '').trim();
+        const paidMethodLabel =
+          paymentMethod === 'UPI'
+            ? `Online Paid — UPI (${paymentId})`
+            : `Online Paid — Card/NetBanking (${paymentId})`;
 
         if (!/^pay_[a-zA-Z0-9]+$/.test(paymentId)) {
           releaseCheckoutLock();
@@ -2814,7 +3579,7 @@ export default function App() {
             userId: buyerUid,
             userEmail: buyerEmail,
             razorpay_order_id: rzpOrderId || undefined,
-            amount: checkoutPayableTotal,
+            amount: serverOrder?.amountInr || checkoutPayableTotal,
             currency: 'INR',
             method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
             status: 'FAILED',
@@ -2831,8 +3596,75 @@ export default function App() {
           return;
         }
 
-        // If server created an order_id and Razorpay returned a signature, verify HMAC-SHA256 on backend
-        if (serverOrder?.orderId && rzpOrderId && signature) {
+        // Branch A: Order created by Firebase Cloud Function `createRazorpayOrder` ->
+        // Verify HMAC-SHA256 via `verifyRazorpayPayment` Cloud Function (atomically marks existing PENDING order PAID; ZERO duplicates!).
+        if (serverOrder?.source === 'cloud_function' && serverOrder.orderDocId) {
+          if (!rzpOrderId || !signature) {
+            releaseCheckoutLock();
+            setCheckoutPaymentBanner({
+              type: 'failed',
+              title: 'Payment Verification Failed',
+              message: `Missing Razorpay signature for Payment ID ${paymentId}. Order was NOT marked Paid. Please contact support if amount was debited.`,
+              paymentId,
+            });
+            return;
+          }
+
+          showLoader('Verifying Razorpay payment with Firebase...');
+          const cfVerifyResult = await callVerifyRazorpayPaymentCloudFunction({
+            razorpay_order_id: rzpOrderId,
+            razorpay_payment_id: paymentId,
+            razorpay_signature: signature,
+            orderDocId: serverOrder.orderDocId,
+          });
+
+          if (cfVerifyResult.status === 'verified') {
+            await completeCloudVerifiedOrder({
+              orderDocId: cfVerifyResult.data.orderDocId || serverOrder.orderDocId,
+              orderNumericId:
+                cfVerifyResult.data.orderId || serverOrder.orderNumericId || Date.now(),
+              razorpayPaymentId: paymentId,
+              razorpayOrderId: rzpOrderId,
+              methodLabel: paidMethodLabel,
+              amountInr: Number(
+                cfVerifyResult.data.amount || serverOrder.amountInr || checkoutPayableTotal
+              ),
+              verifiedAt: cfVerifyResult.data.verifiedAt,
+            });
+            return;
+          }
+
+          hideLoader();
+          releaseCheckoutLock();
+
+          if (cfVerifyResult.status === 'rejected') {
+            setCheckoutPaymentBanner({
+              type: 'failed',
+              title: 'Payment Verification Failed',
+              message:
+                `${cfVerifyResult.message} Order was NOT marked Paid. ` +
+                `If amount was debited, keep Payment ID ${paymentId} and contact support.`,
+              paymentId,
+            });
+            return;
+          }
+
+          // Transient network interruption while verifying a Cloud Function order:
+          // NEVER call `placeOrderFirestore` (would create a duplicate order). Keep idempotency key intact
+          // so automatic webhook sync or a retry resolves the exact same order without double-charging.
+          setCheckoutPaymentBanner({
+            type: 'cancelled',
+            title: 'Payment Captured — Syncing Order',
+            message:
+              `Your payment (${paymentId}) was received, and Order #${serverOrder.orderNumericId || ''} is confirming automatically. ` +
+              'Please check My Orders in a moment — do not pay again.',
+            paymentId,
+          });
+          return;
+        }
+
+        // Branch B: Order created by optional Express backend `/api/payments/razorpay/create-order`
+        if (serverOrder?.source === 'express_api' && serverOrder.orderId && rzpOrderId && signature) {
           showLoader('Verifying Razorpay payment signature...');
           try {
             const verifyRes = await fetch('/api/payments/razorpay/verify', {
@@ -2896,10 +3728,7 @@ export default function App() {
             const verifiedAt = verifyData.verifiedAt || new Date().toISOString();
             hideLoader();
             await finalizeOrder({
-              methodLabel:
-                paymentMethod === 'UPI'
-                  ? `Online Paid — UPI (${paymentId})`
-                  : `Online Paid — Card/NetBanking (${paymentId})`,
+              methodLabel: paidMethodLabel,
               paymentStatus: 'PAID',
               paymentVerified: true,
               verificationMode: 'server_hmac',
@@ -2910,17 +3739,14 @@ export default function App() {
             });
             return;
           } catch {
-            // Network drop during verification on mobile -> still preserve direct Live payment proof cleanly
+            // Network drop during Express verification on mobile -> still preserve direct Live payment proof cleanly
             hideLoader();
           }
         }
 
-        // Direct Live Razorpay Checkout (Firebase Spark / Android APK compatible)
+        // Branch C: Direct Public Live Razorpay Checkout (`rzp_live_U1t08rrhb6TEXG` — Spark / Android APK compatible)
         await finalizeOrder({
-          methodLabel:
-            paymentMethod === 'UPI'
-              ? `Online Paid — UPI (${paymentId})`
-              : `Online Paid — Card/NetBanking (${paymentId})`,
+          methodLabel: paidMethodLabel,
           paymentStatus: 'PAID',
           paymentVerified: false,
           verificationMode: 'direct_live_spark',
@@ -2939,6 +3765,7 @@ export default function App() {
         rzp.on('payment.failed', (failureResp: Record<string, unknown>) => {
           if (paymentSettled) return;
           paymentSettled = true;
+          clearCheckoutIdempotencyState();
           releaseCheckoutLock();
 
           const errObj = (failureResp?.error as Record<string, unknown> | undefined) || {};
@@ -2958,7 +3785,7 @@ export default function App() {
             userEmail: buyerEmail,
             razorpay_payment_id: failedPayId,
             razorpay_order_id: failedOrdId,
-            amount: checkoutPayableTotal,
+            amount: serverOrder?.amountInr || checkoutPayableTotal,
             currency: 'INR',
             method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
             status: 'FAILED',
@@ -2970,7 +3797,7 @@ export default function App() {
           void recordPaymentAuditLogFirestore({
             userId: buyerUid,
             userEmail: buyerEmail,
-            amount: checkoutPayableTotal,
+            amount: serverOrder?.amountInr || checkoutPayableTotal,
             currency: 'INR',
             provider: 'razorpay',
             razorpayPaymentId: failedPayId,
@@ -2982,7 +3809,7 @@ export default function App() {
           setCheckoutPaymentBanner({
             type: 'failed',
             title: 'Payment Failed',
-            message: `${desc} No order was placed. Please retry payment or switch to Cash on Delivery.`,
+            message: `${desc} No paid order was confirmed. Please retry payment or switch to Cash on Delivery.`,
             paymentId: failedPayId,
           });
         });
@@ -3046,37 +3873,126 @@ export default function App() {
   const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
+    const cleanName = profName.trim();
+    const cleanPhone = profPhone.replace(/\D/g, '').slice(-10);
+    const cleanEmail = profEmail.trim().toLowerCase();
+
+    if (cleanName.length < 2) {
+      showModal({ title: 'Validation Error', message: 'Please enter your full name (at least 2 characters).', type: 'error' });
+      return;
+    }
+    if (profPhone.trim() && !isValidIndianMobile(cleanPhone)) {
+      showModal({ title: 'Invalid Mobile Number', message: 'Please enter a valid 10-digit Indian mobile number (starting with 6–9).', type: 'error' });
+      return;
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      showModal({ title: 'Invalid Email Address', message: 'Please enter a valid email address.', type: 'error' });
+      return;
+    }
+
     showLoader('Saving profile...');
     const res = updateProfileLocal({
       id: currentUser.id,
-      name: profName,
-      phone: profPhone,
-      email: profEmail,
+      name: cleanName,
+      phone: cleanPhone,
+      email: cleanEmail,
       address: profAddress,
     });
     const fsRes = await updateUserProfileFirestore({
       uid: currentUser.uid || auth.currentUser?.uid,
       docId: currentUser.docId || currentUser.uid || auth.currentUser?.uid,
       id: currentUser.id,
-      name: profName,
-      phone: profPhone,
-      email: profEmail,
+      name: cleanName,
+      phone: cleanPhone,
+      email: cleanEmail,
       address: profAddress,
     });
-    if (res.success && auth.currentUser && profName.trim()) {
-      await updateProfile(auth.currentUser, { displayName: profName.trim() }).catch(() => {});
+    if (res.success && auth.currentUser && cleanName) {
+      await updateProfile(auth.currentUser, { displayName: cleanName }).catch(() => {});
     }
     hideLoader();
     if (res.success && res.user) {
       refreshLocalSession();
-      setCurrentUser(res.user);
+      setCurrentUser({ ...currentUser, ...res.user });
     }
     const finalOk = res.success && fsRes.success;
+    const authEmailLower = (auth.currentUser?.email || '').trim().toLowerCase();
+    const contactEmailNote =
+      finalOk && authEmailLower && cleanEmail && cleanEmail !== authEmailLower
+        ? ` Note: Your contact email is updated on your Smart Basket profile, while your login email remains ${authEmailLower}.`
+        : '';
     showModal({
-      title: finalOk ? 'Saved' : 'Error',
-      message: !fsRes.success ? fsRes.message : res.message,
+      title: finalOk ? 'Profile Updated' : 'Error',
+      message: `${!fsRes.success ? fsRes.message : res.message}${contactEmailNote}`,
       type: finalOk ? 'success' : 'error',
     });
+  };
+
+  const handleRequestAccountDeletion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser || deleteAccountBusy) return;
+    if (!deleteAccountConfirmed) {
+      showModal({
+        title: 'Confirmation Required',
+        message: 'Please acknowledge the legal and tax record retention notice before submitting.',
+        type: 'info',
+      });
+      return;
+    }
+    setDeleteAccountBusy(true);
+    const res = await requestAccountDeletionFirestore({
+      user: currentUser,
+      reason: deleteAccountReason,
+    });
+    setDeleteAccountBusy(false);
+    if (res.success) {
+      const updated: User = {
+        ...currentUser,
+        deletionRequested: true,
+        deletionRequestedAt: res.requestedAt || new Date().toISOString(),
+        deletionReason: deleteAccountReason.trim() || 'Customer requested account closure',
+        deletionStatus: 'requested',
+      };
+      setCurrentUser(updated);
+      setStoredCurrentUser(updated);
+      setDeleteAccountModalOpen(false);
+      setDeleteAccountReason('');
+      setDeleteAccountConfirmed(false);
+      showModal({
+        title: 'Deletion Request Submitted',
+        message: res.message,
+        type: 'success',
+      });
+    } else {
+      showModal({
+        title: 'Unable to Submit Request',
+        message: res.message,
+        type: 'error',
+      });
+    }
+  };
+
+  const handleCancelAccountDeletion = async () => {
+    if (!currentUser || deleteAccountBusy) return;
+    setDeleteAccountBusy(true);
+    const res = await cancelAccountDeletionRequestFirestore(currentUser);
+    setDeleteAccountBusy(false);
+    if (res.success) {
+      const updated: User = {
+        ...currentUser,
+        deletionRequested: false,
+        deletionStatus: 'none',
+      };
+      setCurrentUser(updated);
+      setStoredCurrentUser(updated);
+      showModal({
+        title: 'Request Cancelled',
+        message: res.message,
+        type: 'success',
+      });
+    } else {
+      showModal({ title: 'Error', message: res.message, type: 'error' });
+    }
   };
 
   const executePasswordChange = async () => {
@@ -3354,17 +4270,42 @@ export default function App() {
     const hasCourierInfo = Boolean(ord.courierName || ord.trackingId || ord.trackingNote || liveTrackUrl);
     const whatsappShareUrl = buildWhatsAppOrderShareUrl(ord);
 
-    const progressPercent = `${Math.max(0, Math.min(100, ((stepIdx - 1) / 6) * 100))}%`;
+    const isPreparingDone =
+      !isCancelled &&
+      (stepIdx >= 3 || Boolean(ord.processingAt || ord.sellerAcceptedAt || ord.packedAt));
+    const isPickedUpDone =
+      !isCancelled &&
+      (stepIdx >= 5 ||
+        Boolean(ord.pickupScannedAt || ord.readyForPickupAt) ||
+        (stepIdx >= 4 && Boolean(ord.deliveryBooked || ord.deliveryBoyId)));
+    const isInTransitDone =
+      !isCancelled && (stepIdx >= 5 || Boolean(ord.shippedAt || ord.deliveryOutForDeliveryAt));
+    const isOutForDeliveryDone =
+      !isCancelled && (stepIdx >= 6 || Boolean(ord.deliveryOutForDeliveryAt));
+    const isDeliveredDone = !isCancelled && stepIdx >= 7;
+
+    const completedMilestoneCount = [
+      true,
+      isPreparingDone,
+      isPickedUpDone,
+      isInTransitDone,
+      isOutForDeliveryDone,
+      isDeliveredDone,
+    ].filter(Boolean).length;
+    const progressPercent = `${Math.max(0, Math.min(100, ((completedMilestoneCount - 1) / 5) * 100))}%`;
 
     const trackingSteps = [
-      { step: 1, label: t(lang, 'stepPending'), icon: 'fa-clock', ts: ord.created_at },
-      { step: 2, label: t(lang, 'stepConfirmed'), icon: 'fa-check', ts: ord.confirmedAt || (stepIdx >= 2 ? ord.created_at : undefined) },
-      { step: 3, label: t(lang, 'stepProcessing'), icon: 'fa-gears', ts: ord.processingAt },
-      { step: 4, label: t(lang, 'stepPacked'), icon: 'fa-box', ts: ord.packedAt },
-      { step: 5, label: t(lang, 'stepShipped'), icon: 'fa-truck-fast', ts: ord.shippedAt },
-      { step: 6, label: t(lang, 'stepOutForDelivery'), icon: 'fa-motorcycle', ts: ord.deliveryOutForDeliveryAt },
-      { step: 7, label: t(lang, 'stepDelivered'), icon: 'fa-house-circle-check', ts: ord.deliveredAt },
+      { step: 1, label: 'Confirmed', icon: 'fa-check', done: true, ts: ord.confirmedAt || ord.created_at },
+      { step: 2, label: 'Preparing', icon: 'fa-gears', done: isPreparingDone, ts: ord.packedAt || ord.processingAt || ord.sellerAcceptedAt },
+      { step: 3, label: 'Picked Up', icon: 'fa-box-open', done: isPickedUpDone, ts: ord.pickupScannedAt || ord.readyForPickupAt || ord.deliveryAssignedAt },
+      { step: 4, label: 'In Transit', icon: 'fa-truck-fast', done: isInTransitDone, ts: ord.shippedAt || ord.deliveryBookedAt },
+      { step: 5, label: 'Out for Delivery', icon: 'fa-motorcycle', done: isOutForDeliveryDone, ts: ord.deliveryOutForDeliveryAt },
+      { step: 6, label: 'Delivered', icon: 'fa-house-circle-check', done: isDeliveredDone, ts: ord.deliveredAt },
     ];
+    const hasFailureOrReattempt =
+      ord.deliveryAttemptState === 'failed' ||
+      ord.deliveryAttemptState === 'reattempt_scheduled' ||
+      Boolean(ord.deliveryFailureStatus);
 
     return (
       <div key={ord.docId || ord.id} className="bg-white rounded-xl border border-slate-200/80 shadow-xs overflow-hidden">
@@ -3451,19 +4392,21 @@ export default function App() {
           </div>
         </button>
 
-        {/* Unified 7-Stage Mobile-First Visual Progress Tracker (Pending -> Delivered) */}
+        {/* Royal Blue 6-Stage Visual Progress Tracker (Confirmed -> Delivered + Failed/Re-attempt Notice) */}
         {!isCancelled ? (
-          <div className="px-2 sm:px-4 pt-3 pb-3.5 border-t border-slate-100 bg-slate-50/60 overflow-x-auto">
-            <div className="relative grid grid-cols-7 items-start min-w-[420px]">
-              <div className="absolute left-[7%] right-[7%] top-3 h-1 bg-slate-200 rounded-full overflow-hidden">
+          <div className="px-2 sm:px-4 pt-3 pb-3.5 border-t border-slate-100 bg-slate-50/60 space-y-2.5 overflow-x-auto">
+            <div className="relative grid grid-cols-6 items-start min-w-[400px]">
+              <div className="absolute left-[8%] right-[8%] top-3 h-1 bg-slate-200 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-[#2E7D32] rounded-full transition-all duration-300"
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    isDeliveredDone ? 'bg-[#2E7D32]' : 'bg-[#2874F0]'
+                  }`}
                   style={{ width: progressPercent }}
                 />
               </div>
               {trackingSteps.map((st) => {
-                const reached = stepIdx >= st.step;
-                const isCurrent = stepIdx === st.step;
+                const reached = st.done;
+                const isCurrent = st.step === completedMilestoneCount;
                 const shortTime =
                   reached && st.ts
                     ? new Date(st.ts).toLocaleDateString('en-IN', {
@@ -3476,21 +4419,27 @@ export default function App() {
                     <div
                       className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full flex items-center justify-center text-[9px] sm:text-[10px] transition ${
                         reached
-                          ? 'bg-[#2E7D32] text-white shadow-xs'
+                          ? st.step === 6
+                            ? 'bg-[#2E7D32] text-white'
+                            : 'bg-[#2874F0] text-white'
                           : 'bg-slate-200 text-slate-500'
-                      } ${isCurrent ? 'ring-4 ring-emerald-100' : ''}`}
+                      } ${isCurrent ? (st.step === 6 ? 'ring-4 ring-emerald-100' : 'ring-4 ring-blue-100') : ''}`}
                     >
                       <i className={`fa-solid ${st.icon}`}></i>
                     </div>
                     <span
                       className={`mt-1 text-[9px] sm:text-[10px] leading-tight font-bold ${
-                        reached ? 'text-[#1B5E20]' : 'text-slate-400'
+                        reached
+                          ? st.step === 6
+                            ? 'text-[#1B5E20]'
+                            : 'text-[#2874F0]'
+                          : 'text-slate-400'
                       }`}
                     >
                       {st.label}
                     </span>
                     {shortTime && (
-                      <span className="text-[8px] sm:text-[9px] text-slate-400 tabular-nums mt-0.5">
+                      <span className="text-[8px] sm:text-[9px] font-mono text-slate-400 tabular-nums mt-0.5">
                         {shortTime}
                       </span>
                     )}
@@ -3498,6 +4447,39 @@ export default function App() {
                 );
               })}
             </div>
+
+            {hasFailureOrReattempt && !isDeliveredDone && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-[11px] font-semibold flex flex-wrap items-center justify-between gap-2 ${
+                  ord.deliveryAttemptState === 'reattempt_scheduled'
+                    ? 'bg-blue-50 border-blue-200 text-[#2874F0]'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <i
+                    className={`fa-solid ${
+                      ord.deliveryAttemptState === 'reattempt_scheduled'
+                        ? 'fa-rotate-right'
+                        : 'fa-triangle-exclamation'
+                    }`}
+                  ></i>
+                  <span>
+                    {ord.deliveryAttemptState === 'reattempt_scheduled'
+                      ? `Delivery Re-Attempt Scheduled${ord.reattemptNote ? ` — ${ord.reattemptNote}` : ''}`
+                      : `Delivery Failed: ${ord.deliveryFailureStatus || ord.lastFailedAttemptReason || 'Unsuccessful Attempt'}`}
+                  </span>
+                </span>
+                {ord.lastFailedAttemptAt && (
+                  <span className="font-mono text-[10px] opacity-80 tabular-nums">
+                    {new Date(ord.lastFailedAttemptAt).toLocaleDateString('en-IN', {
+                      day: '2-digit',
+                      month: 'short',
+                    })}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <div className="px-4 py-2.5 border-t border-rose-100 bg-rose-50/70 text-xs font-semibold text-rose-700 flex items-center gap-2">
@@ -3506,17 +4488,12 @@ export default function App() {
           </div>
         )}
 
-        {/* Own Delivery Partner Live Info + Live GPS Map + 4-Digit Delivery OTP */}
+        {/* In-House Delivery Partner Info + 4-Digit Delivery OTP */}
         {!isCancelled && (ord.deliveryBoyName || ord.deliveryOtp) && ord.dispatchMode !== 'courier' && (
           <div className="px-4 py-3.5 border-t border-slate-100 bg-gradient-to-r from-blue-50/70 to-indigo-50/50 space-y-3">
             {ord.deliveryBoyName && (() => {
               const deliveryStage = getOrderDeliveryStage(ord);
               const riderPhoneClean = (ord.deliveryBoyPhone || '').replace(/[^\d+]/g, '');
-              const hasLiveGps =
-                typeof ord.riderLiveLat === 'number' && typeof ord.riderLiveLng === 'number';
-              const riderLiveMapUrl = hasLiveGps
-                ? `https://www.google.com/maps?q=${ord.riderLiveLat},${ord.riderLiveLng}`
-                : '';
 
               return (
                 <div className="space-y-2.5">
@@ -3563,59 +4540,55 @@ export default function App() {
                       </a>
                     )}
                   </div>
-
-                  {/* Live GPS Rider Map Tracking Button when Out for Delivery */}
-                  {ord.status === 'Out for Delivery' && hasLiveGps && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white border border-emerald-200 px-3 py-2.5 shadow-2xs">
-                      <div className="flex items-center gap-2 text-xs">
-                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
-                        <div>
-                          <p className="font-extrabold text-emerald-900">{t(lang, 'riderLiveGps')}</p>
-                          {ord.riderLocationUpdatedAt && (
-                            <p className="text-[10px] text-slate-500">
-                              {lang === 'hi' ? 'अपडेट' : 'Updated'}{' '}
-                              {new Date(ord.riderLocationUpdatedAt).toLocaleTimeString('en-IN', {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                      <a
-                        href={riderLiveMapUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3.5 py-2 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs transition shrink-0"
-                      >
-                        <i className="fa-solid fa-location-crosshairs"></i>
-                        <span>{t(lang, 'trackRiderLive')}</span>
-                      </a>
-                    </div>
-                  )}
                 </div>
               );
             })()}
 
-            {/* 4-Digit Delivery Verification OTP Box */}
+            {/* 4-Digit Delivery Verification OTP Box (Elevated Royal Blue when Out for Delivery) */}
             {ord.deliveryOtp && ord.status !== 'Delivered' && !isReturnState && (
-              <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div
+                className={`rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                  ord.status === 'Out for Delivery'
+                    ? 'bg-[#2874F0] text-white'
+                    : 'bg-amber-50 border border-amber-300'
+                }`}
+              >
                 <div>
-                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
-                    {t(lang, 'deliveryOtpTitle')}
+                  <p
+                    className={`text-[10px] font-extrabold uppercase tracking-wider ${
+                      ord.status === 'Out for Delivery' ? 'text-blue-100' : 'text-amber-800'
+                    }`}
+                  >
+                    {ord.status === 'Out for Delivery'
+                      ? 'Out for Delivery · 4-Digit Verification OTP'
+                      : t(lang, 'deliveryOtpTitle')}
                   </p>
-                  <p className="text-[11px] text-amber-900">
+                  <p
+                    className={`text-[11px] ${
+                      ord.status === 'Out for Delivery' ? 'text-white/90' : 'text-amber-900'
+                    }`}
+                  >
                     {t(lang, 'deliveryOtpHint')}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="px-3 py-1 rounded-lg bg-white border border-amber-300 font-mono text-base font-extrabold tracking-[0.25em] text-amber-950 select-text">
+                  <span
+                    className={`px-3 py-1 rounded-lg font-mono text-base font-extrabold tracking-[0.25em] tabular-nums select-text ${
+                      ord.status === 'Out for Delivery'
+                        ? 'bg-white text-[#2874F0]'
+                        : 'bg-white border border-amber-300 text-amber-950'
+                    }`}
+                  >
                     {ord.deliveryOtp}
                   </span>
                   <button
                     type="button"
                     onClick={() => handleCopyDeliveryOtp(ord.id, ord.deliveryOtp || '')}
-                    className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold transition"
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition ${
+                      ord.status === 'Out for Delivery'
+                        ? 'bg-[#FFE500] hover:bg-amber-300 text-slate-950'
+                        : 'bg-amber-600 hover:bg-amber-700 text-white'
+                    }`}
                   >
                     {copiedOtpOrderId === ord.id ? `${t(lang, 'copied')} ✓` : t(lang, 'copy')}
                   </button>
@@ -3625,15 +4598,15 @@ export default function App() {
           </div>
         )}
 
-        {/* Third-Party Courier & Live Shipment Tracking Box */}
+        {/* Third-Party Courier & Shipment Tracking Box */}
         {hasCourierInfo && !isCancelled && (!ord.deliveryBoyName || ord.dispatchMode === 'courier') && (
           <div className="px-4 py-3 border-t border-slate-100 bg-blue-50/40 space-y-2.5">
             {ord.trackingNote && (
               <div className="flex items-start gap-2 text-xs">
-                <span className="mt-1 w-2 h-2 rounded-full bg-[#2E7D32] shrink-0 animate-pulse"></span>
+                <i className="fa-solid fa-circle-info text-[#2874F0] mt-0.5 shrink-0"></i>
                 <p className="font-semibold text-slate-800 leading-snug">
-                  <span className="text-[11px] uppercase tracking-wide font-extrabold text-[#2E7D32] mr-1.5">
-                    Live Update:
+                  <span className="text-[11px] uppercase tracking-wide font-extrabold text-[#2874F0] mr-1.5">
+                    Partner Update:
                   </span>
                   {ord.trackingNote}
                 </p>
@@ -4040,7 +5013,12 @@ export default function App() {
                   variant="desktop"
                   lang={lang}
                   products={publicProducts}
-                  categories={categories}
+                  categories={activeCategories}
+                  userScope={activeSearchUserScope}
+                  recentSearches={recentSearches}
+                  onAddRecentSearch={handleAddRecentSearch}
+                  onRemoveRecentSearch={handleRemoveRecentSearch}
+                  onClearRecentSearches={handleClearRecentSearches}
                   onChange={(val) => {
                     setSearchQuery(val);
                   }}
@@ -4170,7 +5148,12 @@ export default function App() {
                 variant="mobile"
                 lang={lang}
                 products={publicProducts}
-                categories={categories}
+                categories={activeCategories}
+                userScope={activeSearchUserScope}
+                recentSearches={recentSearches}
+                onAddRecentSearch={handleAddRecentSearch}
+                onRemoveRecentSearch={handleRemoveRecentSearch}
+                onClearRecentSearches={handleClearRecentSearches}
                 onChange={(val) => {
                   setSearchQuery(val);
                 }}
@@ -4421,10 +5404,11 @@ export default function App() {
                     );
                   })}
 
-                  {/* Extra Admin-created custom categories not covered by the core 6 */}
-                  {categories
+                  {/* Extra Admin-created active custom categories not covered by the core 6 */}
+                  {activeCategories
                     .filter(
                       (cat) =>
+                        !cat.parentCategoryId &&
                         !HOME_CATEGORY_STRIP_ITEMS.some((tile) =>
                           tile.matchKeywords.some((kw) => cat.name.toLowerCase().includes(kw))
                         )
@@ -4949,10 +5933,11 @@ export default function App() {
           {/* FLIPKART-STYLE SPLIT-SCREEN ALL CATEGORIES PAGE */}
           {page === 'categories' && (
             <CategoriesView
-              categories={categories}
+              categories={activeCategories}
               products={publicProducts}
               productsLoaded={productsLoaded}
               reviewStats={productReviewStats}
+              orderCounts={productOrderCounts}
               wishlistIds={wishlistIds}
               freeDeliveryThreshold={freeDeliveryThreshold}
               cartCount={cartCount}
@@ -4978,6 +5963,14 @@ export default function App() {
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
               showModal={showModal}
+              defaultDeliveryPincode={deliveryPincode}
+              extraServiceablePincodes={extraServiceablePincodes}
+              blockedPincodes={securitySettings.blockedPincodes}
+              userScope={activeSearchUserScope}
+              recentSearches={recentSearches}
+              onAddRecentSearch={handleAddRecentSearch}
+              onRemoveRecentSearch={handleRemoveRecentSearch}
+              onClearRecentSearches={handleClearRecentSearches}
               lang={lang}
             />
           )}
@@ -5000,12 +5993,16 @@ export default function App() {
                   setMaxPrice(0);
                   setSortBy('relevance');
                 }}
-                categories={categories}
+                categories={activeCategories}
                 allProducts={publicProducts}
                 reviewStats={productReviewStats}
+                orderCounts={productOrderCounts}
                 searchQuery={searchQuery}
                 maxPrice={maxPrice}
                 stickyTopClass="top-[96px] md:top-[56px]"
+                defaultDeliveryPincode={deliveryPincode}
+                extraServiceablePincodes={extraServiceablePincodes}
+                blockedPincodes={securitySettings.blockedPincodes}
                 lang={lang}
               />
 
@@ -5047,26 +6044,131 @@ export default function App() {
                 </div>
 
                 {filteredProducts.length === 0 ? (
-                  <div className="bg-white rounded-xl border border-slate-200 p-10 text-center space-y-2.5">
-                    <i className="fa-solid fa-box-open text-3xl text-slate-300"></i>
-                    <p className="text-sm font-semibold text-slate-700">{t(lang, 'noMatchingProducts')}</p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearchQuery('');
-                        setFilterCatId(0);
-                        setCatalogFilters(EMPTY_CATALOG_FILTERS);
-                        setMaxPrice(0);
-                        setSortBy('relevance');
-                      }}
-                      className="px-4 py-2 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
-                    >
-                      {t(lang, 'clearSearchAndFilters')}
-                    </button>
+                  <div className="bg-white rounded-xl border border-slate-200 p-8 sm:p-10 text-center space-y-3.5">
+                    <div className="w-14 h-14 rounded-full bg-blue-50 text-[#2874F0] flex items-center justify-center mx-auto">
+                      <i className="fa-solid fa-magnifying-glass text-xl"></i>
+                    </div>
+                    <div className="space-y-1 max-w-md mx-auto">
+                      <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                        {searchQuery
+                          ? lang === 'hi'
+                            ? `"${searchQuery}" के लिए कोई प्रोडक्ट नहीं मिला`
+                            : `No products found for "${searchQuery}"`
+                          : t(lang, 'noMatchingProducts')}
+                      </h2>
+                      <p className="text-xs text-slate-500 leading-relaxed">
+                        {effectiveCatalogFilters.deliveryPincode &&
+                        !checkPincodeServiceability(effectiveCatalogFilters.deliveryPincode, {
+                          extraServiceablePincodes,
+                          blockedPincodes: securitySettings.blockedPincodes,
+                        }).serviceable
+                          ? lang === 'hi'
+                            ? `पिनकोड ${effectiveCatalogFilters.deliveryPincode} पर अभी डिलीवरी उपलब्ध नहीं है। बवाना (110039) चुनें या पिन फ़िल्टर हटाएं।`
+                            : `Delivery is currently unavailable for PIN ${effectiveCatalogFilters.deliveryPincode}. Try PIN 110039 (Bawana, Delhi) or clear the PIN filter.`
+                          : lang === 'hi'
+                          ? 'कृपया वर्तनी जांचें, अलग ब्रांड/कैटेगरी/SKU आज़माएं या सक्रिय फ़िल्टर हटाएं।'
+                          : 'Try checking your spelling, searching by Brand, Category, SKU, or Product ID, or loosening your active filters.'}
+                      </p>
+                    </div>
+
+                    {shopDidYouMean && (
+                      <div className="pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleAddRecentSearch(shopDidYouMean);
+                            setSearchQuery(shopDidYouMean);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-50 text-[#2874F0] hover:bg-blue-100 text-xs font-extrabold transition"
+                        >
+                          <i className="fa-solid fa-wand-magic-sparkles text-[11px]"></i>
+                          <span>
+                            {lang === 'hi'
+                              ? `क्या आपका मतलब "${shopDidYouMean}" था?`
+                              : `Did you mean "${shopDidYouMean}"?`}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setFilterCatId(0);
+                          setCatalogFilters(EMPTY_CATALOG_FILTERS);
+                          setMaxPrice(0);
+                          setSortBy('relevance');
+                        }}
+                        className="px-4 h-9 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
+                      >
+                        {t(lang, 'clearSearchAndFilters')}
+                      </button>
+                      {effectiveCatalogFilters.deliveryPincode && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCatalogFilters((prev) => ({ ...prev, deliveryPincode: '110039' }))
+                          }
+                          className="px-4 h-9 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-bold transition"
+                        >
+                          Check PIN 110039
+                        </button>
+                      )}
+                    </div>
+
+                    {activeCategories.length > 0 && (
+                      <div className="pt-3 border-t border-slate-100 max-w-lg mx-auto">
+                        <p className="text-[11px] font-bold text-slate-400 mb-2">
+                          {lang === 'hi' ? 'लोकप्रिय कैटेगरी ब्राउज़ करें' : 'Browse Popular Categories'}
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-1.5">
+                          {activeCategories.slice(0, 6).map((cat) => (
+                            <button
+                              key={cat.id}
+                              type="button"
+                              onClick={() => {
+                                setSearchQuery('');
+                                setFilterCatId(cat.id);
+                                setCatalogFilters({ ...EMPTY_CATALOG_FILTERS, categoryIds: [cat.id] });
+                                setMaxPrice(0);
+                              }}
+                              className="px-3 py-1.5 rounded-md bg-slate-100 hover:bg-blue-50 hover:text-[#2874F0] text-xs font-semibold text-slate-700 transition"
+                            >
+                              {getLocalizedCategoryName(cat.name, lang)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
-                    {filteredProducts.map(renderFlipkartProductCard)}
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
+                      {paginatedShopProducts.map(renderFlipkartProductCard)}
+                    </div>
+
+                    {filteredProducts.length > SHOP_PAGE_SIZE && (
+                      <div className="pt-2 pb-4 flex flex-col items-center gap-2">
+                        <p className="text-xs text-slate-500 font-medium tabular-nums">
+                          {lang === 'hi'
+                            ? `${paginatedShopProducts.length} / ${filteredProducts.length} प्रोडक्ट्स दिखाए जा रहे हैं`
+                            : `Showing ${paginatedShopProducts.length} of ${filteredProducts.length} products`}
+                        </p>
+                        {shopVisibleCount < filteredProducts.length && (
+                          <button
+                            type="button"
+                            onClick={() => setShopVisibleCount((prev) => prev + SHOP_PAGE_SIZE)}
+                            className="px-6 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs sm:text-sm font-bold transition shadow-xs"
+                          >
+                            {lang === 'hi'
+                              ? `और दिखाएं (+${Math.min(SHOP_PAGE_SIZE, filteredProducts.length - shopVisibleCount)})`
+                              : `Load More (+${Math.min(SHOP_PAGE_SIZE, filteredProducts.length - shopVisibleCount)})`}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </main>
@@ -5138,6 +6240,9 @@ export default function App() {
                 onTogglePriceDropAlert={handleTogglePriceDropAlert}
                 recentlyViewedProducts={recentlyViewedProducts}
                 wishlistIds={wishlistIds}
+                orderCounts={productOrderCounts}
+                extraServiceablePincodes={extraServiceablePincodes}
+                blockedPincodes={securitySettings.blockedPincodes}
                 onBrowseCategory={(catId) => {
                   setFilterCatId(catId);
                   setCatalogFilters({
@@ -6030,6 +7135,10 @@ export default function App() {
                   <div className="grid sm:grid-cols-2 gap-2.5">
                     {savedAddresses.map((addr) => {
                       const active = selectedAddressId === addr.id;
+                      const pinStatus = checkPincodeServiceability(addr.pincode, {
+                        extraServiceablePincodes,
+                        blockedPincodes: securitySettings.blockedPincodes,
+                      });
                       return (
                         <button
                           key={addr.id}
@@ -6042,23 +7151,61 @@ export default function App() {
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-extrabold uppercase">
+                            <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#2874F0]">
                               {getLocalizedAddressLabel(addr.label, lang)}
+                              {addr.isDefault ? ' · Default' : ''}
                             </span>
                             {active && (
                               <i className="fa-solid fa-circle-check text-[#2874F0] text-xs"></i>
                             )}
                           </div>
                           <p className="mt-1 text-xs font-bold text-slate-900 truncate">
-                            {addr.name} · {addr.phone}
+                            {addr.name} · <span className="tabular-nums">{addr.phone}</span>
                           </p>
                           <p className="mt-0.5 text-[11px] text-slate-600 line-clamp-2">
                             {formatSavedAddressLine(addr)}
+                          </p>
+                          <p
+                            className={`mt-1 text-[10px] font-semibold flex items-center gap-1 ${
+                              pinStatus.serviceable
+                                ? 'text-emerald-700'
+                                : pinStatus.blocked
+                                  ? 'text-rose-700'
+                                  : 'text-amber-700'
+                            }`}
+                          >
+                            <i
+                              className={`fa-solid ${
+                                pinStatus.serviceable
+                                  ? 'fa-circle-check'
+                                  : pinStatus.blocked
+                                    ? 'fa-ban'
+                                    : 'fa-triangle-exclamation'
+                              }`}
+                            ></i>
+                            <span className="truncate">
+                              {pinStatus.serviceable
+                                ? `Serviceable (${addr.pincode})`
+                                : `Unserviceable PIN (${addr.pincode})`}
+                            </span>
                           </p>
                         </button>
                       );
                     })}
                   </div>
+
+                  {checkoutPincodeServiceability.validFormat && !checkoutPincodeServiceability.serviceable && (
+                    <div
+                      className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                        checkoutPincodeServiceability.blocked
+                          ? 'bg-rose-50 border-rose-200 text-rose-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
+                      }`}
+                    >
+                      <i className="fa-solid fa-triangle-exclamation mt-0.5 shrink-0"></i>
+                      <span>{checkoutPincodeServiceability.warning}</span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -6474,20 +7621,21 @@ export default function App() {
                   </label>
                 </fieldset>
 
-                {currentUser?.status === 'blocked' && (
+                {isUserAccountSuspended(currentUser) && (
                   <div className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700 flex items-start gap-2">
                     <i className="fa-solid fa-ban mt-0.5 shrink-0"></i>
                     <span>
                       {lang === 'hi'
-                        ? 'आपका अकाउंट वर्तमान में एडमिन द्वारा ब्लॉक किया गया है और नए ऑर्डर नहीं किए जा सकते।'
-                        : 'Your account is currently blocked by the administrator and cannot place new orders.'}
+                        ? 'आपका अकाउंट वर्तमान में एडमिन द्वारा निलंबित किया गया है और नए ऑर्डर नहीं किए जा सकते।'
+                        : 'Your account is currently suspended by the administrator and cannot place new orders.'}
+                      {currentUser?.suspensionReason ? ` Reason: ${currentUser.suspensionReason}` : ''}
                     </span>
                   </div>
                 )}
 
                 <button
                   type="submit"
-                  disabled={currentUser?.status === 'blocked' || isCheckoutProcessing}
+                  disabled={isUserAccountSuspended(currentUser) || isCheckoutProcessing}
                   className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e85a12] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center justify-center gap-2 shadow-sm"
                 >
                   <i
@@ -6496,10 +7644,10 @@ export default function App() {
                     } text-xs`}
                   ></i>
                   <span>
-                    {currentUser?.status === 'blocked'
+                    {isUserAccountSuspended(currentUser)
                       ? lang === 'hi'
-                        ? 'अकाउंट ब्लॉक — ऑर्डर बंद हैं'
-                        : 'Account Blocked — Ordering Disabled'
+                        ? 'अकाउंट निलंबित — ऑर्डर बंद हैं'
+                        : 'Account Suspended — Ordering Disabled'
                       : isCheckoutProcessing
                       ? lang === 'hi'
                         ? 'पेमेंट प्रोसेस हो रहा है... कृपया प्रतीक्षा करें'
@@ -6908,32 +8056,84 @@ export default function App() {
                       <span>{t(lang, 'savedAddresses')} ({savedAddresses.length})</span>
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      {t(lang, 'savedAddressesHint')}
+                      Save Home, Work &amp; Other addresses with Bawana (110039) &amp; Delhi PIN code check
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => openAddressBook('manage')}
-                    className="px-3.5 py-2 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold shrink-0 transition"
+                    className="px-3.5 min-h-[38px] rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold shrink-0 transition"
                   >
-                    {t(lang, 'manage')}
+                    {savedAddresses.length === 0 ? 'Add Address' : t(lang, 'manage')}
                   </button>
                 </div>
-                {savedAddresses.length > 0 && (
+                {savedAddresses.length === 0 ? (
+                  <div className="p-3.5 rounded-lg bg-slate-50 border border-dashed border-slate-300 text-xs text-slate-600 flex items-center justify-between gap-3">
+                    <span>No saved delivery addresses yet. Add your default Bawana or Delhi address for faster checkout.</span>
+                    <button
+                      type="button"
+                      onClick={() => openAddressBook('manage')}
+                      className="text-[#2874F0] font-bold hover:underline shrink-0"
+                    >
+                      + Add Now
+                    </button>
+                  </div>
+                ) : (
                   <div className="grid sm:grid-cols-2 gap-2.5">
-                    {savedAddresses.slice(0, 2).map((addr) => (
-                      <div key={addr.id} className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs">
-                        <div className="flex items-center gap-1.5">
-                          <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-extrabold uppercase text-slate-700">
-                            {getLocalizedAddressLabel(addr.label, lang)}
-                          </span>
-                          <span className="font-bold text-slate-900 truncate">{addr.name}</span>
+                    {savedAddresses.map((addr) => {
+                      const pinCheck = checkPincodeServiceability(addr.pincode, {
+                        extraServiceablePincodes,
+                        blockedPincodes: securitySettings.blockedPincodes,
+                      });
+                      return (
+                        <div key={addr.id} className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#2874F0]">
+                                {getLocalizedAddressLabel(addr.label, lang)}
+                              </span>
+                              <span className="text-slate-300">·</span>
+                              <span className="font-bold text-slate-900 truncate">{addr.name}</span>
+                              {addr.isDefault && (
+                                <span className="text-[11px] font-bold text-emerald-700 shrink-0">· Default</span>
+                              )}
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-600 leading-relaxed line-clamp-2">
+                            {formatSavedAddressLine(addr)}
+                          </p>
+                          <p className="text-[11px] text-slate-500 tabular-nums">
+                            Mobile: {addr.phone}
+                          </p>
+                          <p
+                            className={`text-[11px] font-semibold flex items-center gap-1.5 ${
+                              pinCheck.serviceable
+                                ? 'text-emerald-700'
+                                : pinCheck.blocked
+                                  ? 'text-rose-700'
+                                  : 'text-amber-700'
+                            }`}
+                          >
+                            <i
+                              className={`fa-solid ${
+                                pinCheck.serviceable
+                                  ? 'fa-circle-check'
+                                  : pinCheck.blocked
+                                    ? 'fa-ban'
+                                    : 'fa-triangle-exclamation'
+                              }`}
+                            ></i>
+                            <span>
+                              {pinCheck.serviceable
+                                ? `Serviceable (${addr.pincode}) · ${pinCheck.estimatedDelivery}`
+                                : pinCheck.blocked
+                                  ? `Delivery suspended for PIN ${addr.pincode}`
+                                  : `Unserviceable PIN (${addr.pincode})`}
+                            </span>
+                          </p>
                         </div>
-                        <p className="mt-1 text-[11px] text-slate-600 line-clamp-2">
-                          {formatSavedAddressLine(addr)}
-                        </p>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -6995,25 +8195,102 @@ export default function App() {
                 )}
               </div>
 
+              {/* Profile Completion Progress Bar */}
+              <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                      <i className="fa-solid fa-user-check text-[#2874F0]"></i>
+                      <span>Profile Completion</span>
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {profileCompletion.percent === 100
+                        ? 'Your Smart Basket profile is complete for fast express checkout.'
+                        : `${profileCompletion.completedCount} of ${profileCompletion.totalCount} details completed`}
+                    </p>
+                  </div>
+                  <span
+                    className={`text-base font-extrabold tabular-nums ${
+                      profileCompletion.percent === 100 ? 'text-emerald-700' : 'text-[#2874F0]'
+                    }`}
+                  >
+                    {profileCompletion.percent}%
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-valuenow={profileCompletion.percent}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="Profile completion percentage"
+                  className="w-full h-2.5 rounded-full bg-slate-100 overflow-hidden"
+                >
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      profileCompletion.percent === 100 ? 'bg-emerald-500' : 'bg-[#2874F0]'
+                    }`}
+                    style={{ width: `${profileCompletion.percent}%` }}
+                  />
+                </div>
+                {profileCompletion.missingItems.length > 0 && (
+                  <p className="text-xs text-slate-600">
+                    <span className="font-semibold text-slate-800">Remaining:</span>{' '}
+                    {profileCompletion.missingItems.join(' · ')}
+                  </p>
+                )}
+              </div>
+
               <form onSubmit={handleProfileSave} className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
                 <h2 className="text-base font-bold text-slate-900">{t(lang, 'accountDetails')}</h2>
                 <div className="grid sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t(lang, 'fullName')}</label>
-                    <input type="text" value={profName} onChange={(e) => setProfName(e.target.value)} required className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
+                    <input
+                      type="text"
+                      value={profName}
+                      onChange={(e) => setProfName(e.target.value)}
+                      required
+                      placeholder="Enter your full name"
+                      className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    />
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t(lang, 'phone')}</label>
-                    <input type="tel" value={profPhone} onChange={(e) => setProfPhone(e.target.value)} className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
+                    <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 focus-within:border-[#2874F0] focus-within:bg-white overflow-hidden">
+                      <span className="px-3 h-11 flex items-center bg-slate-100 border-r border-slate-200 text-xs font-bold text-slate-600 shrink-0">
+                        +91
+                      </span>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        maxLength={10}
+                        value={profPhone}
+                        onChange={(e) => setProfPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                        placeholder="10-digit mobile number"
+                        className="w-full h-11 px-3 bg-transparent text-sm tabular-nums focus:outline-none"
+                      />
+                    </div>
                   </div>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t(lang, 'email')}</label>
-                  <input type="email" value={profEmail} onChange={(e) => setProfEmail(e.target.value)} className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
+                  <input
+                    type="email"
+                    value={profEmail}
+                    onChange={(e) => setProfEmail(e.target.value)}
+                    placeholder="name@example.com"
+                    className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t(lang, 'deliveryAddress')}</label>
-                  <textarea rows={3} value={profAddress} onChange={(e) => setProfAddress(e.target.value)} className="w-full p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm" />
+                  <textarea
+                    rows={3}
+                    value={profAddress}
+                    onChange={(e) => setProfAddress(e.target.value)}
+                    placeholder="House No., Street, Landmark, Bawana, Delhi - 110039"
+                    className="w-full p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
                 </div>
                 <button type="submit" className="w-full h-11 rounded-lg bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition">
                   {t(lang, 'saveProfile')}
@@ -7030,6 +8307,65 @@ export default function App() {
                   {t(lang, 'updatePassword')}
                 </button>
               </form>
+
+              {/* Account Deletion Compliance Card */}
+              <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="min-w-0 flex-1">
+                    <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                      <i className="fa-solid fa-user-slash text-rose-600"></i>
+                      <span>Account Data &amp; Deletion</span>
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                      You can request closure and deletion of your Smart Basket personal profile. Completed orders, Razorpay/COD payment records, and GST/tax invoices are retained strictly for statutory legal and tax compliance.
+                    </p>
+                  </div>
+                </div>
+
+                {(currentUser.email || '').trim().toLowerCase() === PRIMARY_STORE_OWNER_EMAIL ? (
+                  <p className="text-xs font-semibold text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+                    Master Admin store owner account ({PRIMARY_STORE_OWNER_EMAIL}) is protected from self-deletion.
+                  </p>
+                ) : currentUser.deletionRequested || currentUser.deletionStatus === 'requested' ? (
+                  <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 space-y-2.5">
+                    <div className="text-xs text-amber-900 space-y-1">
+                      <p className="font-bold flex items-center gap-1.5">
+                        <i className="fa-solid fa-clock"></i>
+                        <span>Account Deletion Request Pending Review</span>
+                      </p>
+                      {currentUser.deletionRequestedAt && (
+                        <p className="text-[11px] text-amber-800">
+                          Submitted on {new Date(currentUser.deletionRequestedAt).toLocaleString('en-IN')}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-amber-800">
+                        Personal profile details will be anonymized upon processing; completed order and tax invoice records remain archived for legal compliance.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deleteAccountBusy}
+                      onClick={handleCancelAccountDeletion}
+                      className="px-3.5 min-h-[38px] rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-bold hover:bg-amber-100 transition disabled:opacity-60"
+                    >
+                      {deleteAccountBusy ? 'Updating...' : 'Cancel Deletion Request'}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteAccountReason('');
+                      setDeleteAccountConfirmed(false);
+                      setDeleteAccountModalOpen(true);
+                    }}
+                    className="px-4 min-h-[40px] rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition inline-flex items-center gap-2"
+                  >
+                    <i className="fa-solid fa-trash-can"></i>
+                    <span>Request Account Deletion</span>
+                  </button>
+                )}
+              </div>
 
               {/* Partner Portals (and Admin Portal exclusively for store owner / active Firestore admins) */}
               <div className="space-y-3">
@@ -7294,83 +8630,334 @@ export default function App() {
 
                 <div className="p-6">
                   {authError && (
-                    <div className="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2">
-                      <i className="fa-solid fa-circle-exclamation mt-0.5 shrink-0"></i>
-                      <span>{authError}</span>
+                    <div className="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium space-y-2">
+                      <div className="flex items-start gap-2">
+                        <i className="fa-solid fa-circle-exclamation mt-0.5 shrink-0"></i>
+                        <span>{authError}</span>
+                      </div>
+                      {duplicateAccountNotice && authTab === 'signup' && (
+                        <div className="flex items-center gap-3 pt-1 pl-5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthTab('login');
+                              setLoginMethod('email');
+                              setAuthError('');
+                              setDuplicateAccountNotice(false);
+                            }}
+                            className="font-bold text-[#2874F0] hover:underline"
+                          >
+                            Switch to Login
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthTab('login');
+                              setLoginMethod('email');
+                              setForgotPasswordEmail(authEmail);
+                              setForgotPasswordOpen(true);
+                              setForgotPasswordFeedback(null);
+                              setAuthError('');
+                              setDuplicateAccountNotice(false);
+                            }}
+                            className="font-bold text-slate-700 hover:underline"
+                          >
+                            Reset Password
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
                   {authTab === 'login' ? (
-                    <form onSubmit={handleEmailLogin} className="space-y-4">
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          {t(lang, 'emailAddress')}
-                        </label>
-                        <input
-                          type="email"
-                          value={authEmail}
-                          onChange={(e) => setAuthEmail(e.target.value)}
-                          required
-                          autoComplete="email"
-                          placeholder={t(lang, 'enterYourEmail')}
-                          className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          {t(lang, 'password')}
-                        </label>
-                        <div className="relative">
-                          <input
-                            type={showAuthPassword ? 'text' : 'password'}
-                            value={authPassword}
-                            onChange={(e) => setAuthPassword(e.target.value)}
-                            required
-                            autoComplete="current-password"
-                            placeholder={t(lang, 'enterYourPassword')}
-                            className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowAuthPassword((v) => !v)}
-                            aria-label={showAuthPassword ? 'Hide password' : 'Show password'}
-                            className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-slate-400 hover:text-slate-700"
-                          >
-                            <i className={`fa-solid ${showAuthPassword ? 'fa-eye-slash' : 'fa-eye'} text-sm`}></i>
-                          </button>
-                        </div>
-                      </div>
-
-                      <p className="text-[11px] text-slate-500 leading-relaxed">
-                        {lang === 'hi' ? 'जारी रखकर, आप स्मार्ट बास्केट के ' : "By continuing, you agree to Smart Basket's "}
+                    <div className="space-y-4">
+                      {/* Clean Method Toggle: Email & Password | Mobile OTP */}
+                      <div className="grid grid-cols-2 p-1 rounded-lg bg-slate-100 border border-slate-200">
                         <button
                           type="button"
-                          onClick={() => setActiveLegalPolicy('terms')}
-                          className="text-[#2874F0] font-semibold hover:underline"
+                          onClick={() => {
+                            setLoginMethod('email');
+                            setAuthError('');
+                            setPhoneOtpInfo('');
+                          }}
+                          className={`min-h-[38px] rounded-md text-xs font-bold transition ${
+                            loginMethod === 'email'
+                              ? 'bg-white text-[#2874F0] shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
                         >
-                          {t(lang, 'termsConditions')}
-                        </button>{' '}
-                        {lang === 'hi' ? 'और ' : 'and '}
-                        <button
-                          type="button"
-                          onClick={() => setActiveLegalPolicy('privacy')}
-                          className="text-[#2874F0] font-semibold hover:underline"
-                        >
-                          {t(lang, 'privacyPolicy')}
+                          Email &amp; Password
                         </button>
-                        {lang === 'hi' ? ' से सहमत होते हैं।' : '.'}
-                      </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoginMethod('phone');
+                            setAuthError('');
+                            setForgotPasswordOpen(false);
+                          }}
+                          className={`min-h-[38px] rounded-md text-xs font-bold transition ${
+                            loginMethod === 'phone'
+                              ? 'bg-white text-[#2874F0] shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Mobile OTP
+                        </button>
+                      </div>
 
-                      <button
-                        type="submit"
-                        disabled={authBusy}
-                        className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:opacity-60 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
-                      >
-                        <span>{authBusy ? t(lang, 'signingIn') : t(lang, 'login')}</span>
-                        <i className="fa-solid fa-arrow-right text-xs"></i>
-                      </button>
-                    </form>
+                      {loginMethod === 'email' ? (
+                        <form onSubmit={handleEmailLogin} className="space-y-4">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              {t(lang, 'emailAddress')}
+                            </label>
+                            <input
+                              type="email"
+                              value={authEmail}
+                              onChange={(e) => setAuthEmail(e.target.value)}
+                              required
+                              autoComplete="email"
+                              placeholder={t(lang, 'enterYourEmail')}
+                              className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                            />
+                          </div>
+
+                          <div>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <label className="block text-xs font-semibold text-slate-700">
+                                {t(lang, 'password')}
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setForgotPasswordOpen((v) => !v);
+                                  setForgotPasswordEmail(authEmail);
+                                  setForgotPasswordFeedback(null);
+                                }}
+                                className="text-xs font-bold text-[#2874F0] hover:underline"
+                              >
+                                Forgot Password?
+                              </button>
+                            </div>
+                            <div className="relative">
+                              <input
+                                type={showAuthPassword ? 'text' : 'password'}
+                                value={authPassword}
+                                onChange={(e) => setAuthPassword(e.target.value)}
+                                required
+                                autoComplete="current-password"
+                                placeholder={t(lang, 'enterYourPassword')}
+                                className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-slate-50 border border-slate-300 text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowAuthPassword((v) => !v)}
+                                aria-label={showAuthPassword ? 'Hide password' : 'Show password'}
+                                className="absolute right-0 top-0 h-11 w-11 flex items-center justify-center text-slate-400 hover:text-slate-700"
+                              >
+                                <i className={`fa-solid ${showAuthPassword ? 'fa-eye-slash' : 'fa-eye'} text-sm`}></i>
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Inline Real Firebase Password Reset Panel */}
+                          {forgotPasswordOpen && (
+                            <div className="p-3.5 rounded-lg bg-blue-50/70 border border-blue-200 space-y-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="text-xs font-extrabold text-slate-900">
+                                  Reset Your Password
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setForgotPasswordOpen(false);
+                                    setForgotPasswordFeedback(null);
+                                  }}
+                                  className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+                                >
+                                  Close
+                                </button>
+                              </div>
+                              <p className="text-[11px] text-slate-600 leading-relaxed">
+                                Enter your registered email address and we will send you a secure Firebase password reset link.
+                              </p>
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <input
+                                  type="email"
+                                  value={forgotPasswordEmail}
+                                  onChange={(e) => setForgotPasswordEmail(e.target.value)}
+                                  placeholder="Registered email address"
+                                  className="flex-1 h-10 px-3 rounded-lg bg-white border border-slate-300 text-xs font-medium text-slate-900 focus:border-[#2874F0] focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={forgotPasswordBusy}
+                                  onClick={() => handleSendPasswordReset()}
+                                  className="px-3.5 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs font-bold transition disabled:opacity-60 shrink-0"
+                                >
+                                  {forgotPasswordBusy ? 'Sending...' : 'Send Reset Link'}
+                                </button>
+                              </div>
+                              {forgotPasswordFeedback && (
+                                <p
+                                  className={`text-[11px] font-semibold flex items-start gap-1.5 ${
+                                    forgotPasswordFeedback.type === 'success'
+                                      ? 'text-emerald-700'
+                                      : 'text-rose-700'
+                                  }`}
+                                >
+                                  <i
+                                    className={`fa-solid mt-0.5 shrink-0 ${
+                                      forgotPasswordFeedback.type === 'success'
+                                        ? 'fa-circle-check'
+                                        : 'fa-circle-exclamation'
+                                    }`}
+                                  ></i>
+                                  <span>{forgotPasswordFeedback.message}</span>
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          <p className="text-[11px] text-slate-500 leading-relaxed">
+                            {lang === 'hi' ? 'जारी रखकर, आप स्मार्ट बास्केट के ' : "By continuing, you agree to Smart Basket's "}
+                            <button
+                              type="button"
+                              onClick={() => setActiveLegalPolicy('terms')}
+                              className="text-[#2874F0] font-semibold hover:underline"
+                            >
+                              {t(lang, 'termsConditions')}
+                            </button>{' '}
+                            {lang === 'hi' ? 'और ' : 'and '}
+                            <button
+                              type="button"
+                              onClick={() => setActiveLegalPolicy('privacy')}
+                              className="text-[#2874F0] font-semibold hover:underline"
+                            >
+                              {t(lang, 'privacyPolicy')}
+                            </button>
+                            {lang === 'hi' ? ' से सहमत होते हैं।' : '.'}
+                          </p>
+
+                          <button
+                            type="submit"
+                            disabled={authBusy}
+                            className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:opacity-60 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
+                          >
+                            <span>{authBusy ? t(lang, 'signingIn') : t(lang, 'login')}</span>
+                            <i className="fa-solid fa-arrow-right text-xs"></i>
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="space-y-4">
+                          {/* Invisible reCAPTCHA anchor required by Firebase Phone Auth */}
+                          <div id="sb-phone-recaptcha-container" />
+
+                          {phoneOtpInfo && (
+                            <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-start gap-2">
+                              <i className="fa-solid fa-circle-check mt-0.5 shrink-0"></i>
+                              <span>{phoneOtpInfo}</span>
+                            </div>
+                          )}
+
+                          {phoneOtpStep === 'phone' ? (
+                            <form onSubmit={handleSendPhoneOtp} className="space-y-4">
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                                  10-Digit Indian Mobile Number
+                                </label>
+                                <div className="flex items-center rounded-lg border border-slate-300 bg-slate-50 focus-within:border-[#2874F0] focus-within:bg-white overflow-hidden transition">
+                                  <span className="px-3 h-11 flex items-center justify-center bg-slate-100 border-r border-slate-200 text-xs font-bold text-slate-700 shrink-0">
+                                    +91
+                                  </span>
+                                  <input
+                                    type="tel"
+                                    inputMode="numeric"
+                                    maxLength={10}
+                                    value={phoneOtpNumber}
+                                    onChange={(e) => setPhoneOtpNumber(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                                    required
+                                    autoComplete="tel-national"
+                                    placeholder="9876543210"
+                                    className="w-full h-11 px-3.5 bg-transparent text-sm font-medium tabular-nums text-slate-900 placeholder-slate-400 focus:outline-none"
+                                  />
+                                </div>
+                                <p className="mt-1.5 text-[11px] text-slate-500">
+                                  Uses live Firebase SMS OTP verification when Phone Auth is enabled on the project.
+                                </p>
+                              </div>
+
+                              <button
+                                type="submit"
+                                disabled={authBusy || phoneOtpCooldown > 0}
+                                className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:opacity-60 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
+                              >
+                                <span>
+                                  {authBusy
+                                    ? 'Sending OTP...'
+                                    : phoneOtpCooldown > 0
+                                      ? `Wait ${phoneOtpCooldown}s to Retry`
+                                      : 'Send 6-Digit SMS OTP'}
+                                </span>
+                                <i className="fa-solid fa-mobile-screen-button text-xs"></i>
+                              </button>
+                            </form>
+                          ) : (
+                            <form onSubmit={handleVerifyPhoneOtp} className="space-y-4">
+                              <div>
+                                <div className="flex items-center justify-between mb-1.5">
+                                  <label className="block text-xs font-semibold text-slate-700">
+                                    Enter 6-Digit SMS OTP
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPhoneOtpStep('phone');
+                                      setPhoneOtpCode('');
+                                      setAuthError('');
+                                    }}
+                                    className="text-xs font-bold text-[#2874F0] hover:underline"
+                                  >
+                                    Change Number
+                                  </button>
+                                </div>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  maxLength={6}
+                                  value={phoneOtpCode}
+                                  onChange={(e) => setPhoneOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                                  required
+                                  autoComplete="one-time-code"
+                                  placeholder="Enter 6-digit OTP"
+                                  className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-center text-base font-mono font-bold tracking-[0.3em] tabular-nums text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                                />
+                              </div>
+
+                              <button
+                                type="submit"
+                                disabled={authBusy || phoneOtpCode.length !== 6}
+                                className="w-full h-12 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-sm font-bold disabled:opacity-60 transition"
+                              >
+                                {authBusy ? 'Verifying OTP...' : 'Verify & Sign In'}
+                              </button>
+
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="text-slate-500">Didn&apos;t receive SMS?</span>
+                                <button
+                                  type="button"
+                                  disabled={authBusy || phoneOtpCooldown > 0}
+                                  onClick={() => handleSendPhoneOtp()}
+                                  className="font-bold text-[#2874F0] hover:underline disabled:text-slate-400 disabled:no-underline tabular-nums"
+                                >
+                                  {phoneOtpCooldown > 0 ? `Resend OTP in ${phoneOtpCooldown}s` : 'Resend OTP'}
+                                </button>
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <form onSubmit={handleEmailSignup} className="space-y-4">
                       <div>
@@ -7405,7 +8992,7 @@ export default function App() {
                             required
                             autoComplete="tel-national"
                             placeholder={t(lang, 'tenDigitMobile')}
-                            className="w-full h-11 px-3.5 bg-transparent text-sm font-medium text-slate-900 placeholder-slate-400 focus:outline-none"
+                            className="w-full h-11 px-3.5 bg-transparent text-sm font-medium tabular-nums text-slate-900 placeholder-slate-400 focus:outline-none"
                           />
                         </div>
                       </div>
@@ -7417,7 +9004,10 @@ export default function App() {
                         <input
                           type="email"
                           value={authEmail}
-                          onChange={(e) => setAuthEmail(e.target.value)}
+                          onChange={(e) => {
+                            setAuthEmail(e.target.value);
+                            setDuplicateAccountNotice(false);
+                          }}
                           required
                           autoComplete="email"
                           placeholder={t(lang, 'enterYourEmail')}
@@ -7451,9 +9041,39 @@ export default function App() {
                         </div>
                       </div>
 
+                      {/* Mandatory Terms & Privacy Policy Acceptance Checkbox */}
+                      <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={acceptedSignupTerms}
+                          onChange={(e) => setAcceptedSignupTerms(e.target.checked)}
+                          required
+                          className="mt-0.5 w-4 h-4 accent-[#2874F0] rounded shrink-0"
+                        />
+                        <span className="text-[11px] text-slate-600 leading-relaxed">
+                          I agree to Smart Basket&apos;s{' '}
+                          <button
+                            type="button"
+                            onClick={() => setActiveLegalPolicy('terms')}
+                            className="text-[#2874F0] font-bold hover:underline"
+                          >
+                            {t(lang, 'termsConditions')}
+                          </button>{' '}
+                          and{' '}
+                          <button
+                            type="button"
+                            onClick={() => setActiveLegalPolicy('privacy')}
+                            className="text-[#2874F0] font-bold hover:underline"
+                          >
+                            {t(lang, 'privacyPolicy')}
+                          </button>
+                          .
+                        </span>
+                      </label>
+
                       <button
                         type="submit"
-                        disabled={authBusy}
+                        disabled={authBusy || !acceptedSignupTerms}
                         className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:opacity-60 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
                       >
                         <span>{authBusy ? t(lang, 'creatingAccount') : t(lang, 'createAccount')}</span>
@@ -7659,8 +9279,32 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Two Sleek Action Options */}
+                {/* Action Options */}
                 <div className="p-4 space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHelpSheetOpen(false);
+                      openHelpCenter(null);
+                    }}
+                    className="w-full p-3.5 rounded-xl border border-slate-200 hover:border-[#2874F0] hover:bg-blue-50/40 active:scale-[0.99] transition flex items-center justify-between gap-3 text-left"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-10 h-10 rounded-full bg-[#2874F0] text-white flex items-center justify-center shrink-0 shadow-xs">
+                        <i className="fa-solid fa-ticket text-sm"></i>
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-extrabold text-slate-900 leading-tight">
+                          Help Center, FAQs &amp; Complaints
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">
+                          Call +91 8383892635 · Order complaints &amp; SB-TKT tracker
+                        </p>
+                      </div>
+                    </div>
+                    <i className="fa-solid fa-chevron-right text-xs text-slate-400 shrink-0"></i>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
@@ -7916,8 +9560,21 @@ export default function App() {
                 ) : (
                   activePromoCodes.map((c) => {
                     const currentSubtotal = Math.max(displayedCartSubtotal, cartTotal);
-                    const isApplied = appliedCouponCode.toUpperCase() === c.code.toUpperCase() && calculatePromoDiscount(currentSubtotal, c) > 0;
-                    const eligible = currentSubtotal >= c.minOrderValue;
+                    const checkEntries = normalizedCart.length > 0 ? normalizedCart : displayedCartEntries;
+                    const promoEval = evaluatePromoForCart({
+                      promo: c,
+                      cartEntries: checkEntries,
+                      subtotal: currentSubtotal,
+                      categories,
+                      userId: activeCustomerUid || auth.currentUser?.uid || currentUser?.uid,
+                      userOrders: orders,
+                    });
+                    const isApplied =
+                      appliedCouponCode.toUpperCase() === c.code.toUpperCase() && promoEval.eligible;
+                    const eligible = promoEval.eligible;
+                    const catNames = (c.categoryIds || [])
+                      .map((id) => categories.find((cat) => cat.id === id)?.name)
+                      .filter((n): n is string => Boolean(n));
                     const promoTitle =
                       c.discountType === 'percent'
                         ? lang === 'hi'
@@ -7933,19 +9590,41 @@ export default function App() {
                           isApplied ? 'border-[#2E7D32] bg-emerald-50/50' : 'border-slate-200 bg-slate-50/60'
                         }`}
                       >
-                        <div className="min-w-0">
+                        <div className="min-w-0 space-y-1">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-mono text-xs font-extrabold text-[#2874F0] tracking-wide">
                               {c.code}
                             </span>
                             <span className="text-xs font-bold text-slate-900">{promoTitle}</span>
                           </div>
-                          <p className="text-[11px] text-slate-500 mt-0.5">
+                          <p className="text-[11px] text-slate-500">
                             {c.description ||
                               (lang === 'hi'
                                 ? `${formatINR(c.minOrderValue)} और उससे अधिक के ऑर्डर पर मान्य`
                                 : `Valid on orders of ${formatINR(c.minOrderValue)} & above`)}
                           </p>
+                          <div className="flex flex-wrap items-center gap-1 text-[10px] font-bold">
+                            {catNames.length > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-blue-50 text-[#2874F0]">
+                                {catNames.join(', ')}
+                              </span>
+                            )}
+                            {c.maxUsesPerUser && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800">
+                                Limit {c.maxUsesPerUser}/user
+                              </span>
+                            )}
+                            {c.expiresAt && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                Exp: {c.expiresAt.slice(0, 10)}
+                              </span>
+                            )}
+                          </div>
+                          {!eligible && promoEval.reason && (
+                            <p className="text-[10px] font-semibold text-rose-600">
+                              {promoEval.reason}
+                            </p>
+                          )}
                         </div>
                         {isApplied ? (
                           <button
@@ -8452,10 +10131,100 @@ export default function App() {
         selectedAddressId={selectedAddressId}
         defaultName={currentUser?.name || checkoutName}
         defaultPhone={currentUser?.phone || checkoutPhone}
+        serviceablePincodes={extraServiceablePincodes}
+        blockedPincodes={securitySettings.blockedPincodes}
         onSaveAddresses={handleSaveAddressBook}
         onSelectAddress={applySelectedSavedAddress}
         mode={addressBookMode}
       />
+
+      {/* Account Deletion Compliance Request Modal */}
+      {deleteAccountModalOpen && currentUser && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => !deleteAccountBusy && setDeleteAccountModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-rose-600 text-white flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-extrabold">Request Account Deletion</h2>
+                <p className="text-[11px] text-rose-100 mt-0.5">
+                  Personal data removal with legal &amp; tax compliance notice
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={deleteAccountBusy}
+                onClick={() => setDeleteAccountModalOpen(false)}
+                aria-label="Close account deletion modal"
+                className="w-9 h-9 rounded-lg hover:bg-white/15 flex items-center justify-center text-white"
+              >
+                <i className="fa-solid fa-xmark"></i>
+              </button>
+            </div>
+
+            <form onSubmit={handleRequestAccountDeletion} className="p-5 space-y-4">
+              <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1.5 leading-relaxed">
+                <p className="font-bold flex items-center gap-1.5">
+                  <i className="fa-solid fa-scale-balanced text-amber-700"></i>
+                  <span>Important Legal &amp; Tax Retention Notice</span>
+                </p>
+                <p>
+                  Once processed, your saved addresses, preferences, and personal profile data will be removed or anonymized. However, <strong>completed orders, Razorpay/COD payment transactions, refunds, and GST/tax invoices</strong> are retained strictly as required under Indian tax, accounting, and e-commerce regulations.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Reason for leaving (optional)
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={400}
+                  value={deleteAccountReason}
+                  onChange={(e) => setDeleteAccountReason(e.target.value)}
+                  placeholder="Tell us why you are requesting account deletion..."
+                  className="w-full p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteAccountConfirmed}
+                  onChange={(e) => setDeleteAccountConfirmed(e.target.checked)}
+                  required
+                  className="mt-0.5 w-4 h-4 accent-rose-600 rounded shrink-0"
+                />
+                <span>
+                  I understand that completed financial, order, and tax records will be retained for legal compliance while my personal profile is scheduled for deletion.
+                </span>
+              </label>
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={deleteAccountBusy}
+                  onClick={() => setDeleteAccountModalOpen(false)}
+                  className="flex-1 h-10 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={deleteAccountBusy || !deleteAccountConfirmed}
+                  className="flex-1 h-10 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition disabled:opacity-60"
+                >
+                  {deleteAccountBusy ? 'Submitting...' : 'Submit Deletion Request'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Verified Purchase Review Modal (Delivered Orders Only) */}
       <VerifiedReviewModal

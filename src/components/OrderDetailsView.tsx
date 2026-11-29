@@ -82,8 +82,12 @@ export const OrderDetailsView: React.FC<Props> = ({
   const grandTotal = Number(order.total_amount ?? order.total ?? 0);
 
   const riderPhoneClean = (order.deliveryBoyPhone || '').replace(/[^\d+]/g, '');
-  const hasLiveGps =
-    typeof order.riderLiveLat === 'number' && typeof order.riderLiveLng === 'number';
+  const isOutForDelivery = order.status === 'Out for Delivery';
+  const hasFailedDeliveryEvent =
+    order.deliveryAttemptState === 'failed' ||
+    order.deliveryAttemptState === 'reattempt_scheduled' ||
+    Boolean(order.deliveryFailureStatus) ||
+    (Array.isArray(order.deliveryAttempts) && order.deliveryAttempts.length > 0);
 
   const handleCopy = async (text: string, type: 'awb' | 'otp') => {
     try {
@@ -102,7 +106,28 @@ export const OrderDetailsView: React.FC<Props> = ({
     }
   };
 
-  // Vertical Flipkart-style unified 8-stage live tracking timeline
+  // Determine real milestone completion from Firestore timestamps and order status
+  const isConfirmedDone = !isCancelled && (stepIdx >= 2 || Boolean(order.confirmedAt));
+  const isPreparingDone =
+    !isCancelled &&
+    (stepIdx >= 3 || Boolean(order.processingAt || order.sellerAcceptedAt || order.packedAt));
+  const isPickedUpDone =
+    !isCancelled &&
+    (stepIdx >= 5 ||
+      Boolean(order.pickupScannedAt || order.readyForPickupAt) ||
+      (stepIdx >= 4 && Boolean(order.deliveryBooked || order.deliveryBoyId)));
+  const isInTransitDone =
+    !isCancelled && (stepIdx >= 5 || Boolean(order.shippedAt || order.deliveryOutForDeliveryAt));
+  const isOutForDeliveryDone =
+    !isCancelled && (stepIdx >= 6 || Boolean(order.deliveryOutForDeliveryAt));
+  const isDeliveredDone = !isCancelled && stepIdx >= 7;
+
+  const providerDisplayName =
+    order.providerName ||
+    order.courierName ||
+    (order.deliveryBoyName ? 'In-House Delivery Partners' : 'Smart Basket Logistics');
+
+  // Royal Blue visual tracking timeline using real Firestore timestamps only (zero simulated GPS)
   const timelineSteps: {
     key: string;
     title: string;
@@ -110,25 +135,25 @@ export const OrderDetailsView: React.FC<Props> = ({
     timestamp?: string;
     completed: boolean;
     current: boolean;
-    tone?: 'green' | 'red' | 'amber' | 'blue';
+    tone: 'blue' | 'green' | 'red' | 'amber';
   }[] = [
-    {
-      key: 'pending',
-      title: 'Order Pending',
-      subtitle: `Order #${order.id} received (${order.paymentMethod || 'Cash on Delivery'})`,
-      timestamp: formatDateTime(order.created_at),
-      completed: true,
-      current: !isCancelled && stepIdx === 1,
-      tone: 'green',
-    },
     ...(isCancelled
       ? [
+          {
+            key: 'confirmed',
+            title: 'Order Placed',
+            subtitle: `Order #${order.id} received (${order.paymentMethod || 'Cash on Delivery'})`,
+            timestamp: formatDateTime(order.created_at),
+            completed: true,
+            current: false,
+            tone: 'blue' as const,
+          },
           {
             key: 'cancelled',
             title: 'Order Cancelled',
             subtitle: order.cancelReason
               ? `Reason: ${order.cancelReason}`
-              : 'Cancelled before shipment · Item stock restored',
+              : 'Cancelled before delivery · Item stock restored',
             timestamp: formatDateTime(order.cancelledAt || order.created_at),
             completed: true,
             current: true,
@@ -139,84 +164,129 @@ export const OrderDetailsView: React.FC<Props> = ({
           {
             key: 'confirmed',
             title: 'Order Confirmed',
-            subtitle:
-              stepIdx >= 2
-                ? 'Order verified & accepted by Smart Basket Bawana Hub'
-                : 'Awaiting order confirmation',
-            timestamp: formatDateTime(order.confirmedAt || (stepIdx >= 2 ? order.created_at : undefined)),
-            completed: stepIdx >= 2,
-            current: stepIdx === 2,
-            tone: 'green' as const,
+            subtitle: isConfirmedDone
+              ? `Order #${order.id} confirmed (${order.paymentMethod || 'Cash on Delivery'})`
+              : `Order #${order.id} received — awaiting confirmation`,
+            timestamp: formatDateTime(order.confirmedAt || order.created_at),
+            completed: true,
+            current: !isPreparingDone,
+            tone: 'blue' as const,
           },
           {
-            key: 'processing',
-            title: 'Processing',
-            subtitle:
-              stepIdx >= 3
-                ? 'Seller is picking, quality-checking, and invoicing your items'
-                : 'Queued for seller fulfillment & quality check',
-            timestamp: formatDateTime(order.processingAt),
-            completed: stepIdx >= 3,
-            current: stepIdx === 3,
-            tone: 'green' as const,
+            key: 'seller_preparing',
+            title: 'Seller Preparing',
+            subtitle: isPreparingDone
+              ? order.packedAt || order.readyForPickupAt
+                ? 'Items verified, invoiced, and sealed with parcel QR label'
+                : 'Seller is picking, quality-checking, and packing your items'
+              : 'Queued for seller acceptance and quality check',
+            timestamp: formatDateTime(
+              order.packedAt || order.processingAt || order.sellerAcceptedAt
+            ),
+            completed: isPreparingDone,
+            current: isPreparingDone && !isPickedUpDone,
+            tone: 'blue' as const,
           },
           {
-            key: 'packed',
-            title: 'Packed',
-            subtitle:
-              stepIdx >= 4
-                ? 'Parcel sealed with QR shipping label & ready for handover'
-                : 'Awaiting seller packing and barcode label',
-            timestamp: formatDateTime(order.packedAt),
-            completed: stepIdx >= 4,
-            current: stepIdx === 4,
-            tone: 'green' as const,
+            key: 'picked_up',
+            title: 'Picked Up',
+            subtitle: order.pickupScannedAt
+              ? `Parcel ${order.pickupScannedCode || `SB-ORDER-${order.id}`} scanned & picked up by ${
+                  order.deliveryBoyName || providerDisplayName
+                }`
+              : isPickedUpDone
+              ? `Handed over to ${order.deliveryBoyName || providerDisplayName}${
+                  order.bookingId ? ` (Ref ${order.bookingId})` : ''
+                }`
+              : 'Awaiting hub pickup / partner handover',
+            timestamp: formatDateTime(
+              order.pickupScannedAt ||
+                order.readyForPickupAt ||
+                order.deliveryAssignedAt ||
+                (order.dispatchMode === 'courier' ? order.shippedAt : undefined)
+            ),
+            completed: isPickedUpDone,
+            current: isPickedUpDone && !isInTransitDone,
+            tone: 'blue' as const,
           },
           {
-            key: 'shipped',
-            title: 'Shipped',
-            subtitle:
-              stepIdx >= 5 && (order.courierName || order.trackingId)
-                ? `Shipped via ${order.courierName || 'Courier Partner'}${
-                    order.trackingId ? ` · AWB ${order.trackingId}` : ''
-                  }`
-                : stepIdx >= 5
-                ? 'Parcel dispatched from Bawana hub for transit'
-                : 'Awaiting hub dispatch / courier pickup',
-            timestamp: formatDateTime(order.shippedAt),
-            completed: stepIdx >= 5,
-            current: stepIdx === 5,
-            tone: 'green' as const,
+            key: 'in_transit',
+            title: 'In Transit',
+            subtitle: isInTransitDone
+              ? `${providerDisplayName}${
+                  order.trackingId ? ` · Tracking ${order.trackingId}` : ''
+                }${order.deliveryBookingMode === 'manual_external' ? ' (Manual Dispatch)' : ''}`
+              : 'Parcel will move into transit after pickup scan',
+            timestamp: formatDateTime(
+              order.shippedAt || order.deliveryBookedAt || order.deliveryOutForDeliveryAt
+            ),
+            completed: isInTransitDone,
+            current: isInTransitDone && !isOutForDeliveryDone,
+            tone: 'blue' as const,
           },
           {
             key: 'out_for_delivery',
             title: 'Out for Delivery',
-            subtitle: order.deliveryBoyName
-              ? `Assigned to ${order.deliveryBoyName}${
-                  order.deliveryBoyVehicle ? ` · ${order.deliveryBoyVehicle}` : ''
-                }`
-              : order.courierName
-              ? `In final mile transit with ${order.courierName}`
-              : stepIdx >= 6
-              ? 'Our delivery partner is on the way to your address'
-              : 'Delivery partner will be assigned before doorstep dispatch',
-            timestamp: formatDateTime(order.deliveryOutForDeliveryAt || order.deliveryAssignedAt),
-            completed: stepIdx >= 6,
-            current: stepIdx === 6,
-            tone: 'green' as const,
+            subtitle: isOutForDeliveryDone
+              ? order.deliveryBoyName
+                ? `${order.deliveryBoyName}${
+                    order.deliveryBoyVehicle ? ` · ${order.deliveryBoyVehicle}` : ''
+                  } is on final doorstep delivery (4-digit OTP required)`
+                : `Final-mile delivery in progress via ${providerDisplayName}`
+              : 'Delivery partner will notify you with your 4-digit OTP before arrival',
+            timestamp: formatDateTime(order.deliveryOutForDeliveryAt),
+            completed: isOutForDeliveryDone,
+            current: isOutForDeliveryDone && !isDeliveredDone && order.deliveryAttemptState !== 'failed',
+            tone: 'blue' as const,
           },
+          ...(hasFailedDeliveryEvent
+            ? [
+                {
+                  key: 'delivery_failed_reattempt',
+                  title:
+                    order.deliveryAttemptState === 'reattempt_scheduled'
+                      ? 'Delivery Failed / Re-attempt Scheduled'
+                      : `Delivery Failed (${
+                          order.deliveryFailureStatus ||
+                          order.lastFailedAttemptReason ||
+                          'Attempt Unsuccessful'
+                        })`,
+                  subtitle:
+                    order.deliveryAttemptState === 'reattempt_scheduled'
+                      ? order.reattemptNote
+                        ? `Re-attempt arranged: ${order.reattemptNote}`
+                        : 'Master Admin has scheduled a fresh delivery re-attempt.'
+                      : order.deliveryFailureNote
+                      ? `Reason: ${order.deliveryFailureNote}`
+                      : 'Delivery attempt unsuccessful — Bawana Hub will coordinate a re-attempt.',
+                  timestamp: formatDateTime(
+                    order.deliveryAttemptState === 'reattempt_scheduled'
+                      ? order.reattemptScheduledAt || order.lastFailedAttemptAt
+                      : order.lastFailedAttemptAt
+                  ),
+                  completed: true,
+                  current:
+                    !isDeliveredDone &&
+                    (order.deliveryAttemptState === 'failed' ||
+                      order.deliveryAttemptState === 'reattempt_scheduled'),
+                  tone:
+                    order.deliveryAttemptState === 'reattempt_scheduled'
+                      ? ('amber' as const)
+                      : ('red' as const),
+                },
+              ]
+            : []),
           {
             key: 'delivered',
             title: 'Delivered',
-            subtitle:
-              stepIdx >= 7
-                ? order.deliveryOtpVerified
-                  ? 'Delivered securely with QR scan & 4-digit OTP verification'
-                  : 'Order delivered to your address'
-                : 'Pending doorstep handover',
+            subtitle: isDeliveredDone
+              ? order.deliveryOtpVerified
+                ? 'Delivered securely with parcel scan & 4-digit OTP verification'
+                : 'Order delivered to your address'
+              : 'Pending doorstep handover',
             timestamp: formatDateTime(order.deliveredAt),
-            completed: stepIdx >= 7,
-            current: stepIdx >= 7 && !isReturnState,
+            completed: isDeliveredDone,
+            current: isDeliveredDone && !isReturnState,
             tone: 'green' as const,
           },
         ]),
@@ -260,6 +330,85 @@ export const OrderDetailsView: React.FC<Props> = ({
         ]
       : []),
   ];
+
+  // Build real chronological Delivery Audit History (from deliveryActivityHistory or actual recorded timestamps)
+  const auditEvents = (() => {
+    if (Array.isArray(order.deliveryActivityHistory) && order.deliveryActivityHistory.length > 0) {
+      return [...order.deliveryActivityHistory].sort(
+        (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+      );
+    }
+    const fallback: {
+      label: string;
+      timestamp: string;
+      providerName?: string;
+      note?: string;
+      event: string;
+    }[] = [];
+    if (order.deliveredAt) {
+      fallback.push({
+        event: 'delivered',
+        label: order.deliveryOtpVerified ? 'Delivered (4-Digit OTP Verified)' : 'Delivered',
+        timestamp: order.deliveredAt,
+        providerName: providerDisplayName,
+      });
+    }
+    if (order.reattemptScheduledAt) {
+      fallback.push({
+        event: 'reattempt_scheduled',
+        label: 'Delivery Re-Attempt Scheduled',
+        timestamp: order.reattemptScheduledAt,
+        providerName: providerDisplayName,
+        note: order.reattemptNote,
+      });
+    }
+    if (order.lastFailedAttemptAt) {
+      fallback.push({
+        event: 'failed',
+        label: `Delivery Failed (${order.deliveryFailureStatus || order.lastFailedAttemptReason || 'Attempt'})`,
+        timestamp: order.lastFailedAttemptAt,
+        providerName: providerDisplayName,
+        note: order.deliveryFailureNote,
+      });
+    }
+    if (order.deliveryOutForDeliveryAt) {
+      fallback.push({
+        event: 'out_for_delivery',
+        label: `Out for Delivery${order.deliveryBoyName ? ` (${order.deliveryBoyName})` : ''}`,
+        timestamp: order.deliveryOutForDeliveryAt,
+        providerName: providerDisplayName,
+      });
+    }
+    if (order.pickupScannedAt) {
+      fallback.push({
+        event: 'picked_up',
+        label: `Parcel Picked Up (${order.pickupScannedCode || `SB-ORDER-${order.id}`})`,
+        timestamp: order.pickupScannedAt,
+        providerName: providerDisplayName,
+      });
+    }
+    if (order.shippedAt) {
+      fallback.push({
+        event: 'in_transit',
+        label: `In Transit via ${providerDisplayName}`,
+        timestamp: order.shippedAt,
+        providerName: providerDisplayName,
+        note: order.trackingId ? `Tracking/AWB: ${order.trackingId}` : undefined,
+      });
+    }
+    if (order.deliveryAssignedAt || order.deliveryBookedAt) {
+      fallback.push({
+        event: 'assigned',
+        label: order.deliveryBoyName
+          ? `Assigned to ${order.deliveryBoyName}`
+          : `Delivery Booked (${providerDisplayName})`,
+        timestamp: (order.deliveryAssignedAt || order.deliveryBookedAt) as string,
+        providerName: providerDisplayName,
+        note: order.bookingId ? `Booking Ref: ${order.bookingId}` : undefined,
+      });
+    }
+    return fallback;
+  })();
 
   return (
     <main className="max-w-3xl mx-auto px-3 sm:px-4 py-5 space-y-4">
@@ -371,15 +520,46 @@ export const OrderDetailsView: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Vertical Step-by-Step Tracking Timeline */}
+      {/* Prominent 4-Digit Delivery OTP Card when Out for Delivery */}
+      {!isCancelled &&
+        !isDelivered &&
+        !isReturnState &&
+        isOutForDelivery &&
+        order.deliveryOtp &&
+        order.dispatchMode !== 'courier' && (
+          <section className="rounded-xl bg-[#2874F0] text-white p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-blue-100">
+                Out for Delivery · 4-Digit Verification OTP
+              </p>
+              <p className="text-xs text-white/90">
+                Share this code with {order.deliveryBoyName || 'your delivery partner'} only at doorstep handover.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="px-4 py-1.5 rounded-lg bg-white text-[#2874F0] font-mono text-xl font-extrabold tracking-[0.28em] tabular-nums select-text">
+                {order.deliveryOtp}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopy(order.deliveryOtp || '', 'otp')}
+                className="px-3 py-2 rounded-lg bg-[#FFE500] hover:bg-amber-300 text-slate-950 text-xs font-extrabold whitespace-nowrap transition"
+              >
+                {copiedOtp ? 'Copied' : 'Copy OTP'}
+              </button>
+            </div>
+          </section>
+        )}
+
+      {/* Royal Blue Vertical Step-by-Step Tracking Timeline */}
       <section className="bg-white rounded-xl border border-slate-200/80 p-5 space-y-4">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
             <i className="fa-solid fa-route text-[#2874F0]"></i>
-            <span>Live Order Tracking Timeline</span>
+            <span>Order Tracking Timeline</span>
           </h2>
           {order.trackingNote && !isCancelled && (
-            <span className="text-[11px] font-bold text-[#2E7D32] truncate max-w-[240px]">
+            <span className="text-[11px] font-bold text-[#2874F0] truncate max-w-[260px]">
               {order.trackingNote}
             </span>
           )}
@@ -395,9 +575,9 @@ export const OrderDetailsView: React.FC<Props> = ({
               ? 'bg-rose-600 text-white border-2 border-rose-600'
               : step.tone === 'amber'
               ? 'bg-amber-500 text-white border-2 border-amber-500'
-              : step.tone === 'blue'
-              ? 'bg-[#2874F0] text-white border-2 border-[#2874F0]'
-              : 'bg-[#2E7D32] text-white border-2 border-[#2E7D32]';
+              : step.tone === 'green'
+              ? 'bg-[#2E7D32] text-white border-2 border-[#2E7D32]'
+              : 'bg-[#2874F0] text-white border-2 border-[#2874F0]';
 
             return (
               <li key={step.key} className="relative flex items-start gap-3.5 pb-5 last:pb-0">
@@ -406,7 +586,13 @@ export const OrderDetailsView: React.FC<Props> = ({
                   <span
                     aria-hidden="true"
                     className={`absolute left-[11px] top-6 bottom-0 w-0.5 ${
-                      nextCompleted ? 'bg-[#2E7D32]' : 'bg-slate-200'
+                      nextCompleted
+                        ? timelineSteps[idx + 1]?.tone === 'red'
+                          ? 'bg-rose-400'
+                          : timelineSteps[idx + 1]?.tone === 'green'
+                          ? 'bg-[#2E7D32]'
+                          : 'bg-[#2874F0]'
+                        : 'bg-slate-200'
                     }`}
                   />
                 )}
@@ -414,16 +600,24 @@ export const OrderDetailsView: React.FC<Props> = ({
                 {/* Status Node */}
                 <span
                   className={`relative z-10 w-6 h-6 rounded-full flex items-center justify-center text-[10px] shrink-0 mt-0.5 ${dotClasses} ${
-                    step.current ? 'ring-4 ring-emerald-100' : ''
+                    step.current
+                      ? step.tone === 'red'
+                        ? 'ring-4 ring-rose-100'
+                        : step.tone === 'amber'
+                        ? 'ring-4 ring-amber-100'
+                        : step.tone === 'green'
+                        ? 'ring-4 ring-emerald-100'
+                        : 'ring-4 ring-blue-100'
+                      : ''
                   }`}
                 >
                   {step.completed ? (
                     <i
                       className={`fa-solid ${
                         step.tone === 'red'
-                          ? 'fa-xmark'
+                          ? 'fa-triangle-exclamation'
                           : step.tone === 'amber'
-                          ? 'fa-rotate-left'
+                          ? 'fa-rotate-right'
                           : 'fa-check'
                       }`}
                     ></i>
@@ -437,13 +631,17 @@ export const OrderDetailsView: React.FC<Props> = ({
                   <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
                     <p
                       className={`text-sm font-extrabold ${
-                        step.completed ? 'text-slate-900' : 'text-slate-400'
+                        step.completed
+                          ? step.tone === 'red'
+                            ? 'text-rose-700'
+                            : 'text-slate-900'
+                          : 'text-slate-400'
                       }`}
                     >
                       {step.title}
                     </p>
                     {step.timestamp && step.completed && (
-                      <span className="text-[11px] font-medium text-slate-500 tabular-nums">
+                      <span className="text-[11px] font-mono font-medium text-slate-500 tabular-nums">
                         {step.timestamp}
                       </span>
                     )}
@@ -460,6 +658,38 @@ export const OrderDetailsView: React.FC<Props> = ({
             );
           })}
         </ol>
+
+        {/* Real Delivery Audit History Log (deliveryActivityHistory) */}
+        {auditEvents.length > 0 && (
+          <div className="pt-4 border-t border-slate-100 space-y-2.5">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+              <i className="fa-solid fa-clock-rotate-left text-[#2874F0]"></i>
+              <span>Delivery Audit History ({auditEvents.length})</span>
+            </h3>
+            <div className="space-y-1.5">
+              {auditEvents.map((ev, idx) => (
+                <div
+                  key={`${ev.event}_${ev.timestamp}_${idx}`}
+                  className="rounded-lg bg-slate-50 border border-slate-200/70 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-900">{ev.label}</p>
+                    {(ev.note || ev.providerName) && (
+                      <p className="text-[11px] text-slate-600">
+                        {ev.providerName ? `${ev.providerName}` : ''}
+                        {ev.providerName && ev.note ? ' · ' : ''}
+                        {ev.note || ''}
+                      </p>
+                    )}
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0">
+                    {formatDateTime(ev.timestamp)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Attached Return Photo Proof Preview (if submitted) */}
         {order.returnProofPhoto && (
@@ -485,7 +715,15 @@ export const OrderDetailsView: React.FC<Props> = ({
       </section>
 
       {/* Assigned Delivery Partner / Courier Details */}
-      {!isCancelled && (order.deliveryBoyName || order.deliveryOtp || order.courierName || order.trackingId) && (
+      {!isCancelled &&
+        (order.deliveryBoyName ||
+          order.deliveryOtp ||
+          order.courierName ||
+          order.providerName ||
+          order.bookingId ||
+          order.trackingId ||
+          order.deliveryFailureStatus ||
+          order.deliveryAttemptState === 'reattempt_scheduled') && (
         <section className="bg-white rounded-xl border border-slate-200/80 p-4 sm:p-5 space-y-3">
           <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
             Delivery Partner &amp; Shipment Details
@@ -528,28 +766,10 @@ export const OrderDetailsView: React.FC<Props> = ({
                   </a>
                 )}
               </div>
-
-              {order.status === 'Out for Delivery' && hasLiveGps && (
-                <div className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-lg border border-emerald-200 px-3 py-2">
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                    <span className="font-bold text-emerald-900">Rider Live GPS Active</span>
-                  </div>
-                  <a
-                    href={`https://www.google.com/maps?q=${order.riderLiveLat},${order.riderLiveLng}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-3 py-1.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold inline-flex items-center gap-1.5"
-                  >
-                    <i className="fa-solid fa-location-crosshairs"></i>
-                    <span>Open Live Map</span>
-                  </a>
-                </div>
-              )}
             </div>
           )}
 
-          {order.deliveryOtp && !isDelivered && !isReturnState && order.dispatchMode !== 'courier' && (
+          {order.deliveryOtp && !isDelivered && !isReturnState && !isOutForDelivery && order.dispatchMode !== 'courier' && (
             <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
@@ -574,16 +794,29 @@ export const OrderDetailsView: React.FC<Props> = ({
             </div>
           )}
 
-          {(order.courierName || order.trackingId || liveTrackUrl) && (
+          {(order.courierName || order.providerName || order.trackingId || order.bookingId || liveTrackUrl) && (
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 flex flex-wrap items-center justify-between gap-2.5">
               <div className="space-y-1 text-xs">
                 <p className="font-extrabold text-slate-900 flex items-center gap-1.5">
                   <i className="fa-solid fa-truck-fast text-[#2874F0]"></i>
-                  <span>{order.courierName || 'Courier Partner'}</span>
+                  <span>{order.providerName || order.courierName || 'Courier Partner'}</span>
+                  {order.deliveryBookingMode === 'manual_external' && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold">
+                      Manual Dispatch
+                    </span>
+                  )}
                 </p>
+                {order.bookingId && (
+                  <p className="text-[11px] text-slate-600">
+                    Booking Ref:{' '}
+                    <span className="font-mono font-bold text-slate-900 select-text">
+                      {order.bookingId}
+                    </span>
+                  </p>
+                )}
                 {order.trackingId && (
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-slate-500">AWB:</span>
+                    <span className="text-[11px] text-slate-500">Tracking / AWB:</span>
                     <span className="font-mono font-bold text-slate-900 select-text">
                       {order.trackingId}
                     </span>
@@ -596,6 +829,11 @@ export const OrderDetailsView: React.FC<Props> = ({
                     </button>
                   </div>
                 )}
+                {typeof order.deliveryCharge === 'number' && order.deliveryCharge > 0 && (
+                  <p className="text-[11px] text-slate-500">
+                    Logistics Charge: <span className="font-mono font-semibold text-slate-800">{formatINR(order.deliveryCharge)}</span>
+                  </p>
+                )}
               </div>
               {liveTrackUrl && (
                 <a
@@ -607,6 +845,33 @@ export const OrderDetailsView: React.FC<Props> = ({
                   <span>Track Shipment</span>
                   <i className="fa-solid fa-arrow-up-right-from-square text-[10px]"></i>
                 </a>
+              )}
+            </div>
+          )}
+
+          {order.deliveryAttemptState === 'failed' && order.deliveryFailureStatus && !isDelivered && (
+            <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-900 space-y-1">
+              <p className="font-extrabold flex items-center gap-1.5">
+                <i className="fa-solid fa-triangle-exclamation text-rose-600"></i>
+                <span>Delivery Attempt Unsuccessful: {order.deliveryFailureStatus}</span>
+              </p>
+              {order.deliveryFailureNote && (
+                <p className="text-[11px] text-rose-800">{order.deliveryFailureNote}</p>
+              )}
+              <p className="text-[11px] text-rose-700">
+                Smart Basket Bawana Hub has been alerted to schedule a re-attempt or partner reassignment.
+              </p>
+            </div>
+          )}
+
+          {order.deliveryAttemptState === 'reattempt_scheduled' && !isDelivered && (
+            <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 text-xs text-slate-900 space-y-1">
+              <p className="font-extrabold text-[#2874F0] flex items-center gap-1.5">
+                <i className="fa-solid fa-rotate-right"></i>
+                <span>Delivery Re-Attempt Scheduled</span>
+              </p>
+              {order.reattemptNote && (
+                <p className="text-[11px] text-slate-700">{order.reattemptNote}</p>
               )}
             </div>
           )}

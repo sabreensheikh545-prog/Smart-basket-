@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
@@ -48,16 +48,20 @@ import {
   PayoutRequest,
   Product,
   ProductReview,
+  SELLER_REJECT_ORDER_REASONS,
   SellerProfile,
   StoreSettings,
   User,
   buildWhatsAppOrderShareUrl,
   calculateSellerEarnings,
+  calculateSellerFinanceLedger,
+  calculateSellerOrderCommission,
   formatINR,
   formatVariantSpecString,
   getCourierTrackingUrl,
   getDiscountPercent,
   getEffectiveMrp,
+  getEffectiveProductApprovalStatus,
   getOrderStatusLabel,
   normalizeOrderStatus,
   normalizeSellerStatus,
@@ -74,6 +78,19 @@ import { NotificationBell } from './NotificationBell';
 import { TaxInvoiceModal } from './TaxInvoiceModal';
 import { TwoFactorModal } from './TwoFactorModal';
 import { SellerPerformanceCards } from './SellerPerformanceCards';
+import { BecomeSellerLanding } from './BecomeSellerLanding';
+import { SellerRegistrationForm } from './SellerRegistrationForm';
+import { SellerApplicationStatusTracker } from './SellerApplicationStatusTracker';
+import { SellerEarningsPanel } from './SellerEarningsPanel';
+import {
+  SellerOrdersPanel,
+  getCustomerAreaForSeller,
+  getOrderTimelineEntries,
+  getSellerOrderDisplayStatus,
+  getSellerOrderFinancials,
+  getSellerOrderTabBucket,
+  maskCustomerPhoneForSeller,
+} from './SellerOrdersPanel';
 import {
   PincodeLookupResult,
   isValidIndianMobile,
@@ -81,12 +98,12 @@ import {
 } from '../utils/indianKycValidation';
 import { exportOrdersToCsv } from '../utils/csvExport';
 
-type SellerTab = 'dashboard' | 'products' | 'orders' | 'order_detail' | 'profile';
+type SellerTab = 'dashboard' | 'products' | 'orders' | 'earnings' | 'order_detail' | 'profile';
 
 const SELLER_FULFILLMENT_STATUS_OPTIONS: { value: OrderStatus; label: string }[] = [
-  { value: 'Confirmed', label: 'Confirmed' },
+  { value: 'Confirmed', label: 'Accepted' },
   { value: 'Processing', label: 'Processing' },
-  { value: 'Packed', label: 'Packed (Ready for Pickup)' },
+  { value: 'Packed', label: 'Ready for Pickup (Packed)' },
   { value: 'Shipped', label: 'Shipped / Dispatched' },
 ];
 
@@ -96,14 +113,6 @@ const SELLER_ALLOWED_STATUS_SET = new Set<OrderStatus>([
   'Packed',
   'Shipped',
 ]);
-
-function getSellerNextStage(status: OrderStatus): { status: OrderStatus; label: string } | null {
-  const norm = normalizeOrderStatus(status);
-  if (norm === 'Pending') return { status: 'Confirmed', label: 'Confirm Order' };
-  if (norm === 'Confirmed') return { status: 'Processing', label: 'Mark Processing' };
-  if (norm === 'Processing') return { status: 'Packed', label: 'Mark Packed' };
-  return null;
-}
 
 function getSellerMaskedPaymentLabel(ord: Order): { label: string; isPrepaid: boolean } {
   const rawMethod = (ord.paymentMethod || '').toLowerCase();
@@ -205,6 +214,10 @@ export const SellerView: React.FC<Props> = ({
     getSellerByEmailOrUidLocal(currentUser?.email, currentUser?.uid)
   );
   const [loadingProfile, setLoadingProfile] = useState<boolean>(Boolean(currentUser));
+  const [onboardingStep, setOnboardingStep] = useState<'landing' | 'auth' | 'form'>('landing');
+  const [isResubmittingApplication, setIsResubmittingApplication] = useState(false);
+  const [showApprovedWelcomeTracker, setShowApprovedWelcomeTracker] = useState(false);
+  const prevSellerStatusRef = useRef<string | null>(null);
   const [sellerTab, setSellerTab] = useState<SellerTab>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sellerOrders, setSellerOrders] = useState<Order[]>([]);
@@ -217,6 +230,11 @@ export const SellerView: React.FC<Props> = ({
   const [trackingIdDraft, setTrackingIdDraft] = useState<string>('');
   const [trackingUrlDraft, setTrackingUrlDraft] = useState<string>('');
   const [trackingNoteDraft, setTrackingNoteDraft] = useState<string>('');
+  const [busyOrderIds, setBusyOrderIds] = useState<Record<number, boolean>>({});
+  const busyOrderIdsRef = useRef<Set<number>>(new Set());
+  const [detailRejectOpen, setDetailRejectOpen] = useState(false);
+  const [detailRejectReason, setDetailRejectReason] = useState('');
+  const [detailRejectError, setDetailRejectError] = useState('');
 
   // Guest Seller Auth Form
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
@@ -301,6 +319,19 @@ export const SellerView: React.FC<Props> = ({
     const activeUid = currentUser.uid || auth.currentUser?.uid;
     const applyFoundProfile = (found: SellerProfile | null) => {
       if (!active) return;
+      const nextStatus = found ? normalizeSellerStatus(found.status) : null;
+      if (
+        prevSellerStatusRef.current &&
+        prevSellerStatusRef.current !== 'approved' &&
+        nextStatus === 'approved'
+      ) {
+        setShowApprovedWelcomeTracker(true);
+        setIsResubmittingApplication(false);
+      } else if (nextStatus && nextStatus !== 'approved') {
+        setShowApprovedWelcomeTracker(false);
+      }
+      prevSellerStatusRef.current = nextStatus;
+
       setSellerProfile(found);
       if (found) {
         setStoreName(found.storeName);
@@ -456,6 +487,20 @@ export const SellerView: React.FC<Props> = ({
         (Boolean(rev.productDocId) && prodDocIdSet.has(rev.productDocId as string))
     );
   }, [allReviews, fallbackReviews, myProducts]);
+
+  // Real-time Seller Finance Ledger (category-wise commission + deduplicated refund adjustments)
+  const sellerFinanceLedger = useMemo(
+    () =>
+      calculateSellerFinanceLedger({
+        orders: sellerOrders,
+        products: myProducts.length > 0 ? myProducts : products,
+        categories,
+        seller: sellerProfile,
+        storeSettings,
+        payoutRequests: sellerPayoutRequests,
+      }),
+    [sellerOrders, myProducts, products, categories, sellerProfile, storeSettings, sellerPayoutRequests]
+  );
 
   // Guest seller login / signup via Firebase Auth
   const handleSellerAccountAuth = async (e: React.FormEvent) => {
@@ -1079,52 +1124,223 @@ export const SellerView: React.FC<Props> = ({
     setTrackingModalOrder(ord);
   };
 
-  const handleQuickSellerOrderStage = async (targetOrder: Order, nextStatus: OrderStatus) => {
+  const acquireOrderLock = (orderId: number): boolean => {
+    if (busyOrderIdsRef.current.has(orderId)) return false;
+    busyOrderIdsRef.current.add(orderId);
+    setBusyOrderIds((prev) => ({ ...prev, [orderId]: true }));
+    return true;
+  };
+
+  const releaseOrderLock = (orderId: number) => {
+    busyOrderIdsRef.current.delete(orderId);
+    setBusyOrderIds((prev) => {
+      if (!prev[orderId]) return prev;
+      const next = { ...prev };
+      delete next[orderId];
+      return next;
+    });
+  };
+
+  const assertApprovedSellerOrderAction = (targetOrder: Order): boolean => {
+    if (!sellerProfile || normalizeSellerStatus(sellerProfile.status) !== 'approved') {
+      showModal({
+        title: 'Approval Required',
+        message: 'Only Master Admin approved sellers can accept, reject, or update orders.',
+        type: 'error',
+      });
+      return false;
+    }
     if (!sellerOrders.some((o) => o.id === targetOrder.id)) {
       showModal({
         title: 'Access Denied',
         message: 'You can only update orders that contain your listed products.',
         type: 'error',
       });
+      return false;
+    }
+    return true;
+  };
+
+  const getSellerActorLabel = (): string =>
+    (sellerProfile?.storeName || sellerProfile?.ownerName || sellerProfile?.email || 'Seller').trim();
+
+  const handleSellerAcceptOrder = async (targetOrder: Order) => {
+    if (!assertApprovedSellerOrderAction(targetOrder)) return;
+    if (getSellerOrderTabBucket(targetOrder) !== 'new') return;
+    if (!acquireOrderLock(targetOrder.id)) return;
+
+    const actor = getSellerActorLabel();
+    const acceptedAt = new Date().toISOString();
+    try {
+      showLoader(`Accepting order #${targetOrder.id}...`);
+      const res = await updateOrderStatusFirestore(targetOrder, 'Confirmed', {
+        actor,
+        actorRole: 'seller',
+        activityLabel: 'Accepted',
+        markSellerAccepted: true,
+      });
+      hideLoader();
+      if (res.success) {
+        setSellerOrders((prev) =>
+          prev.map((o) =>
+            o.id === targetOrder.id
+              ? {
+                  ...o,
+                  status: 'Confirmed',
+                  sellerAcceptedAt: o.sellerAcceptedAt || acceptedAt,
+                  activityHistory: res.activityEntry
+                    ? [...(o.activityHistory || []), res.activityEntry].slice(-50)
+                    : o.activityHistory,
+                }
+              : o
+          )
+        );
+        if (selectedOrderId === targetOrder.id) {
+          setOrderStatusDraft('Confirmed');
+        }
+        onRefresh();
+      }
+      showModal({
+        title: res.success ? `Order #${targetOrder.id} Accepted` : 'Accept Failed',
+        message: res.success
+          ? `Order #${targetOrder.id} is now Accepted. You can begin processing and packing items.`
+          : res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      releaseOrderLock(targetOrder.id);
+    }
+  };
+
+  const handleSellerRejectOrder = async (targetOrder: Order, reason: string) => {
+    if (!assertApprovedSellerOrderAction(targetOrder)) return;
+    if (getSellerOrderTabBucket(targetOrder) !== 'new') {
+      showModal({
+        title: 'Cannot Reject Order',
+        message: 'Only newly placed orders awaiting seller acceptance can be rejected.',
+        type: 'info',
+      });
       return;
     }
-    if (!SELLER_ALLOWED_STATUS_SET.has(nextStatus)) {
+    const cleanReason = reason.trim();
+    if (cleanReason.length < 5) {
       showModal({
-        title: 'Action Not Permitted',
-        message: 'Sellers can update fulfillment stages up to Confirmed, Processing, Packed, or Shipped. Delivery completion is verified via Delivery Partner QR + OTP.',
+        title: 'Rejection Reason Required',
+        message: 'Please provide a clear rejection reason (at least 5 characters).',
         type: 'error',
       });
       return;
     }
-    showLoader(`Updating order #${targetOrder.id} to ${nextStatus}...`);
-    const res = await updateOrderStatusFirestore(targetOrder, nextStatus);
-    hideLoader();
-    if (res.success) {
-      setSellerOrders((prev) =>
-        prev.map((o) => (o.id === targetOrder.id ? { ...o, status: nextStatus } : o))
-      );
-      if (selectedOrderId === targetOrder.id) {
-        setOrderStatusDraft(nextStatus);
+    if (!acquireOrderLock(targetOrder.id)) return;
+
+    const actor = getSellerActorLabel();
+    const cancelledAt = new Date().toISOString();
+    try {
+      showLoader(`Rejecting order #${targetOrder.id}...`);
+      const res = await updateOrderStatusFirestore(targetOrder, 'Cancelled', {
+        cancelReason: cleanReason,
+        actor,
+        actorRole: 'seller',
+        activityLabel: 'Rejected by Seller',
+        activityNote: cleanReason,
+        rejectedBySeller: true,
+      });
+      hideLoader();
+      if (res.success) {
+        setSellerOrders((prev) =>
+          prev.map((o) =>
+            o.id === targetOrder.id
+              ? {
+                  ...o,
+                  status: 'Cancelled',
+                  cancelReason: cleanReason,
+                  cancelledAt,
+                  rejectedBySeller: true,
+                  rejectedBy: actor,
+                  activityHistory: res.activityEntry
+                    ? [...(o.activityHistory || []), res.activityEntry].slice(-50)
+                    : o.activityHistory,
+                }
+              : o
+          )
+        );
+        setDetailRejectOpen(false);
+        setDetailRejectReason('');
+        setDetailRejectError('');
+        onRefresh();
       }
-      onRefresh();
+      showModal({
+        title: res.success ? `Order #${targetOrder.id} Rejected` : 'Rejection Failed',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      releaseOrderLock(targetOrder.id);
     }
-    showModal({
-      title: res.success ? `Order Marked ${nextStatus}` : 'Update Failed',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
+  };
+
+  const handleSellerAdvanceOrderStage = async (
+    targetOrder: Order,
+    nextStatus: 'Processing' | 'Packed'
+  ) => {
+    if (!assertApprovedSellerOrderAction(targetOrder)) return;
+    const currentBucket = getSellerOrderTabBucket(targetOrder);
+    if (nextStatus === 'Processing' && currentBucket !== 'accepted') return;
+    if (nextStatus === 'Packed' && currentBucket !== 'processing') return;
+    if (!acquireOrderLock(targetOrder.id)) return;
+
+    const actor = getSellerActorLabel();
+    const nowIso = new Date().toISOString();
+    const friendlyLabel = nextStatus === 'Packed' ? 'Ready for Pickup' : 'Processing';
+    try {
+      showLoader(`Updating order #${targetOrder.id} to ${friendlyLabel}...`);
+      const res = await updateOrderStatusFirestore(targetOrder, nextStatus, {
+        actor,
+        actorRole: 'seller',
+        activityLabel: friendlyLabel,
+      });
+      hideLoader();
+      if (res.success) {
+        setSellerOrders((prev) =>
+          prev.map((o) =>
+            o.id === targetOrder.id
+              ? {
+                  ...o,
+                  status: nextStatus,
+                  sellerAcceptedAt: o.sellerAcceptedAt || nowIso,
+                  processingAt: nextStatus === 'Processing' ? nowIso : o.processingAt,
+                  packedAt: nextStatus === 'Packed' ? nowIso : o.packedAt,
+                  readyForPickupAt: nextStatus === 'Packed' ? nowIso : o.readyForPickupAt,
+                  activityHistory: res.activityEntry
+                    ? [...(o.activityHistory || []), res.activityEntry].slice(-50)
+                    : o.activityHistory,
+                }
+              : o
+          )
+        );
+        if (selectedOrderId === targetOrder.id) {
+          setOrderStatusDraft(nextStatus);
+        }
+        onRefresh();
+      }
+      showModal({
+        title: res.success ? `Order Marked ${friendlyLabel}` : 'Update Failed',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      releaseOrderLock(targetOrder.id);
+    }
   };
 
   const handleSaveSellerOrderTracking = async (targetOrder: Order, e: React.FormEvent) => {
     e.preventDefault();
-    if (!sellerOrders.some((o) => o.id === targetOrder.id)) {
-      showModal({
-        title: 'Access Denied',
-        message: 'You can only update orders that contain your listed products.',
-        type: 'error',
-      });
-      return;
-    }
+    if (!assertApprovedSellerOrderAction(targetOrder)) return;
+    if (!acquireOrderLock(targetOrder.id)) return;
+
     const currentNorm = normalizeOrderStatus(targetOrder.status);
     const isFinalizedByDeliveryOrAdmin =
       currentNorm === 'Out for Delivery' ||
@@ -1139,60 +1355,111 @@ export const SellerView: React.FC<Props> = ({
       ? orderStatusDraft
       : 'Confirmed';
 
+    const actor = getSellerActorLabel();
     const payload = {
       status: nextStatus,
       courierName: trackingCourierDraft.trim(),
       trackingId: trackingIdDraft.trim(),
       trackingUrl: trackingUrlDraft.trim(),
       trackingNote: trackingNoteDraft.trim(),
+      actor,
+      actorRole: 'seller' as const,
     };
-    showLoader('Updating order tracking...');
-    const res = await updateOrderTrackingFirestore(targetOrder, payload);
-    hideLoader();
-    setSellerOrders((prev) =>
-      prev.map((o) =>
-        o.id === targetOrder.id
-          ? {
-              ...o,
-              status: payload.status,
-              courierName: payload.courierName || undefined,
-              trackingId: payload.trackingId || undefined,
-              trackingUrl: payload.trackingUrl || undefined,
-              trackingNote: payload.trackingNote || undefined,
-            }
-          : o
-      )
-    );
-    setTrackingModalOrder(null);
-    onRefresh();
-    showModal({
-      title: res.success ? 'Tracking Updated' : 'Saved Locally',
-      message: res.success
-        ? res.message
-        : `Order #${targetOrder.id} tracking saved locally (${res.message}).`,
-      type: 'success',
-    });
+    const nowIso = new Date().toISOString();
+    try {
+      showLoader('Updating order tracking...');
+      const res = await updateOrderTrackingFirestore(targetOrder, payload);
+      hideLoader();
+      setSellerOrders((prev) =>
+        prev.map((o) =>
+          o.id === targetOrder.id
+            ? {
+                ...o,
+                status: payload.status,
+                sellerAcceptedAt:
+                  payload.status === 'Confirmed' ||
+                  payload.status === 'Processing' ||
+                  payload.status === 'Packed' ||
+                  payload.status === 'Shipped'
+                    ? o.sellerAcceptedAt || nowIso
+                    : o.sellerAcceptedAt,
+                readyForPickupAt:
+                  payload.status === 'Packed' ? o.readyForPickupAt || nowIso : o.readyForPickupAt,
+                courierName: payload.courierName || undefined,
+                trackingId: payload.trackingId || undefined,
+                trackingUrl: payload.trackingUrl || undefined,
+                trackingNote: payload.trackingNote || undefined,
+                activityHistory: res.activityEntry
+                  ? [...(o.activityHistory || []), res.activityEntry].slice(-50)
+                  : o.activityHistory,
+              }
+            : o
+        )
+      );
+      setTrackingModalOrder(null);
+      onRefresh();
+      showModal({
+        title: res.success ? 'Tracking Updated' : 'Saved Locally',
+        message: res.success
+          ? res.message
+          : `Order #${targetOrder.id} tracking saved locally (${res.message}).`,
+        type: 'success',
+      });
+    } finally {
+      hideLoader();
+      releaseOrderLock(targetOrder.id);
+    }
   };
 
-  // STEP 1: Guest User -> Seller Hub Login / Sign Up
+  // STEP 1: Guest User -> Become a Seller Landing Screen or Sign In / Sign Up
   if (!currentUser) {
+    if (onboardingStep === 'landing') {
+      return (
+        <BecomeSellerLanding
+          currentUser={null}
+          onStartRegistration={() => {
+            setAuthMode('signup');
+            setAuthError('');
+            setOnboardingStep('auth');
+          }}
+          onOpenSellerSignIn={() => {
+            setAuthMode('login');
+            setAuthError('');
+            setOnboardingStep('auth');
+          }}
+          onExitSeller={onExitSeller}
+        />
+      );
+    }
+
     return (
       <div className="min-h-screen bg-[#F1F3F6] flex flex-col">
         <header className="bg-[#2874F0] text-white shadow-sm">
-          <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="text-lg font-extrabold italic tracking-tight">
+          <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-lg font-extrabold italic tracking-tight whitespace-nowrap shrink-0">
                 Smart <span className="text-[#FFE500]">Basket</span>
               </span>
-              <span className="px-2 py-0.5 rounded bg-white/15 text-[11px] font-bold">Seller Hub</span>
+              <span className="hidden sm:inline text-xs text-blue-100 whitespace-nowrap truncate">
+                Become a Seller · Bawana, Delhi 110039
+              </span>
             </div>
-            <button
-              type="button"
-              onClick={onExitSeller}
-              className="px-3 py-1.5 rounded-lg bg-white text-[#2874F0] text-xs font-bold hover:bg-blue-50"
-            >
-              <i className="fa-solid fa-store mr-1.5"></i>Storefront
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setOnboardingStep('landing')}
+                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-white/15 text-white text-xs font-semibold hover:bg-white/25 transition whitespace-nowrap"
+              >
+                Overview
+              </button>
+              <button
+                type="button"
+                onClick={onExitSeller}
+                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-white text-[#2874F0] text-xs font-bold hover:bg-blue-50 transition whitespace-nowrap"
+              >
+                <i className="fa-solid fa-store mr-1.5"></i>Storefront
+              </button>
+            </div>
           </div>
         </header>
 
@@ -1343,269 +1610,94 @@ export const SellerView: React.FC<Props> = ({
     );
   }
 
-  // STEP 2: Signed-in User -> Seller Registration & KYC Onboarding Form
-  if (!sellerProfile) {
+  // STEP 2: Become a Seller Landing & Register Your Store Form (New Application or Rejected Resubmission)
+  const existingNormStatus = sellerProfile ? normalizeSellerStatus(sellerProfile.status) : null;
+  if (!sellerProfile && onboardingStep === 'landing') {
     return (
-      <div className="min-h-screen bg-[#F1F3F6] flex flex-col">
-        <header className="bg-[#2874F0] text-white shadow-sm">
-          <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="text-lg font-extrabold italic tracking-tight">
-                Smart <span className="text-[#FFE500]">Basket</span>
-              </span>
-              <span className="px-2 py-0.5 rounded bg-white/15 text-[11px] font-bold">Become a Seller</span>
-            </div>
-            <button
-              type="button"
-              onClick={onExitSeller}
-              className="px-3 py-1.5 rounded-lg bg-white text-[#2874F0] text-xs font-bold hover:bg-blue-50"
-            >
-              <i className="fa-solid fa-arrow-left mr-1.5"></i>Storefront
-            </button>
-          </div>
-        </header>
-
-        <main className="max-w-xl w-full mx-auto px-4 py-6">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-            <div className="bg-gradient-to-r from-[#1854C6] to-[#2874F0] px-6 py-5 text-white">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-xl bg-[#FFE500] text-[#2874F0] flex items-center justify-center shrink-0">
-                  <i className="fa-solid fa-store text-lg"></i>
-                </div>
-                <div>
-                  <h1 className="text-lg font-extrabold">Seller Registration &amp; KYC Onboarding</h1>
-                  <p className="text-xs text-blue-100 mt-0.5">
-                    Complete your store KYC &amp; payout details to start selling on Smart Basket.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <form onSubmit={(e) => handleSellerRegistrationOrUpdate(e, false)} className="p-6 space-y-4">
-              {regError && (
-                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-start gap-2">
-                  <i className="fa-solid fa-circle-exclamation mt-0.5 shrink-0"></i>
-                  <span>{regError}</span>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Store / Business Name <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  value={storeName}
-                  onChange={(e) => setStoreName(e.target.value)}
-                  required
-                  placeholder="e.g. Amina Fashion & Accessories"
-                  className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Owner Full Name <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  value={ownerName}
-                  onChange={(e) => setOwnerName(e.target.value)}
-                  required
-                  placeholder="Full legal name"
-                  className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
-              </div>
-
-              {/* Mandatory Firebase Email Verification (APK-Compatible, Zero reCAPTCHA) */}
-              <EmailVerificationField
-                label="Account Email Address"
-                email={currentUser.email}
-                onEmailChange={() => {}}
-                readOnlyEmail
-                verifiedEmail={verifiedSellerEmail}
-                onVerifiedChange={setVerifiedSellerEmail}
-              />
-
-              {/* Strict Indian Mobile Format + Live Firestore Duplicate Check */}
-              <IndianMobileField
-                label="Mobile Number"
-                phone={sellerPhone}
-                onPhoneChange={setSellerPhone}
-                onAvailabilityChange={setSellerMobileStatus}
-                excludeSellerEmail={currentUser.email}
-                excludeSellerUid={currentUser.uid}
-              />
-
-              {/* Strict India Post 6-Digit Pickup Pincode Lookup */}
-              <IndianPincodeField
-                label="Pickup Pincode (India Post Verified)"
-                pincode={pickupPincode}
-                onPincodeChange={setPickupPincode}
-                selectedPostOffice={sellerPostOffice}
-                onSelectedPostOfficeChange={setSellerPostOffice}
-                onLookupResult={setSellerPincodeResult}
-              />
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Pickup Street / Shop Address <span className="text-rose-500">*</span>
-                </label>
-                <textarea
-                  rows={2}
-                  value={pickupAddress}
-                  onChange={(e) => setPickupAddress(e.target.value)}
-                  required
-                  placeholder="Shop / Warehouse building, Street, Landmark"
-                  className="w-full p-3 rounded-lg bg-slate-50 border border-slate-300 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                />
-              </div>
-
-              <div className="grid sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    GSTIN <span className="text-slate-400 font-normal">(Optional)</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={gstOrPan}
-                    onChange={(e) => setGstOrPan(e.target.value.toUpperCase())}
-                    placeholder="e.g. 07ABCDE1234F1Z5"
-                    className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-mono uppercase focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Bank Account / UPI ID <span className="text-rose-500">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={payoutAccount}
-                    onChange={(e) => setPayoutAccount(e.target.value)}
-                    required
-                    placeholder="e.g. store@upi or A/C & IFSC"
-                    className="w-full h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              {/* Optional ID Proof Upload (Aadhaar / PAN / Shop License) */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700">
-                      ID Proof Upload <span className="text-slate-400 font-normal">(Optional — Aadhaar / PAN / Shop License)</span>
-                    </label>
-                    <p className="text-[11px] text-slate-500">
-                      Helps Master Admin verify your store faster.
-                    </p>
-                  </div>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 text-[#2874F0] text-xs font-bold cursor-pointer hover:bg-blue-100 shrink-0">
-                    <i className="fa-solid fa-id-card"></i>
-                    <span>{idProofUploading ? 'Uploading...' : idProofPhoto ? 'Change File' : 'Upload ID'}</span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleIdProofUpload}
-                      className="hidden"
-                    />
-                  </label>
-                </div>
-                {idProofPhoto && (
-                  <div className="flex items-center justify-between gap-3 p-2 rounded-lg bg-white border border-emerald-200">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <img
-                        src={idProofPhoto}
-                        alt="Uploaded ID proof preview"
-                        className="w-12 h-12 rounded-md object-cover border border-slate-200 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-emerald-800 truncate">
-                          {idProofLabel || 'ID Proof Attached'}
-                        </p>
-                        <p className="text-[10px] text-slate-500">Compressed &amp; ready for Admin KYC review</p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIdProofPhoto('');
-                        setIdProofLabel('');
-                      }}
-                      className="px-2 py-1 rounded text-[11px] font-bold text-rose-600 hover:bg-rose-50 shrink-0"
-                    >
-                      Remove
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Mandatory Verification Readiness Status */}
-              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-semibold">
-                <span className={isSellerEmailVerified ? 'text-emerald-700' : 'text-slate-500'}>
-                  <i
-                    className={`fa-solid ${
-                      isSellerEmailVerified ? 'fa-circle-check text-emerald-600' : 'fa-circle text-slate-300'
-                    } mr-1.5`}
-                  ></i>
-                  Email Verified
-                </span>
-                <span className={isSellerMobileAvailable ? 'text-emerald-700' : 'text-slate-500'}>
-                  <i
-                    className={`fa-solid ${
-                      isSellerMobileAvailable ? 'fa-circle-check text-emerald-600' : 'fa-circle text-slate-300'
-                    } mr-1.5`}
-                  ></i>
-                  Mobile Format &amp; Unique
-                </span>
-                <span className={isSellerPincodeVerified ? 'text-emerald-700' : 'text-slate-500'}>
-                  <i
-                    className={`fa-solid ${
-                      isSellerPincodeVerified ? 'fa-circle-check text-emerald-600' : 'fa-circle text-slate-300'
-                    } mr-1.5`}
-                  ></i>
-                  India Post Pincode Valid
-                </span>
-              </div>
-
-              <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 flex items-start gap-2.5 text-[11px] text-amber-900">
-                <i className="fa-solid fa-shield-halved text-amber-600 mt-0.5 shrink-0"></i>
-                <p className="leading-relaxed">
-                  New seller applications are saved with <strong>Pending Approval</strong> status. Active product listing unlocks once Master Admin approves your store. Sales payouts are calculated from Delivered orders and settled directly to your saved UPI ID / Bank Account after the configured platform commission.
-                </p>
-              </div>
-
-              <button
-                type="submit"
-                disabled={!canSubmitSellerForm || idProofUploading}
-                className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e55812] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
-              >
-                <i className="fa-solid fa-store"></i>
-                <span>Apply to Sell on Smart Basket</span>
-              </button>
-            </form>
-          </div>
-        </main>
-      </div>
+      <BecomeSellerLanding
+        currentUser={currentUser}
+        onStartRegistration={() => setOnboardingStep('form')}
+        onOpenSellerSignIn={() => setOnboardingStep('form')}
+        onExitSeller={onExitSeller}
+      />
     );
   }
 
-  // STEP 3: Active Seller Dashboard (Strictly Isolated to Seller's Own Products & Orders)
+  if (!sellerProfile || (isResubmittingApplication && existingNormStatus === 'rejected')) {
+    return (
+      <SellerRegistrationForm
+        currentUser={currentUser}
+        categories={categories}
+        existingRejectedProfile={
+          existingNormStatus === 'rejected' ? sellerProfile : null
+        }
+        onSubmitted={(savedSeller) => {
+          const nextNorm = normalizeSellerStatus(savedSeller.status);
+          prevSellerStatusRef.current = nextNorm;
+          setSellerProfile({ ...savedSeller, status: nextNorm });
+          setIsResubmittingApplication(false);
+          onRefresh();
+          const appIdText = savedSeller.applicationId
+            ? ` (Application ID: ${savedSeller.applicationId})`
+            : '';
+          showModal({
+            title:
+              existingNormStatus === 'rejected'
+                ? 'Application Resubmitted'
+                : 'Store Application Submitted',
+            message:
+              nextNorm === 'approved'
+                ? `${savedSeller.storeName}${appIdText} is already approved! Opening your Seller Dashboard.`
+                : `${savedSeller.storeName}${appIdText} has been saved in Firestore with status "Pending". Track live approval updates on your Application Status Tracker; Seller Dashboard & Product Upload remain locked until Master Admin approves your store.`,
+            type: 'success',
+          });
+        }}
+        onCancelResubmit={
+          existingNormStatus === 'rejected'
+            ? () => setIsResubmittingApplication(false)
+            : undefined
+        }
+        onBackToLanding={
+          !sellerProfile ? () => setOnboardingStep('landing') : undefined
+        }
+        onExitSeller={onExitSeller}
+        showLoader={showLoader}
+        hideLoader={hideLoader}
+      />
+    );
+  }
+
+  // STEP 2.5: Live Application Status Tracker — Strictly Restrict Seller Dashboard & Product Upload until status === 'approved'
   const sellerApprovalStatus = normalizeSellerStatus(sellerProfile.status);
+  if (sellerApprovalStatus !== 'approved' || showApprovedWelcomeTracker) {
+    return (
+      <SellerApplicationStatusTracker
+        sellerProfile={sellerProfile}
+        notifications={sellerNotifications}
+        onEditAndResubmit={() => setIsResubmittingApplication(true)}
+        onEnterDashboard={() => setShowApprovedWelcomeTracker(false)}
+        onExitSeller={onExitSeller}
+      />
+    );
+  }
+
+  // STEP 3: Active Seller Dashboard (Strictly Approved Sellers Only — Isolated to Seller's Own Products & Orders)
   const globalCommissionPercent = sanitizeCommissionPercent(
     storeSettings.defaultSellerCommissionPercent,
     DEFAULT_SELLER_COMMISSION_PERCENT
   );
-  const myRevenue = sellerOrders
-    .filter((o) => o.status !== 'Cancelled' && o.status !== 'Refunded')
-    .reduce((sum, o) => sum + o.total_amount, 0);
-  const deliveredOrders = sellerOrders.filter((o) => o.status === 'Delivered');
-  const deliveredSales = deliveredOrders.reduce((sum, o) => sum + o.total_amount, 0);
-  const earnings = calculateSellerEarnings(
-    deliveredSales,
-    sellerProfile,
-    globalCommissionPercent
-  );
+  const myRevenue = sellerFinanceLedger.totalSales;
+  const deliveredOrders = sellerOrders.filter((o) => normalizeOrderStatus(o.status) === 'Delivered');
+  const earnings = {
+    grossDelivered: sellerFinanceLedger.grossDeliveredEarnings,
+    commissionPercent: sellerFinanceLedger.effectiveCommissionPercent,
+    hasCustomCommission: sellerFinanceLedger.hasCustomSellerCommission,
+    platformFee: sellerFinanceLedger.platformCommissionDeducted,
+    netEarnings: sellerFinanceLedger.netDeliveredEarnings,
+    totalPaidOut: sellerFinanceLedger.completedSettlements,
+    pendingPayout: sellerFinanceLedger.pendingRequestedSettlement,
+    withdrawableBalance: sellerFinanceLedger.availableForSettlement,
+  };
   const myTotalStock = myProducts.reduce((sum, p) => sum + p.stock, 0);
   const activeOrder = sellerOrders.find((o) => o.id === selectedOrderId) || null;
 
@@ -1667,20 +1759,17 @@ export const SellerView: React.FC<Props> = ({
     );
   })();
 
-  const deliveredOrderTransactions = deliveredOrders.map((ord) => {
-    const gross = Math.round((Number(ord.total_amount) || 0) * 100) / 100;
-    const fee = Math.round(gross * (earnings.commissionPercent / 100) * 100) / 100;
-    const net = Math.max(0, Math.round((gross - fee) * 100) / 100);
-    return {
-      id: `ORD-${ord.id}`,
-      orderId: ord.id,
-      date: ord.deliveredAt || ord.created_at,
-      customerName: ord.name,
-      gross,
-      fee,
-      net,
-    };
-  });
+  const deliveredOrderTransactions = sellerFinanceLedger.orderRows
+    .filter((row) => row.entryType === 'delivered_credit')
+    .map((row) => ({
+      id: `ORD-${row.orderId}`,
+      orderId: row.orderId,
+      date: row.date,
+      customerName: row.customerName,
+      gross: row.grossAmount,
+      fee: row.commissionDeducted,
+      net: row.netImpact,
+    }));
 
   const effectiveRequestedAmount =
     payoutAmountDraft.trim() !== ''
@@ -1721,6 +1810,7 @@ export const SellerView: React.FC<Props> = ({
                 { id: 'dashboard', label: 'Dashboard' },
                 { id: 'products', label: 'My Products' },
                 { id: 'orders', label: 'My Orders' },
+                { id: 'earnings', label: 'Earnings / Finance' },
                 { id: 'profile', label: 'Store Profile' },
               ] as { id: SellerTab; label: string }[]
             ).map((t) => (
@@ -1824,6 +1914,7 @@ export const SellerView: React.FC<Props> = ({
               { id: 'dashboard', label: 'Seller Dashboard', icon: 'fa-chart-line' },
               { id: 'products', label: 'My Products', icon: 'fa-boxes-stacked' },
               { id: 'orders', label: 'My Orders', icon: 'fa-bag-shopping' },
+              { id: 'earnings', label: 'Earnings & Finance', icon: 'fa-indian-rupee-sign' },
               { id: 'profile', label: 'Store Profile', icon: 'fa-store' },
             ] as { id: SellerTab; label: string; icon: string }[]
           ).map((item) => (
@@ -1902,35 +1993,12 @@ export const SellerView: React.FC<Props> = ({
               }`}
             ></i>
             <div className="text-xs leading-relaxed">
-              <p className="font-extrabold">
-                {sellerApprovalStatus === 'approved'
-                  ? 'Store Approved & Live'
-                  : sellerApprovalStatus === 'rejected'
-                  ? 'Seller Application Rejected'
-                  : sellerApprovalStatus === 'suspended'
-                  ? 'Seller Account Suspended by Master Admin'
-                  : 'Pending Master Admin Approval — Product Listing Locked'}
-              </p>
+              <p className="font-extrabold">Store Approved &amp; Live</p>
               <p className="mt-0.5 opacity-90">
-                {sellerApprovalStatus === 'approved'
-                  ? 'Your store is approved. All products you publish appear live on the Smart Basket storefront.'
-                  : sellerApprovalStatus === 'rejected'
-                  ? `${sellerProfile.rejectionReason ? `Reason: ${sellerProfile.rejectionReason}. ` : ''}Update your Store Profile & optional KYC details to resubmit for review.`
-                  : sellerApprovalStatus === 'suspended'
-                  ? 'Your store is currently suspended by Master Admin. Your products are hidden and product listing is disabled until reactivated.'
-                  : 'Your seller application has been submitted with status "Pending". Active product listing is restricted until Smart Basket Master Admin approves your store.'}
+                Your store is approved. All products you publish appear live on the Smart Basket storefront.
               </p>
             </div>
           </div>
-          {sellerApprovalStatus === 'rejected' && (
-            <button
-              type="button"
-              onClick={() => setSellerTab('profile')}
-              className="px-3.5 py-2 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 transition shrink-0 self-start sm:self-center"
-            >
-              Update KYC &amp; Re-apply
-            </button>
-          )}
         </div>
 
         {/* SELLER DASHBOARD */}
@@ -1938,9 +2006,18 @@ export const SellerView: React.FC<Props> = ({
           <>
             <div className="bg-white rounded-xl border border-slate-200/80 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3.5 min-w-0">
-                <div className="w-12 h-12 rounded-full bg-[#2874F0] text-[#FFE500] font-extrabold text-lg flex items-center justify-center shrink-0">
-                  {sellerProfile.storeName.charAt(0).toUpperCase()}
-                </div>
+                {sellerProfile.shopLogo ? (
+                  <img
+                    src={sellerProfile.shopLogo}
+                    alt={`${sellerProfile.storeName} logo`}
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 rounded-xl object-cover border border-slate-200 bg-white shrink-0"
+                  />
+                ) : (
+                  <div className="w-12 h-12 rounded-full bg-[#2874F0] text-[#FFE500] font-extrabold text-lg flex items-center justify-center shrink-0">
+                    {sellerProfile.storeName.charAt(0).toUpperCase()}
+                  </div>
+                )}
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h1 className="text-base sm:text-lg font-extrabold text-slate-900 truncate">
@@ -2150,9 +2227,17 @@ export const SellerView: React.FC<Props> = ({
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setSellerTab('earnings')}
+                    className="h-8 px-3 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-[11px] font-extrabold inline-flex items-center gap-1.5 transition"
+                  >
+                    <i className="fa-solid fa-file-invoice-dollar text-[#FFE500]"></i>
+                    <span>Full Ledger &amp; CSV</span>
+                  </button>
                   <span className="text-slate-500 font-medium">Payout UPI/Bank:</span>
-                  <span className="font-mono font-bold text-slate-800 bg-white border border-slate-200 px-2.5 py-1 rounded-lg max-w-[200px] truncate">
+                  <span className="font-mono font-bold text-slate-800 bg-white border border-slate-200 px-2.5 py-1 rounded-lg max-w-[180px] truncate">
                     {sellerProfile.payoutAccount || 'Not set'}
                   </span>
                   <button
@@ -2456,11 +2541,11 @@ export const SellerView: React.FC<Props> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSellerTab('profile')}
+                  onClick={() => setSellerTab('earnings')}
                   className="p-4 rounded-xl bg-white border border-slate-200 text-slate-800 hover:border-[#2874F0] transition flex items-center gap-3"
                 >
-                  <i className="fa-solid fa-store text-[#388E3C] text-lg"></i>
-                  <span className="text-xs font-bold">Store Profile</span>
+                  <i className="fa-solid fa-indian-rupee-sign text-[#388E3C] text-lg"></i>
+                  <span className="text-xs font-bold">Earnings &amp; CSV</span>
                 </button>
               </div>
             </div>
@@ -2595,6 +2680,28 @@ export const SellerView: React.FC<Props> = ({
                         )}
                       </div>
                       <div className="flex-1 min-w-0">
+                        {(() => {
+                          const effApproval = getEffectiveProductApprovalStatus(prod);
+                          const badgeCls =
+                            effApproval === 'approved'
+                              ? 'bg-emerald-50 text-[#2E7D32] border-emerald-200'
+                              : effApproval === 'pending'
+                              ? 'bg-amber-50 text-amber-800 border-amber-300'
+                              : 'bg-rose-50 text-rose-700 border-rose-200';
+                          return (
+                            <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
+                              <span
+                                className={`px-1.5 py-0.5 rounded border text-[10px] font-extrabold uppercase whitespace-nowrap ${badgeCls}`}
+                              >
+                                {effApproval === 'approved'
+                                  ? 'Approved & Live'
+                                  : effApproval === 'pending'
+                                  ? 'Pending Approval'
+                                  : 'Rejected'}
+                              </span>
+                            </div>
+                          );
+                        })()}
                         <p className="text-[11px] font-medium text-slate-500 truncate">
                           {categories.find((c) => c.id === prod.cat_id)?.name || 'General'}
                         </p>
@@ -2612,6 +2719,11 @@ export const SellerView: React.FC<Props> = ({
                             </>
                           )}
                         </div>
+                        {getEffectiveProductApprovalStatus(prod) === 'rejected' && prod.moderationReason && (
+                          <p className="mt-1.5 text-[11px] font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded px-2 py-1">
+                            Admin Note: {prod.moderationReason}
+                          </p>
+                        )}
                         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                           {prod.stock <= 0 ? (
                             <span className="px-2 py-0.5 rounded bg-rose-100 border border-rose-200 text-rose-700 text-[10px] font-extrabold uppercase inline-flex items-center gap-1">
@@ -2657,152 +2769,105 @@ export const SellerView: React.FC<Props> = ({
 
         {/* MY ORDERS (Strictly filtered to orders containing seller's own items) */}
         {sellerTab === 'orders' && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h1 className="text-xl font-extrabold text-slate-900">My Store Orders ({sellerOrders.length})</h1>
-                <p className="text-xs text-slate-500">
-                  Showing only orders containing your listed products. Sensitive customer payment tokens &amp; delivery OTPs are masked.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const slug = sellerProfile.storeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24) || 'seller';
-                  const res = exportOrdersToCsv(
-                    sellerOrders,
-                    `smart-basket-${slug}-orders`,
-                    earnings.commissionPercent
-                  );
-                  showModal({
-                    title: 'CSV Report Exported',
-                    message: `Downloaded ${res.filename} with ${res.exportedCount} store order record${res.exportedCount === 1 ? '' : 's'} (${earnings.commissionPercent}% commission).`,
-                    type: 'success',
-                  });
-                }}
-                className="px-3.5 py-2 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition shrink-0"
-              >
-                <i className="fa-solid fa-file-csv text-[#FFE500]"></i>
-                <span>Export Orders CSV</span>
-              </button>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200/80 overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-100 bg-slate-50 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-                      <th className="py-3 px-4">Order ID</th>
-                      <th className="py-3 px-4">Delivery Name &amp; Area</th>
-                      <th className="py-3 px-4">My Store Subtotal</th>
-                      <th className="py-3 px-4">Fulfillment Status</th>
-                      <th className="py-3 px-4 text-right">Stage &amp; Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-sm">
-                    {sellerOrders.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} className="py-10 text-center text-xs text-slate-500">
-                          No customer orders for your products yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      sellerOrders.map((ord) => {
-                        const nextStage = getSellerNextStage(ord.status);
-                        const payInfo = getSellerMaskedPaymentLabel(ord);
-                        return (
-                          <tr
-                            key={ord.docId || ord.id}
-                            onClick={() => {
-                              setSelectedOrderId(ord.id);
-                              populateTrackingDrafts(ord);
-                              setSellerTab('order_detail');
-                            }}
-                            className="hover:bg-slate-50 cursor-pointer transition"
-                          >
-                            <td className="py-3.5 px-4 font-mono font-bold text-slate-900 tabular-nums">
-                              <div>#{ord.id}</div>
-                              <div className="text-[10px] font-sans font-normal text-slate-400">
-                                {new Date(ord.created_at).toLocaleDateString('en-IN')} ·{' '}
-                                {ord.items.reduce((acc, it) => acc + it.quantity, 0)} item(s)
-                              </div>
-                            </td>
-                            <td className="py-3.5 px-4 max-w-[260px]">
-                              <p className="font-semibold text-slate-900 truncate">{ord.name}</p>
-                              <p className="text-[11px] text-slate-500 truncate">
-                                <i className="fa-solid fa-location-dot text-slate-400 mr-1"></i>
-                                {ord.address || 'Bawana, Delhi 110039'}
-                              </p>
-                              <span
-                                className={`inline-flex items-center gap-1 mt-1 px-1.5 py-0.2 rounded text-[10px] font-bold ${
-                                  payInfo.isPrepaid
-                                    ? 'bg-emerald-50 text-[#2E7D32]'
-                                    : 'bg-amber-50 text-amber-800'
-                                }`}
-                              >
-                                <i className={`fa-solid ${payInfo.isPrepaid ? 'fa-shield-halved' : 'fa-money-bill-wave'} text-[9px]`}></i>
-                                {payInfo.label}
-                              </span>
-                            </td>
-                            <td className="py-3.5 px-4 font-mono font-bold text-[#388E3C] tabular-nums">
-                              {formatINR(ord.total_amount)}
-                            </td>
-                            <td className="py-3 px-4 text-xs">
-                              <span className="font-bold text-[#2874F0] block">
-                                {getOrderStatusLabel(ord.status)}
-                              </span>
-                              {(ord.courierName || ord.trackingId) && (
-                                <span className="text-[11px] text-slate-500 font-mono block truncate max-w-[180px]">
-                                  {ord.courierName || 'Courier'}
-                                  {ord.trackingId ? ` · ${ord.trackingId}` : ''}
-                                </span>
-                              )}
-                            </td>
-                            <td
-                              className="py-2.5 px-4 text-right"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                                {nextStage && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleQuickSellerOrderStage(ord, nextStage.status)}
-                                    className="px-2.5 py-1.5 rounded-lg bg-[#2E7D32] hover:bg-emerald-800 text-white text-xs font-extrabold transition whitespace-nowrap inline-flex items-center gap-1"
-                                  >
-                                    <i className="fa-solid fa-circle-check text-[11px]"></i>
-                                    <span>{nextStage.label}</span>
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => setInvoiceModalOrder(ord)}
-                                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition whitespace-nowrap inline-flex items-center gap-1"
-                                >
-                                  <i className="fa-solid fa-print text-[11px] text-[#2874F0]"></i>
-                                  <span>Invoice</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openTrackingModal(ord)}
-                                  className="px-3 py-1.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition whitespace-nowrap inline-flex items-center gap-1.5"
-                                >
-                                  <i className="fa-solid fa-truck-fast text-[11px]"></i>
-                                  <span>Tracking</span>
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
+          <SellerOrdersPanel
+            orders={sellerOrders}
+            sellerProfile={sellerProfile}
+            commissionPercent={globalCommissionPercent}
+            products={myProducts.length > 0 ? myProducts : products}
+            categories={categories}
+            categoryCommissions={storeSettings.categoryCommissions}
+            busyOrderIds={busyOrderIds}
+            onAcceptOrder={handleSellerAcceptOrder}
+            onRejectOrder={handleSellerRejectOrder}
+            onAdvanceStage={handleSellerAdvanceOrderStage}
+            onOpenOrderDetail={(ord) => {
+              setSelectedOrderId(ord.id);
+              populateTrackingDrafts(ord);
+              setDetailRejectOpen(false);
+              setDetailRejectReason('');
+              setDetailRejectError('');
+              setSellerTab('order_detail');
+            }}
+            onOpenTracking={openTrackingModal}
+            onOpenInvoice={(ord) => setInvoiceModalOrder(ord)}
+            onExportCsv={() => {
+              const slug =
+                sellerProfile.storeName
+                  .toLowerCase()
+                  .replace(/[^a-z0-9]+/g, '-')
+                  .slice(0, 24) || 'seller';
+              const res = exportOrdersToCsv(
+                sellerOrders,
+                `smart-basket-${slug}-orders`,
+                earnings.commissionPercent
+              );
+              showModal({
+                title: 'CSV Report Exported',
+                message: `Downloaded ${res.filename} with ${res.exportedCount} store order record${
+                  res.exportedCount === 1 ? '' : 's'
+                } (${earnings.commissionPercent}% effective commission).`,
+                type: 'success',
+              });
+            }}
+          />
+        )}
+
+        {/* SELLER EARNINGS / FINANCE LEDGER & CSV SETTLEMENT STATEMENT */}
+        {sellerTab === 'earnings' && (
+          <SellerEarningsPanel
+            sellerProfile={sellerProfile}
+            ledger={sellerFinanceLedger}
+            categories={categories}
+            storeSettings={storeSettings}
+            payoutAmountDraft={payoutAmountDraft}
+            onChangePayoutAmountDraft={setPayoutAmountDraft}
+            onRequestPayout={handleRequestSellerPayout}
+            onEditPayoutAccount={() => setSellerTab('profile')}
+            onOpenOrder={(orderId) => {
+              const found = sellerOrders.find((o) => o.id === orderId);
+              if (found) {
+                setSelectedOrderId(found.id);
+                populateTrackingDrafts(found);
+                setSellerTab('order_detail');
+              } else {
+                setSellerTab('orders');
+              }
+            }}
+            showModal={showModal}
+          />
         )}
 
         {/* SELLER ORDER DETAIL (Seller's items only) */}
-        {sellerTab === 'order_detail' && activeOrder && (
+        {sellerTab === 'order_detail' && activeOrder && (() => {
+          const detailDisplay = getSellerOrderDisplayStatus(activeOrder);
+          const detailBreakdown = calculateSellerOrderCommission(activeOrder, {
+            products: myProducts.length > 0 ? myProducts : products,
+            categories,
+            seller: sellerProfile,
+            globalCommissionPercent,
+            categoryCommissions: storeSettings.categoryCommissions,
+          });
+          const detailFinancials = {
+            sellingPrice: detailBreakdown.sellingPrice,
+            commissionPercent: detailBreakdown.effectiveCommissionPercent,
+            commissionDeduction: detailBreakdown.commissionAmount,
+            netEarnings: detailBreakdown.netEarnings,
+          };
+          const detailTimeline = getOrderTimelineEntries(activeOrder);
+          const isDetailBusy = Boolean(busyOrderIds[activeOrder.id]);
+          const canActAsApprovedSeller = sellerApprovalStatus === 'approved';
+          const stageIndex =
+            detailDisplay.bucket === 'accepted'
+              ? 0
+              : detailDisplay.bucket === 'processing'
+              ? 1
+              : detailDisplay.bucket === 'ready_for_pickup' ||
+                detailDisplay.bucket === 'shipped' ||
+                detailDisplay.bucket === 'delivered'
+              ? 2
+              : -1;
+
+          return (
           <div className="space-y-5 max-w-4xl">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
@@ -2814,10 +2879,18 @@ export const SellerView: React.FC<Props> = ({
                   <i className="fa-solid fa-arrow-left text-xs"></i>
                 </button>
                 <div>
-                  <h1 className="text-xl font-extrabold text-slate-900 font-mono">Order #{activeOrder.id}</h1>
-                  <p className="text-xs text-slate-500">
-                    {new Date(activeOrder.created_at).toLocaleString('en-IN')} · Status:{' '}
-                    <strong className="text-[#2874F0]">{getOrderStatusLabel(activeOrder.status)}</strong>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h1 className="text-xl font-extrabold text-slate-900 font-mono">
+                      Order #{activeOrder.id}
+                    </h1>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-md border text-[11px] font-extrabold uppercase tracking-wide ${detailDisplay.toneClass}`}
+                    >
+                      {detailDisplay.label}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {new Date(activeOrder.created_at).toLocaleString('en-IN')}
                   </p>
                 </div>
               </div>
@@ -2826,28 +2899,198 @@ export const SellerView: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => setInvoiceModalOrder(activeOrder)}
-                  className="px-3.5 py-2 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                  className="min-h-[38px] px-3.5 py-2 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition"
                 >
                   <i className="fa-solid fa-print text-[#FFE500]"></i>
                   <span>Print Invoice</span>
                 </button>
                 <a
-                  href={buildWhatsAppOrderShareUrl(activeOrder, activeOrder.phone)}
+                  href={buildWhatsAppOrderShareUrl(activeOrder)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="px-3.5 py-2 rounded-lg bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                  className="min-h-[38px] px-3.5 py-2 rounded-lg bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition"
                 >
                   <i className="fa-brands fa-whatsapp text-sm"></i>
-                  <span>Share Order on WhatsApp</span>
+                  <span>Share Summary</span>
                 </a>
               </div>
             </div>
+
+            {/* Seller Workflow Action Bar (Accept / Reject or Accepted -> Processing -> Ready for Pickup) */}
+            {(detailDisplay.bucket === 'new' ||
+              detailDisplay.bucket === 'accepted' ||
+              detailDisplay.bucket === 'processing' ||
+              detailDisplay.bucket === 'ready_for_pickup') && (
+              <div className="bg-white rounded-xl border border-blue-200/80 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-xs font-extrabold uppercase tracking-wide text-[#2874F0]">
+                      Seller Preparation Workflow
+                    </h2>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {detailDisplay.bucket === 'new'
+                        ? 'Review items and accept this order to start preparation, or reject with a mandatory reason.'
+                        : detailDisplay.bucket === 'accepted'
+                        ? 'Order accepted. Advance to Processing once packing begins.'
+                        : detailDisplay.bucket === 'processing'
+                        ? 'Finish packing items and mark Ready for Pickup for delivery partner handover.'
+                        : 'Order is packed and Ready for Pickup. Hand over to the assigned Smart Basket rider.'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                    {(['Accepted', 'Processing', 'Ready for Pickup'] as const).map((step, idx) => (
+                      <span
+                        key={step}
+                        className={`px-2 py-1 rounded-md border ${
+                          stageIndex >= idx
+                            ? 'bg-emerald-50 text-[#2E7D32] border-emerald-200'
+                            : 'bg-slate-50 text-slate-400 border-slate-200'
+                        }`}
+                      >
+                        {step}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {detailDisplay.bucket === 'new' && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!canActAsApprovedSeller || isDetailBusy}
+                        onClick={() => void handleSellerAcceptOrder(activeOrder)}
+                        className="min-h-[42px] px-4 py-2 rounded-lg bg-[#2E7D32] hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                      >
+                        <i
+                          className={`fa-solid ${
+                            isDetailBusy ? 'fa-spinner fa-spin' : 'fa-circle-check'
+                          }`}
+                        ></i>
+                        <span>{isDetailBusy ? 'Updating...' : 'Accept Order'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canActAsApprovedSeller || isDetailBusy}
+                        onClick={() => {
+                          setDetailRejectOpen((prev) => !prev);
+                          setDetailRejectError('');
+                        }}
+                        className="min-h-[42px] px-4 py-2 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 disabled:cursor-not-allowed text-rose-700 text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                      >
+                        <i className="fa-solid fa-ban"></i>
+                        <span>{detailRejectOpen ? 'Close Rejection Form' : 'Reject Order'}</span>
+                      </button>
+                    </div>
+
+                    {detailRejectOpen && (
+                      <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-3.5 space-y-3">
+                        <div className="flex flex-wrap gap-1.5">
+                          {SELLER_REJECT_ORDER_REASONS.map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => {
+                                setDetailRejectReason(preset);
+                                setDetailRejectError('');
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                                detailRejectReason.trim() === preset
+                                  ? 'bg-rose-600 text-white border-rose-600'
+                                  : 'bg-white text-slate-700 border-slate-200 hover:border-rose-300'
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-rose-950 mb-1">
+                            Mandatory Rejection Reason <span className="text-rose-600">*</span>
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={detailRejectReason}
+                            onChange={(e) => {
+                              setDetailRejectReason(e.target.value);
+                              if (detailRejectError) setDetailRejectError('');
+                            }}
+                            maxLength={350}
+                            placeholder="Enter rejection reason (min. 5 characters)..."
+                            className="w-full p-2.5 rounded-lg bg-white border border-rose-200 text-xs text-slate-900 focus:outline-none focus:border-rose-500"
+                          />
+                          {detailRejectError && (
+                            <p className="text-[11px] font-semibold text-rose-700 mt-1">
+                              {detailRejectError}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setDetailRejectOpen(false)}
+                            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-bold"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDetailBusy || detailRejectReason.trim().length < 5}
+                            onClick={() => {
+                              if (detailRejectReason.trim().length < 5) {
+                                setDetailRejectError(
+                                  'Please enter a rejection reason of at least 5 characters.'
+                                );
+                                return;
+                              }
+                              void handleSellerRejectOrder(activeOrder, detailRejectReason);
+                            }}
+                            className="min-h-[38px] px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+                          >
+                            <i className={`fa-solid ${isDetailBusy ? 'fa-spinner fa-spin' : 'fa-ban'}`}></i>
+                            <span>{isDetailBusy ? 'Rejecting...' : 'Confirm Reject'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {detailDisplay.bucket === 'accepted' && (
+                  <button
+                    type="button"
+                    disabled={!canActAsApprovedSeller || isDetailBusy}
+                    onClick={() => void handleSellerAdvanceOrderStage(activeOrder, 'Processing')}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                  >
+                    <i className={`fa-solid ${isDetailBusy ? 'fa-spinner fa-spin' : 'fa-gears'}`}></i>
+                    <span>{isDetailBusy ? 'Updating...' : 'Start Processing'}</span>
+                  </button>
+                )}
+
+                {detailDisplay.bucket === 'processing' && (
+                  <button
+                    type="button"
+                    disabled={!canActAsApprovedSeller || isDetailBusy}
+                    onClick={() => void handleSellerAdvanceOrderStage(activeOrder, 'Packed')}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-[#2E7D32] hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                  >
+                    <i className={`fa-solid ${isDetailBusy ? 'fa-spinner fa-spin' : 'fa-box-check'}`}></i>
+                    <span>{isDetailBusy ? 'Updating...' : 'Mark Ready for Pickup'}</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {activeOrder.status === 'Cancelled' && activeOrder.cancelReason && (
               <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-900 flex items-start gap-2.5">
                 <i className="fa-solid fa-ban text-rose-600 mt-0.5 shrink-0"></i>
                 <div>
-                  <p className="font-extrabold">Order Cancelled by Customer</p>
+                  <p className="font-extrabold">
+                    {activeOrder.rejectedBySeller
+                      ? 'Order Rejected by Seller'
+                      : 'Order Cancelled by Customer'}
+                  </p>
                   <p className="mt-0.5">
                     <strong>Reason:</strong> {activeOrder.cancelReason}
                   </p>
@@ -2887,18 +3130,45 @@ export const SellerView: React.FC<Props> = ({
                 {activeOrder.status === 'Return Requested' && (
                   <button
                     type="button"
+                    disabled={!canActAsApprovedSeller || isDetailBusy}
                     onClick={async () => {
-                      showLoader('Approving return...');
-                      const res = await updateOrderStatusFirestore(activeOrder, 'Return Approved');
-                      hideLoader();
-                      onRefresh();
-                      showModal({
-                        title: res.success ? 'Return Approved' : 'Error',
-                        message: res.message,
-                        type: res.success ? 'success' : 'error',
-                      });
+                      if (!assertApprovedSellerOrderAction(activeOrder)) return;
+                      if (!acquireOrderLock(activeOrder.id)) return;
+                      try {
+                        showLoader('Approving return...');
+                        const res = await updateOrderStatusFirestore(activeOrder, 'Return Approved', {
+                          actor: getSellerActorLabel(),
+                          actorRole: 'seller',
+                          activityLabel: 'Return Approved',
+                        });
+                        hideLoader();
+                        if (res.success) {
+                          setSellerOrders((prev) =>
+                            prev.map((o) =>
+                              o.id === activeOrder.id
+                                ? {
+                                    ...o,
+                                    status: 'Return Approved',
+                                    activityHistory: res.activityEntry
+                                      ? [...(o.activityHistory || []), res.activityEntry].slice(-50)
+                                      : o.activityHistory,
+                                  }
+                                : o
+                            )
+                          );
+                          onRefresh();
+                        }
+                        showModal({
+                          title: res.success ? 'Return Approved' : 'Error',
+                          message: res.message,
+                          type: res.success ? 'success' : 'error',
+                        });
+                      } finally {
+                        hideLoader();
+                        releaseOrderLock(activeOrder.id);
+                      }
                     }}
-                    className="px-3.5 py-2 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 transition shrink-0"
+                    className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed transition shrink-0"
                   >
                     Approve Return
                   </button>
@@ -2908,23 +3178,25 @@ export const SellerView: React.FC<Props> = ({
 
             <div className="grid md:grid-cols-2 gap-4">
               <div className="bg-white rounded-xl border border-slate-200/80 p-5 space-y-2.5">
-                <h2 className="text-xs font-bold text-slate-500 uppercase">Delivery &amp; Privacy-Safe Payment</h2>
+                <h2 className="text-xs font-bold text-slate-500 uppercase">
+                  Customer Area &amp; Masked Contact
+                </h2>
                 <p className="text-sm font-bold text-slate-900">{activeOrder.name}</p>
-                <p className="text-xs text-slate-600">
-                  <i className="fa-solid fa-phone mr-1.5"></i>
-                  {activeOrder.phone}
+                <p className="text-xs text-slate-600 font-mono">
+                  <i className="fa-solid fa-phone mr-1.5 text-slate-400"></i>
+                  {maskCustomerPhoneForSeller(activeOrder.phone)}{' '}
+                  <span className="font-sans text-[10px] text-slate-400">(Contact Masked)</span>
                 </p>
                 <p className="text-xs text-slate-600">
-                  <i className="fa-solid fa-location-dot mr-1.5"></i>
-                  {activeOrder.address}
-                  {activeOrder.pincode ? ` · PIN ${activeOrder.pincode}` : ''}
+                  <i className="fa-solid fa-location-dot mr-1.5 text-slate-400"></i>
+                  {getCustomerAreaForSeller(activeOrder.address, activeOrder.pincode)}
                 </p>
                 <p className="text-xs text-slate-600">
                   <i className="fa-solid fa-shield-halved text-[#2E7D32] mr-1.5"></i>
                   {getSellerMaskedPaymentLabel(activeOrder).label}
                 </p>
                 <p className="text-[11px] text-slate-400">
-                  Customer email, Razorpay payment tokens, and Delivery OTP are hidden for buyer privacy.
+                  Customer email, phone digits, Razorpay payment tokens, and Delivery OTP are masked for buyer privacy.
                 </p>
                 {(activeOrder.courierName || activeOrder.trackingId || activeOrder.trackingNote) && (
                   <div className="pt-2.5 mt-2 border-t border-slate-100 space-y-1 text-xs">
@@ -2936,9 +3208,17 @@ export const SellerView: React.FC<Props> = ({
                     {activeOrder.trackingNote && (
                       <p className="text-emerald-700 font-medium">{activeOrder.trackingNote}</p>
                     )}
-                    {getCourierTrackingUrl(activeOrder.courierName, activeOrder.trackingId, activeOrder.trackingUrl) && (
+                    {getCourierTrackingUrl(
+                      activeOrder.courierName,
+                      activeOrder.trackingId,
+                      activeOrder.trackingUrl
+                    ) && (
                       <a
-                        href={getCourierTrackingUrl(activeOrder.courierName, activeOrder.trackingId, activeOrder.trackingUrl)}
+                        href={getCourierTrackingUrl(
+                          activeOrder.courierName,
+                          activeOrder.trackingId,
+                          activeOrder.trackingUrl
+                        )}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 text-[#2874F0] font-bold hover:underline"
@@ -2956,60 +3236,49 @@ export const SellerView: React.FC<Props> = ({
                 className="bg-white rounded-xl border border-slate-200/80 p-5 space-y-3"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-xs font-bold text-slate-500 uppercase">Seller Fulfillment &amp; Tracking</h2>
-                  <span className="text-[10px] font-bold text-slate-500">Confirmed → Processing → Packed</span>
+                  <h2 className="text-xs font-bold text-slate-500 uppercase">
+                    Logistics &amp; Courier Tracking
+                  </h2>
+                  <span className="text-[10px] font-bold text-slate-500">AWB &amp; Dispatch</span>
                 </div>
 
                 {!['Out for Delivery', 'Delivered', 'Cancelled', 'Return Requested', 'Return Approved', 'Refunded'].includes(
                   normalizeOrderStatus(activeOrder.status)
                 ) ? (
-                  <>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(['Confirmed', 'Processing', 'Packed'] as OrderStatus[]).map((stage) => {
-                        const isActiveStage = normalizeOrderStatus(activeOrder.status) === stage;
-                        return (
-                          <button
-                            key={stage}
-                            type="button"
-                            onClick={() => void handleQuickSellerOrderStage(activeOrder, stage)}
-                            className={`py-2 px-2 rounded-lg text-[11px] font-extrabold border transition ${
-                              isActiveStage
-                                ? 'bg-[#2E7D32] text-white border-[#2E7D32]'
-                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
-                            }`}
-                          >
-                            {stage}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Fulfillment Stage</label>
-                      <select
-                        value={orderStatusDraft}
-                        onChange={(e) => setOrderStatusDraft(e.target.value as OrderStatus)}
-                        className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-900"
-                      >
-                        {SELLER_FULFILLMENT_STATUS_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Fulfillment Stage
+                    </label>
+                    <select
+                      value={orderStatusDraft}
+                      onChange={(e) => setOrderStatusDraft(e.target.value as OrderStatus)}
+                      disabled={!canActAsApprovedSeller || isDetailBusy}
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-900 disabled:opacity-60"
+                    >
+                      {SELLER_FULFILLMENT_STATUS_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 ) : (
                   <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-700">
-                    Current Status: <strong className="text-[#2874F0]">{getOrderStatusLabel(activeOrder.status)}</strong>. Final delivery confirmation is handled by Delivery Partner QR + 4-digit OTP.
+                    Current Status:{' '}
+                    <strong className="text-[#2874F0]">{detailDisplay.label}</strong>. Final delivery
+                    confirmation is handled by Delivery Partner QR + 4-digit OTP.
                   </div>
                 )}
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">Courier Partner</label>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Courier Partner
+                    </label>
                     <select
                       value={trackingCourierDraft}
                       onChange={(e) => setTrackingCourierDraft(e.target.value)}
-                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-900"
+                      disabled={!canActAsApprovedSeller || isDetailBusy}
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-900 disabled:opacity-60"
                     >
                       {COURIER_PARTNERS.map((partner) => (
                         <option key={partner} value={partner}>
@@ -3019,24 +3288,30 @@ export const SellerView: React.FC<Props> = ({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">AWB / Tracking No.</label>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      AWB / Tracking No.
+                    </label>
                     <input
                       type="text"
                       value={trackingIdDraft}
                       onChange={(e) => setTrackingIdDraft(e.target.value)}
+                      disabled={!canActAsApprovedSeller || isDetailBusy}
                       placeholder="e.g. DLV948271630IN"
-                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono text-slate-900"
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono text-slate-900 disabled:opacity-60"
                     />
                   </div>
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Live Location / Hub Note</label>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Live Location / Hub Note
+                  </label>
                   <input
                     type="text"
                     value={trackingNoteDraft}
                     onChange={(e) => setTrackingNoteDraft(e.target.value)}
-                    placeholder="e.g. Dispatched from Bawana Warehouse, Delhi"
-                    className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900"
+                    disabled={!canActAsApprovedSeller || isDetailBusy}
+                    placeholder="e.g. Packed at Bawana Hub, Delhi 110039"
+                    className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 disabled:opacity-60"
                   />
                 </div>
                 <div>
@@ -3047,24 +3322,27 @@ export const SellerView: React.FC<Props> = ({
                     type="text"
                     value={trackingUrlDraft}
                     onChange={(e) => setTrackingUrlDraft(e.target.value)}
+                    disabled={!canActAsApprovedSeller || isDetailBusy}
                     placeholder="https://..."
-                    className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900"
+                    className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 disabled:opacity-60"
                   />
                 </div>
                 <button
                   type="submit"
-                  className="w-full h-10 rounded-lg bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] transition"
+                  disabled={!canActAsApprovedSeller || isDetailBusy}
+                  className="w-full h-10 rounded-lg bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition"
                 >
-                  Save Tracking Update
+                  {isDetailBusy ? 'Saving Update...' : 'Save Tracking Update'}
                 </button>
               </form>
             </div>
 
+            {/* Seller Items + Financial Earnings Summary */}
             <div className="bg-white rounded-xl border border-slate-200/80 overflow-hidden">
-              <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-bold text-slate-900">Your Store Items in This Order</h2>
-                <span className="text-sm font-extrabold font-mono text-[#388E3C] tabular-nums">
-                  {formatINR(activeOrder.total_amount)}
+                <span className="text-sm font-extrabold font-mono text-slate-900 tabular-nums">
+                  Selling Price: {formatINR(detailFinancials.sellingPrice)}
                 </span>
               </div>
               <div className="divide-y divide-slate-100">
@@ -3095,9 +3373,99 @@ export const SellerView: React.FC<Props> = ({
                   </div>
                 ))}
               </div>
+              <div className="px-5 py-3.5 bg-slate-50/90 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="flex sm:flex-col justify-between">
+                  <span className="text-slate-500 font-semibold">Selling Price</span>
+                  <span className="font-mono font-extrabold text-slate-900 tabular-nums text-sm">
+                    {formatINR(detailFinancials.sellingPrice)}
+                  </span>
+                </div>
+                <div className="flex sm:flex-col justify-between">
+                  <span className="text-slate-500 font-semibold">
+                    Platform Commission ({detailFinancials.commissionPercent}%)
+                  </span>
+                  <span className="font-mono font-bold text-rose-600 tabular-nums text-sm">
+                    −{formatINR(detailFinancials.commissionDeduction)}
+                  </span>
+                </div>
+                <div className="flex sm:flex-col justify-between sm:items-end">
+                  <span className="text-slate-700 font-extrabold">Net Seller Earnings</span>
+                  <span
+                    className={`font-mono font-extrabold tabular-nums text-base ${
+                      detailDisplay.bucket === 'cancelled' || detailDisplay.bucket === 'returned'
+                        ? 'text-slate-400 line-through'
+                        : 'text-[#2E7D32]'
+                    }`}
+                  >
+                    {formatINR(detailFinancials.netEarnings)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Order Activity History Audit Log */}
+            <div className="bg-white rounded-xl border border-slate-200/80 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <i className="fa-solid fa-clock-rotate-left text-[#2874F0]"></i>
+                  <h2 className="text-sm font-bold text-slate-900">Order Activity History</h2>
+                </div>
+                <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
+                  {detailTimeline.length} {detailTimeline.length === 1 ? 'event' : 'events'}
+                </span>
+              </div>
+              {detailTimeline.length === 0 ? (
+                <div className="p-5 text-xs text-slate-500 text-center">
+                  No activity logged yet for this order.
+                </div>
+              ) : (
+                <ol className="divide-y divide-slate-100">
+                  {detailTimeline.map((entry, idx) => (
+                    <li
+                      key={`${entry.timestamp}_${entry.status}_${idx}`}
+                      className="px-5 py-3.5 flex items-start justify-between gap-3 text-xs"
+                    >
+                      <div className="flex items-start gap-3 min-w-0">
+                        <span
+                          className={`mt-1 w-2.5 h-2.5 rounded-full shrink-0 ${
+                            idx === 0
+                              ? 'bg-[#2874F0] ring-4 ring-blue-50'
+                              : entry.status === 'Cancelled'
+                              ? 'bg-rose-500'
+                              : 'bg-slate-300'
+                          }`}
+                        ></span>
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-extrabold text-slate-900">{entry.label}</span>
+                            <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 text-[10px] font-bold uppercase">
+                              {entry.actorRole}
+                            </span>
+                            <span className="text-slate-600">
+                              by <strong className="text-slate-800">{entry.actor}</strong>
+                            </span>
+                          </div>
+                          {entry.note && (
+                            <p className="text-[11px] text-slate-600">Note: {entry.note}</p>
+                          )}
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0 whitespace-nowrap">
+                        {new Date(entry.timestamp).toLocaleString('en-IN', {
+                          day: '2-digit',
+                          month: 'short',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              )}
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* SELLER STORE PROFILE & KYC */}
         {sellerTab === 'profile' && (
@@ -3243,9 +3611,7 @@ export const SellerView: React.FC<Props> = ({
                 disabled={!canSubmitSellerForm || idProofUploading}
                 className="w-full h-11 rounded-xl bg-[#2874F0] text-white text-sm font-bold hover:bg-[#1e60d5] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition"
               >
-                {sellerApprovalStatus === 'rejected'
-                  ? 'Save & Resubmit for Master Admin Approval'
-                  : 'Save Store & Payout Details'}
+                Save Store &amp; Payout Details
               </button>
             </form>
           </div>

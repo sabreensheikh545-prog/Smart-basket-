@@ -4,11 +4,13 @@ import {
   Order,
   Product,
   PromoCode,
+  SellerFinanceLedger,
   SellerProfile,
   StoreSettings,
   User,
   WarehouseHub,
   extractPincodeFromAddress,
+  getOrderDeliveryReportStatus,
   getOrderStatusLabel,
   isOnlinePaidOrder,
   normalizeSellerStatus,
@@ -392,3 +394,247 @@ export function exportFullStoreBackupJson(payload: {
     payload.users.length;
   return { filename, recordCount };
 }
+
+export function exportSellerSettlementStatementCsv(params: {
+  seller: SellerProfile;
+  ledger: SellerFinanceLedger;
+  storeSettings?: StoreSettings;
+}): { filename: string; rowCount: number } {
+  const { seller, ledger } = params;
+  const generatedIso = new Date().toISOString();
+  const generatedLabel = new Date(generatedIso).toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  const summaryLines: string[][] = [
+    ['Smart Basket — Seller Settlement Statement (Bawana, Delhi - 110039)'],
+    ['Store Name', seller.storeName, 'Owner Name', seller.ownerName],
+    [
+      'Seller Application ID',
+      seller.applicationId || seller.id,
+      'Payout UPI / Bank',
+      seller.payoutAccount || 'Not Configured',
+    ],
+    ['Generated On', generatedLabel, 'Effective Commission %', `${ledger.effectiveCommissionPercent}%`],
+    [],
+    ['Summary Metric', 'Amount (INR)', 'Notes'],
+    ['Total Sales (All Orders)', ledger.totalSales.toFixed(2), `${ledger.totalOrderCount} unique order(s)`],
+    [
+      'Gross Earnings (Delivered)',
+      ledger.grossDeliveredEarnings.toFixed(2),
+      `${ledger.deliveredOrderCount} delivered order(s)`,
+    ],
+    [
+      'Platform Commission Deducted',
+      ledger.platformCommissionDeducted.toFixed(2),
+      ledger.hasCustomSellerCommission
+        ? `Custom Seller Rate (${ledger.effectiveCommissionPercent}%)`
+        : ledger.usesCategoryCommissions
+        ? 'Category-Wise Commission Applied'
+        : `Global Rate (${ledger.effectiveCommissionPercent}%)`,
+    ],
+    [
+      'Refund / Cancellation Adjustments',
+      ledger.refundCancellationAdjustments.toFixed(2),
+      `${ledger.adjustmentOrderCount} unique voided/refunded order(s) (deduplicated)`,
+    ],
+    ['Net Delivered Earnings', ledger.netDeliveredEarnings.toFixed(2), 'Gross Delivered - Commission'],
+    [
+      'Pending Settlement (Delivered)',
+      ledger.pendingSettlementTotal.toFixed(2),
+      `Available: INR ${ledger.availableForSettlement.toFixed(2)} | Requested: INR ${ledger.pendingRequestedSettlement.toFixed(2)}`,
+    ],
+    ['Completed Settlements', ledger.completedSettlements.toFixed(2), 'Verified payouts settled by Master Admin'],
+    [],
+    [
+      'Date',
+      'Entry Type',
+      'Reference / Order ID',
+      'Status',
+      'Items / Account',
+      'Categories',
+      'Gross Amount (INR)',
+      'Commission %',
+      'Commission Deducted (INR)',
+      'Refund / Cancel Adjustment (INR)',
+      'Net Seller Impact (INR)',
+      'Settlement Ref / Notes',
+    ],
+  ];
+
+  const orderCsvRows: string[][] = ledger.orderRows.map((row) => [
+    new Date(row.date).toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }),
+    row.entryType === 'delivered_credit'
+      ? 'Delivered Order Credit'
+      : row.entryType === 'refund_adjustment'
+      ? 'Refund / Cancellation Adjustment'
+      : 'In-Progress Order',
+    `#${row.orderId}`,
+    getOrderStatusLabel(row.status),
+    row.itemsSummary,
+    row.categoriesSummary,
+    row.grossAmount.toFixed(2),
+    `${row.commissionPercent}%`,
+    row.commissionDeducted.toFixed(2),
+    row.adjustmentDeducted.toFixed(2),
+    row.netImpact.toFixed(2),
+    row.note,
+  ]);
+
+  const payoutCsvRows: string[][] = ledger.payoutRows.map((rec) => [
+    new Date(rec.date).toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }),
+    rec.status === 'paid'
+      ? 'Completed Settlement'
+      : rec.status === 'rejected'
+      ? 'Rejected Payout Request'
+      : 'Pending Payout Request',
+    rec.id,
+    rec.status.toUpperCase(),
+    rec.payoutAccount,
+    'Settlement',
+    '0.00',
+    '0%',
+    '0.00',
+    '0.00',
+    rec.status === 'paid' ? `-${rec.amount.toFixed(2)}` : '0.00',
+    rec.utrNumber
+      ? `UTR: ${rec.utrNumber}`
+      : rec.rejectionReason
+      ? `Rejected: ${rec.rejectionReason}`
+      : 'Pending Master Admin approval',
+  ]);
+
+  const allLines = [...summaryLines, ...orderCsvRows, ...payoutCsvRows];
+  const csv = '\uFEFF' + allLines.map((cols) => cols.map(escapeCsvCell).join(',')).join('\r\n');
+  const slug =
+    seller.storeName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24) || 'seller';
+  const dateStamp = generatedIso.slice(0, 10);
+  const filename = `smart-basket-${slug}-settlement-statement-${dateStamp}.csv`;
+
+  triggerDownload(csv, filename, 'text/csv;charset=utf-8;');
+  return { filename, rowCount: orderCsvRows.length + payoutCsvRows.length };
+}
+
+export function exportDeliveryLogsToCsv(
+  orders: Order[],
+  filterLabel: string = 'all'
+): { filename: string; rowCount: number } {
+  const headers = [
+    'Order ID',
+    'Order Date',
+    'Customer Name',
+    'Delivery Pincode',
+    'Delivery Milestone Status',
+    'Order Status',
+    'Delivery Provider',
+    'Booking Mode',
+    'Booking ID',
+    'Tracking / AWB ID',
+    'Assigned Rider',
+    'Delivery Charge (INR)',
+    'OTP Verified',
+    'Failed Attempts',
+    'Latest Failure Status',
+    'Picked Up At',
+    'Out for Delivery At',
+    'Delivered At',
+    'Latest Delivery Event',
+    'Latest Delivery Timestamp',
+  ];
+
+  const fmtTs = (iso?: string) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const rows = orders.map((order) => {
+    const reportStatus = getOrderDeliveryReportStatus(order) || 'Unassigned';
+    const history = Array.isArray(order.deliveryActivityHistory)
+      ? order.deliveryActivityHistory
+      : [];
+    const latestEvent = history.length > 0 ? history[history.length - 1] : null;
+    const provider =
+      order.providerName ||
+      order.courierName ||
+      (order.deliveryBoyName ? 'In-House Delivery Partners' : 'Unassigned');
+    const modeLabel =
+      order.deliveryBookingMode === 'manual_external'
+        ? 'Manual External'
+        : order.deliveryBookingMode === 'in_house' || order.dispatchMode === 'rider'
+        ? 'In-House (QR+OTP)'
+        : order.dispatchMode === 'courier'
+        ? 'Manual External'
+        : 'Not Booked';
+    const attemptsCount = Array.isArray(order.deliveryAttempts)
+      ? order.deliveryAttempts.length
+      : 0;
+    const failureLabel =
+      order.deliveryFailureStatus || order.lastFailedAttemptReason || '';
+
+    return [
+      `#${order.id}`,
+      fmtTs(order.created_at),
+      order.name || '',
+      extractPincodeFromAddress(order.address, order.pincode),
+      reportStatus,
+      getOrderStatusLabel(order.status),
+      provider,
+      modeLabel,
+      order.bookingId || '',
+      order.trackingId || '',
+      order.deliveryBoyName || '',
+      roundMoney(order.deliveryCharge ?? order.deliveryFee ?? 0).toFixed(2),
+      order.deliveryOtpVerified ? 'Yes' : 'No',
+      String(attemptsCount),
+      failureLabel,
+      fmtTs(order.pickupScannedAt || order.readyForPickupAt),
+      fmtTs(order.deliveryOutForDeliveryAt),
+      fmtTs(order.deliveredAt),
+      latestEvent ? `${latestEvent.label}${latestEvent.note ? ` (${latestEvent.note})` : ''}` : (order.trackingNote || ''),
+      fmtTs(latestEvent?.timestamp || order.deliveredAt || order.deliveryOutForDeliveryAt || order.shippedAt || order.deliveryBookedAt),
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
+
+  const csv = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+  const slug = filterLabel
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'all';
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const filename = `smart-basket-delivery-logs-${slug}-${dateStamp}.csv`;
+
+  triggerDownload(csv, filename, 'text/csv;charset=utf-8;');
+  return { filename, rowCount: rows.length };
+}
+
+

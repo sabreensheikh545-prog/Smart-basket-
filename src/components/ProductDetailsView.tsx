@@ -8,11 +8,13 @@ import {
   ProductReview,
   PromoCode,
   User,
+  checkPincodeServiceability,
   formatINR,
   getDiscountPercent,
   getEffectiveMrp,
   getPincodeDeliveryEstimate,
   getProductGalleryImages,
+  isProductStorefrontVisible,
 } from '../types';
 import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
 import { getSimilarProducts } from '../utils/recommendations';
@@ -52,6 +54,9 @@ interface Props {
   onTogglePriceDropAlert?: (product: Product) => void;
   recentlyViewedProducts?: Product[];
   wishlistIds?: number[];
+  orderCounts?: Map<number, number>;
+  extraServiceablePincodes?: string[];
+  blockedPincodes?: string[];
   onBrowseCategory?: (catId: number) => void;
   lang?: AppLanguage;
 }
@@ -126,6 +131,9 @@ export const ProductDetailsView: React.FC<Props> = ({
   onTogglePriceDropAlert,
   recentlyViewedProducts = [],
   wishlistIds = [],
+  orderCounts,
+  extraServiceablePincodes = [],
+  blockedPincodes = [],
   onBrowseCategory,
   lang = 'en',
 }) => {
@@ -187,7 +195,24 @@ export const ProductDetailsView: React.FC<Props> = ({
     rawDetailCategory === 'Smart Basket'
       ? rawDetailCategory
       : getLocalizedCategoryName(rawDetailCategory, lang);
-  const detailBrand = product.sellerName || product.name.split(' ').slice(0, 2).join(' ');
+  const detailBrand =
+    product.brand?.trim() ||
+    product.sellerName?.trim() ||
+    product.name.split(' ').slice(0, 2).join(' ');
+  const realProductOrderCount = Math.max(
+    0,
+    Math.floor((orderCounts?.get(product.id) || 0) + (product.orderCount || 0))
+  );
+  const resolvedWarrantyText =
+    product.warranty?.trim() ||
+    (lang === 'hi'
+      ? 'उत्पाद पैकेजिंग और GST बिल के अनुसार ब्रांड / विक्रेता वारंटी'
+      : 'Brand / Seller Warranty as per product packaging & GST invoice');
+  const resolvedReturnPolicyText =
+    product.returnPolicy?.trim() ||
+    (lang === 'hi'
+      ? 'क्षतिग्रस्त, दोषपूर्ण या गलत आइटम पर 7-दिन आसान रिप्लेसमेंट / रिटर्न'
+      : '7-Day Easy Replacement / Return on damaged, defective, or wrong items');
   const highlightBullets = useMemo(() => {
     const explicit = (product.highlights || []).map((h) => h.trim()).filter(Boolean);
     if (explicit.length > 0) return explicit;
@@ -213,6 +238,27 @@ export const ProductDetailsView: React.FC<Props> = ({
     [deliveryPincode]
   );
 
+  const pincodeServiceability = useMemo(() => {
+    const cleanPin = deliveryPincode.replace(/\D/g, '').slice(0, 6);
+    const base = checkPincodeServiceability(cleanPin, {
+      extraServiceablePincodes,
+      blockedPincodes,
+    });
+    if (
+      base.serviceable &&
+      Array.isArray(product.serviceablePincodes) &&
+      product.serviceablePincodes.length > 0 &&
+      !product.serviceablePincodes.includes(cleanPin)
+    ) {
+      return {
+        ...base,
+        serviceable: false,
+        warning: `This item is currently available for delivery only to PIN codes: ${product.serviceablePincodes.slice(0, 4).join(', ')}${product.serviceablePincodes.length > 4 ? '…' : ''}.`,
+      };
+    }
+    return base;
+  }, [deliveryPincode, extraServiceablePincodes, blockedPincodes, product.serviceablePincodes]);
+
   const isFreeDelivery = product.price >= Number(deliverySettings.freeDeliveryThreshold || 499);
   const deliveryFeeLabel = isFreeDelivery
     ? t(lang, 'free')
@@ -237,7 +283,16 @@ export const ProductDetailsView: React.FC<Props> = ({
   const productSpecifications = useMemo(() => {
     const rows: { label: string; value: string }[] = [
       { label: t(lang, 'category'), value: detailCategory },
-      { label: lang === 'hi' ? 'ब्रांड / विक्रेता' : 'Brand / Seller', value: sellerDisplayName },
+      ...(product.subcategory
+        ? [{ label: lang === 'hi' ? 'सब-कैटेगरी' : 'Subcategory', value: product.subcategory }]
+        : []),
+      ...(product.brand
+        ? [{ label: lang === 'hi' ? 'ब्रांड' : 'Brand', value: product.brand }]
+        : []),
+      { label: lang === 'hi' ? 'विक्रेता' : 'Sold By', value: sellerDisplayName },
+      ...(product.sku
+        ? [{ label: 'SKU', value: product.sku }]
+        : []),
       {
         label: t(lang, 'availability'),
         value:
@@ -263,7 +318,11 @@ export const ProductDetailsView: React.FC<Props> = ({
     rows.push(
       {
         label: lang === 'hi' ? 'रिटर्न नीति' : 'Return Policy',
-        value: lang === 'hi' ? '7-दिन आसान रिप्लेसमेंट / रिटर्न' : '7-Day Easy Replacement / Return',
+        value: resolvedReturnPolicyText,
+      },
+      {
+        label: lang === 'hi' ? 'वारंटी' : 'Warranty',
+        value: resolvedWarrantyText,
       },
       {
         label: t(lang, 'paymentOptions'),
@@ -282,26 +341,83 @@ export const ProductDetailsView: React.FC<Props> = ({
       }
     );
     return rows;
-  }, [detailCategory, sellerDisplayName, product.stock, variantGroups, lang]);
+  }, [
+    detailCategory,
+    product.subcategory,
+    product.brand,
+    product.sku,
+    sellerDisplayName,
+    product.stock,
+    variantGroups,
+    resolvedReturnPolicyText,
+    resolvedWarrantyText,
+    lang,
+  ]);
 
-  // Live Firestore Similar Products (same category first, ranked by keyword/price/rating similarity)
+  const visibleCatalogProducts = useMemo(
+    () => allProducts.filter((p) => isProductStorefrontVisible(p)),
+    [allProducts]
+  );
+
+  // Live Firestore Similar / Related Products (same category first, storefront-visible only)
   const similarProductsResult = useMemo(
     () =>
       getSimilarProducts({
         product,
-        allProducts,
+        allProducts: visibleCatalogProducts,
         reviewStats: productReviewStats,
         limit: 8,
       }),
-    [product, allProducts, productReviewStats]
+    [product, visibleCatalogProducts, productReviewStats]
   );
   const similarProducts = similarProductsResult.products;
   const similarSameCategoryCount = similarProductsResult.sameCategoryCount;
 
-  // Recently viewed shelf excluding current product
+  // Recently viewed shelf excluding current product (storefront-visible only)
   const otherRecentlyViewed = useMemo(() => {
-    return recentlyViewedProducts.filter((p) => p.id !== product.id).slice(0, 10);
+    return recentlyViewedProducts
+      .filter((p) => p.id !== product.id && isProductStorefrontVisible(p))
+      .slice(0, 10);
   }, [recentlyViewedProducts, product.id]);
+
+  // Popular Products strictly sorted by real sales/order count (never fabricated counts)
+  const popularProducts = useMemo(() => {
+    const candidates = visibleCatalogProducts
+      .filter((p) => p.id !== product.id)
+      .map((p) => {
+        const realOrders = Math.max(
+          0,
+          Math.floor((orderCounts?.get(p.id) || 0) + (p.orderCount || 0))
+        );
+        const revStats = productReviewStats.get(p.id);
+        return {
+          product: p,
+          realOrders,
+          realRating: revStats && revStats.count > 0 ? revStats.avg : 0,
+          realReviews: revStats ? revStats.count : 0,
+          isFeatured: Boolean(p.isFeatured),
+        };
+      });
+
+    candidates.sort((a, b) => {
+      if (b.realOrders !== a.realOrders) return b.realOrders - a.realOrders;
+      if (b.realReviews !== a.realReviews) return b.realReviews - a.realReviews;
+      if (b.realRating !== a.realRating) return b.realRating - a.realRating;
+      if (Number(b.isFeatured) !== Number(a.isFeatured)) {
+        return Number(b.isFeatured) - Number(a.isFeatured);
+      }
+      return (
+        new Date(b.product.created_at).getTime() - new Date(a.product.created_at).getTime()
+      );
+    });
+
+    return candidates.slice(0, 8);
+  }, [visibleCatalogProducts, product.id, orderCounts, productReviewStats]);
+
+  const hasAnyPopularRealOrders = useMemo(
+    () => popularProducts.some((item) => item.realOrders > 0),
+    [popularProducts]
+  );
 
   const handleTouchStart = (e: React.TouchEvent) => {
     touchStartXRef.current = e.touches[0]?.clientX ?? null;
@@ -403,7 +519,11 @@ export const ProductDetailsView: React.FC<Props> = ({
                 style={{ transform: `translateX(-${safeSlideIdx * 100}%)` }}
               >
                 {galleryImages.map((imgUrl, idx) => (
-                  <div key={`${imgUrl}-${idx}`} className="w-full h-full shrink-0 p-4 sm:p-6 bg-slate-50/40">
+                  <div
+                    key={`${imgUrl}-${idx}`}
+                    className="w-full h-full shrink-0 p-4 sm:p-6 bg-slate-50/40 cursor-zoom-in"
+                    onClick={() => setLightboxPhoto(imgUrl)}
+                  >
                     <img
                       src={imgUrl}
                       alt={`${product.name} — view ${idx + 1}`}
@@ -416,11 +536,23 @@ export const ProductDetailsView: React.FC<Props> = ({
                 ))}
               </div>
 
-              {product.stock <= 0 && (
-                <span className="absolute top-3 left-3 z-10 px-2.5 py-1 rounded bg-rose-600 text-white text-[11px] font-extrabold uppercase tracking-wide">
-                  {t(lang, 'outOfStock')}
-                </span>
-              )}
+              {/* Real Stock / Discount Overlay Badge (Top-Left) */}
+              <div className="absolute top-3 left-3 z-10 flex flex-col items-start gap-1.5 pointer-events-none">
+                {product.stock <= 0 ? (
+                  <span className="px-2.5 py-1 rounded bg-rose-600 text-white text-[11px] font-extrabold uppercase tracking-wide">
+                    {t(lang, 'outOfStock')}
+                  </span>
+                ) : detailDiscount > 0 ? (
+                  <span className="px-2.5 py-1 rounded bg-[#2E7D32] text-white text-[11px] font-extrabold tracking-wide tabular-nums shadow-xs">
+                    {detailDiscount}% {t(lang, 'offLabel')}
+                  </span>
+                ) : null}
+                {product.isFeatured && (
+                  <span className="px-2 py-0.5 rounded bg-[#2874F0] text-white text-[10px] font-extrabold uppercase tracking-wide shadow-xs">
+                    {lang === 'hi' ? 'फीचर्ड' : 'Featured'}
+                  </span>
+                )}
+              </div>
 
               {/* Clean Top-Right Wishlist & Share Controls */}
               <div className="absolute top-3 right-3 flex flex-col gap-2 z-10">
@@ -515,22 +647,44 @@ export const ProductDetailsView: React.FC<Props> = ({
           <div className="md:col-span-7 space-y-2.5 sm:space-y-3.5">
             {/* Core Purchase Module: Brand, Title, Rating, Price, Available Offers & Deliver to Pincode */}
             <section className="bg-white sm:rounded-xl border-y sm:border border-slate-200/80 p-4 sm:p-5 space-y-3">
-              {/* Quiet Unboxed Metadata Line */}
-              <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                <span className="font-semibold text-slate-700">{detailBrand}</span>
-                <span aria-hidden="true">·</span>
-                <span>{detailCategory}</span>
-                <span aria-hidden="true">·</span>
+              {/* Quiet Metadata & Live Stock Row */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="font-bold text-[#2874F0]">{detailBrand}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{detailCategory}</span>
+                  {product.sku && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono text-[11px] text-slate-400">SKU: {product.sku}</span>
+                    </>
+                  )}
+                </div>
+
+                {/* Live Stock Status Indicator */}
                 {product.stock <= 0 ? (
-                  <span className="font-bold text-rose-600">{t(lang, 'outOfStock')}</span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-extrabold whitespace-nowrap">
+                    <i className="fa-solid fa-circle-xmark text-[10px]"></i>
+                    <span>{t(lang, 'outOfStock')}</span>
+                  </span>
                 ) : product.stock <= 5 ? (
-                  <span className="font-bold text-rose-600">
-                    {lang === 'hi'
-                      ? `स्टॉक में केवल ${product.stock} बचे हैं!`
-                      : `Only ${product.stock} left in stock!`}
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-extrabold whitespace-nowrap tabular-nums">
+                    <i className="fa-solid fa-fire text-[10px] text-amber-600"></i>
+                    <span>
+                      {lang === 'hi'
+                        ? `केवल ${product.stock} बचे हैं`
+                        : `Only ${product.stock} left in stock`}
+                    </span>
                   </span>
                 ) : (
-                  <span className="font-semibold text-[#2E7D32]">{t(lang, 'inStock')}</span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[#2E7D32] text-[11px] font-extrabold whitespace-nowrap tabular-nums">
+                    <i className="fa-solid fa-circle-check text-[10px]"></i>
+                    <span>
+                      {lang === 'hi'
+                        ? `स्टॉक में (${product.stock})`
+                        : `In Stock (${product.stock} available)`}
+                    </span>
+                  </span>
                 )}
               </div>
 
@@ -539,8 +693,8 @@ export const ProductDetailsView: React.FC<Props> = ({
                 {product.name}
               </h1>
 
-              {/* Real Verified Rating Summary */}
-              <div className="flex items-center gap-2">
+              {/* Real Verified Rating Summary (Zero Fabricated Ratings or Fake Sales) */}
+              <div className="flex flex-wrap items-center gap-2">
                 {reviewCount > 0 ? (
                   <>
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-xs font-bold tabular-nums leading-none">
@@ -556,6 +710,16 @@ export const ProductDetailsView: React.FC<Props> = ({
                 ) : (
                   <span className="text-xs text-slate-400">{t(lang, 'noVerifiedRatingsYet')}</span>
                 )}
+                {realProductOrderCount > 0 && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                      {lang === 'hi'
+                        ? `${realProductOrderCount} सत्यापित ऑर्डर`
+                        : `${realProductOrderCount} verified ${realProductOrderCount === 1 ? 'order' : 'orders'}`}
+                    </span>
+                  </>
+                )}
               </div>
 
               {/* Price Row */}
@@ -570,12 +734,17 @@ export const ProductDetailsView: React.FC<Props> = ({
                     </span>
                   )}
                   {detailDiscount > 0 && (
-                    <span className="text-sm font-extrabold text-[#2E7D32] tabular-nums">
+                    <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-xs sm:text-sm font-extrabold text-[#2E7D32] tabular-nums">
                       {detailDiscount}% {t(lang, 'offLabel')}
                     </span>
                   )}
                 </div>
-                <p className="text-[11px] text-slate-500">{t(lang, 'inclusiveOfTaxes')}</p>
+                <p className="text-[11px] text-slate-500">
+                  {detailMrp > product.price
+                    ? `${lang === 'hi' ? 'आप बचाते हैं' : 'You save'} ${formatINR(detailMrp - product.price)} · `
+                    : ''}
+                  {t(lang, 'inclusiveOfTaxes')}
+                </p>
 
                 {/* Quick Utility Row: Price Drop Alert & Compare Toggle */}
                 {(onTogglePriceDropAlert || onToggleCompare) && (
@@ -788,33 +957,61 @@ export const ProductDetailsView: React.FC<Props> = ({
                         <strong className="font-mono font-extrabold text-slate-900 tabular-nums">
                           {deliveryPincode}
                         </strong>
-                      </p>
-                      <p className="text-xs sm:text-sm flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                        <span
-                          className={`font-extrabold ${
-                            pincodeEstimate.isExpress
-                              ? 'text-[#2E7D32]'
-                              : pincodeEstimate.isValid
-                              ? 'text-slate-900'
-                              : 'text-rose-600'
-                          }`}
-                        >
-                          {pincodeEstimate.headline}
-                        </span>
-                        {pincodeEstimate.isValid && (
-                          <>
-                            <span className="text-slate-300">|</span>
-                            <span
-                              className={`font-bold ${
-                                isFreeDelivery ? 'text-[#2E7D32]' : 'text-slate-700'
-                              }`}
-                            >
-                              {deliveryFeeLabel}
-                            </span>
-                          </>
+                        {pincodeServiceability.zoneLabel && (
+                          <span className="ml-1.5 text-[11px] font-semibold text-slate-500">
+                            ({pincodeServiceability.zoneLabel})
+                          </span>
                         )}
                       </p>
-                      <p className="text-[11px] text-slate-500">{pincodeEstimate.subtext}</p>
+                      {!pincodeServiceability.serviceable ? (
+                        <div className="space-y-0.5">
+                          <p className="text-xs sm:text-sm font-extrabold text-rose-600 flex items-center gap-1.5">
+                            <i className="fa-solid fa-circle-exclamation text-xs"></i>
+                            <span>
+                              {lang === 'hi'
+                                ? `पिनकोड ${deliveryPincode} पर डिलीवरी उपलब्ध नहीं है`
+                                : `Currently not deliverable to PIN ${deliveryPincode}`}
+                            </span>
+                          </p>
+                          <p className="text-[11px] text-rose-600/90">
+                            {pincodeServiceability.warning ||
+                              (lang === 'hi'
+                                ? 'कृपया दूसरा 6-अंकों का पिनकोड आज़माएँ।'
+                                : 'Please try another 6-digit Indian PIN code.')}
+                          </p>
+                        </div>
+                      ) : (
+                        <>
+                          <p className="text-xs sm:text-sm flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            <span
+                              className={`font-extrabold ${
+                                pincodeEstimate.isExpress
+                                  ? 'text-[#2E7D32]'
+                                  : pincodeEstimate.isValid
+                                  ? 'text-slate-900'
+                                  : 'text-rose-600'
+                              }`}
+                            >
+                              {pincodeEstimate.headline}
+                            </span>
+                            {pincodeEstimate.isValid && (
+                              <>
+                                <span className="text-slate-300">|</span>
+                                <span
+                                  className={`font-bold ${
+                                    isFreeDelivery ? 'text-[#2E7D32]' : 'text-slate-700'
+                                  }`}
+                                >
+                                  {deliveryFeeLabel}
+                                </span>
+                              </>
+                            )}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {pincodeServiceability.estimatedDelivery || pincodeEstimate.subtext}
+                          </p>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -857,17 +1054,47 @@ export const ProductDetailsView: React.FC<Props> = ({
                   </form>
                 )}
 
-                {/* Authentic Flipkart-Style Trust Policy Badges */}
-                <div className="pt-3 border-t border-slate-100 grid grid-cols-3 gap-2">
-                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2 py-2.5 text-center flex flex-col items-center gap-1">
-                    <span className="w-7 h-7 rounded-full bg-blue-50 text-[#2874F0] flex items-center justify-center">
+                {/* Return & Warranty Information Card */}
+                <div className="pt-3 border-t border-slate-100 grid sm:grid-cols-2 gap-2">
+                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-2.5 flex items-start gap-2.5">
+                    <span className="w-7 h-7 rounded-md bg-blue-50 text-[#2874F0] flex items-center justify-center shrink-0 mt-0.5">
                       <i className="fa-solid fa-rotate-left text-xs"></i>
                     </span>
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-extrabold text-slate-900">
+                        {lang === 'hi' ? 'रिटर्न और रिप्लेसमेंट' : 'Return & Replacement'}
+                      </p>
+                      <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
+                        {resolvedReturnPolicyText}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-2.5 flex items-start gap-2.5">
+                    <span className="w-7 h-7 rounded-md bg-emerald-50 text-[#2E7D32] flex items-center justify-center shrink-0 mt-0.5">
+                      <i className="fa-solid fa-shield-halved text-xs"></i>
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-extrabold text-slate-900">
+                        {lang === 'hi' ? 'वारंटी और सुरक्षा' : 'Warranty & Assurance'}
+                      </p>
+                      <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
+                        {resolvedWarrantyText}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Authentic Flipkart-Style Trust Policy Badges */}
+                <div className="pt-2.5 grid grid-cols-3 gap-2">
+                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2 py-2 text-center flex flex-col items-center gap-1">
+                    <span className="w-7 h-7 rounded-full bg-blue-50 text-[#2874F0] flex items-center justify-center">
+                      <i className="fa-solid fa-file-invoice text-xs"></i>
+                    </span>
                     <span className="text-[11px] font-bold text-slate-800 leading-tight">
-                      {t(lang, 'sevenDayReplacement')}
+                      {lang === 'hi' ? 'GST बिल' : 'GST Invoice'}
                     </span>
                   </div>
-                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2 py-2.5 text-center flex flex-col items-center gap-1">
+                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2 py-2 text-center flex flex-col items-center gap-1">
                     <span className="w-7 h-7 rounded-full bg-emerald-50 text-[#2E7D32] flex items-center justify-center">
                       <i className="fa-solid fa-indian-rupee-sign text-xs"></i>
                     </span>
@@ -875,9 +1102,9 @@ export const ProductDetailsView: React.FC<Props> = ({
                       {t(lang, 'codAvailable')}
                     </span>
                   </div>
-                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2 py-2.5 text-center flex flex-col items-center gap-1">
+                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2 py-2 text-center flex flex-col items-center gap-1">
                     <span className="w-7 h-7 rounded-full bg-amber-50 text-[#FB641B] flex items-center justify-center">
-                      <i className="fa-solid fa-shield-halved text-xs"></i>
+                      <i className="fa-solid fa-circle-check text-xs"></i>
                     </span>
                     <span className="text-[11px] font-bold text-slate-800 leading-tight">
                       {t(lang, 'smartBasketAssured')}
@@ -1445,6 +1672,135 @@ export const ProductDetailsView: React.FC<Props> = ({
                       </div>
                     </div>
                   </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* Horizontal Popular Products Shelf (Strictly Sorted by Real Order Count — Never Fabricated) */}
+        {popularProducts.length > 0 && (
+          <section className="bg-white sm:rounded-xl border-y sm:border border-slate-200/80 p-4">
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <i className="fa-solid fa-fire-flame-curved text-[#FB641B] text-xs"></i>
+                  <span>
+                    {lang === 'hi' ? 'लोकप्रिय प्रोडक्ट्स' : 'Popular Products'}
+                  </span>
+                </h2>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {hasAnyPopularRealOrders
+                    ? lang === 'hi'
+                      ? 'वास्तविक ग्राहक ऑर्डर के आधार पर शीर्ष उत्पाद'
+                      : 'Ranked by verified Smart Basket customer orders'
+                    : lang === 'hi'
+                    ? 'स्मार्ट बास्केट लाइव कैटलॉग से चुनिंदा उत्पाद'
+                    : 'Top live catalog picks from Smart Basket'}
+                </p>
+              </div>
+              <span className="text-[11px] font-semibold text-slate-400 tabular-nums shrink-0">
+                {popularProducts.length} {lang === 'hi' ? 'आइटम' : 'items'}
+              </span>
+            </div>
+
+            <div className="flex items-stretch gap-2.5 sm:gap-3 overflow-x-auto no-scrollbar pb-1">
+              {popularProducts.map(({ product: pop, realOrders, realRating, realReviews }) => {
+                const popMrp = getEffectiveMrp(pop.price, pop.mrp);
+                const popDiscount = getDiscountPercent(pop.price, popMrp);
+                const popOut = pop.stock <= 0;
+                const popWishlisted = wishlistIds.includes(pop.id);
+                const rawPopCat = categories.find((c) => c.id === pop.cat_id)?.name;
+                const popCatLabel = rawPopCat ? getLocalizedCategoryName(rawPopCat, lang) : '';
+                return (
+                  <div
+                    key={`pop-${pop.docId || pop.id}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onOpenProduct(pop)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onOpenProduct(pop);
+                      }
+                    }}
+                    className="w-40 sm:w-48 shrink-0 rounded-lg border border-slate-200/80 bg-white hover:border-[#2874F0]/50 hover:shadow-sm overflow-hidden text-left flex flex-col transition group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2874F0]"
+                  >
+                    <div className="relative aspect-square bg-slate-50 p-2 overflow-hidden">
+                      <img
+                        src={pop.image}
+                        alt={pop.name}
+                        referrerPolicy="no-referrer"
+                        className={`w-full h-full object-cover rounded-md group-hover:scale-105 transition duration-200 ${
+                          popOut ? 'opacity-50 grayscale' : ''
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleWishlist(pop.id);
+                        }}
+                        aria-label={popWishlisted ? 'Remove from wishlist' : 'Add to wishlist'}
+                        className={`absolute top-2.5 right-2.5 w-7 h-7 rounded-full bg-white/95 border border-slate-200/80 shadow-xs flex items-center justify-center transition active:scale-90 ${
+                          popWishlisted ? 'text-[#E53935]' : 'text-slate-400 hover:text-[#E53935]'
+                        }`}
+                      >
+                        <i
+                          className={`${popWishlisted ? 'fa-solid' : 'fa-regular'} fa-heart text-[11px]`}
+                        ></i>
+                      </button>
+                      {popOut ? (
+                        <span className="absolute bottom-2 left-2 right-2 text-center py-0.5 rounded bg-slate-900/85 text-white text-[9px] font-bold">
+                          {t(lang, 'outOfStock')}
+                        </span>
+                      ) : realOrders > 0 ? (
+                        <span className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[9px] font-bold tabular-nums">
+                          {realOrders} {realOrders === 1 ? 'order' : 'orders'}
+                        </span>
+                      ) : pop.isFeatured ? (
+                        <span className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-[#2874F0] text-white text-[9px] font-bold uppercase">
+                          Featured
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="p-2.5 flex-1 flex flex-col">
+                      {popCatLabel && (
+                        <span className="text-[10px] font-semibold text-slate-400 truncate mb-0.5">
+                          {popCatLabel}
+                        </span>
+                      )}
+                      <p className="text-xs font-semibold text-slate-900 line-clamp-2 leading-snug group-hover:text-[#2874F0]">
+                        {pop.name}
+                      </p>
+                      {realReviews > 0 && (
+                        <div className="mt-1 flex items-center gap-1">
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-[10px] font-bold leading-none tabular-nums">
+                            {realRating.toFixed(1)}
+                            <i className="fa-solid fa-star text-[8px]"></i>
+                          </span>
+                          <span className="text-[10px] text-slate-400 tabular-nums">
+                            ({realReviews})
+                          </span>
+                        </div>
+                      )}
+                      <div className="mt-auto pt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                        <span className="text-xs sm:text-sm font-extrabold text-slate-900 font-mono tabular-nums">
+                          {formatINR(pop.price)}
+                        </span>
+                        {popMrp > pop.price && (
+                          <span className="text-[10px] text-slate-400 line-through font-mono tabular-nums">
+                            {formatINR(popMrp)}
+                          </span>
+                        )}
+                        {popDiscount > 0 && (
+                          <span className="text-[10px] font-bold text-[#2E7D32] tabular-nums">
+                            {popDiscount}% {t(lang, 'offLabel')}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 );
               })}
             </div>

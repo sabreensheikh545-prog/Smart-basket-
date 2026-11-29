@@ -90,6 +90,81 @@ const ACTION_META: Record<
     icon: 'fa-bullhorn',
     badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
   },
+  commission_updated: {
+    label: 'Commission Updated',
+    icon: 'fa-percent',
+    badgeClass: 'bg-emerald-50 text-[#2E7D32] border-emerald-200',
+  },
+  dispute_investigated: {
+    label: 'Dispute Investigated',
+    icon: 'fa-gavel',
+    badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+  },
+  delivery_booked: {
+    label: 'Delivery Booked',
+    icon: 'fa-truck-fast',
+    badgeClass: 'bg-blue-50 text-[#2874F0] border-blue-200',
+  },
+  delivery_failed_logged: {
+    label: 'Delivery Failure Logged',
+    icon: 'fa-triangle-exclamation',
+    badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
+  },
+  delivery_reattempt_arranged: {
+    label: 'Re-Attempt Arranged',
+    icon: 'fa-rotate-right',
+    badgeClass: 'bg-emerald-50 text-[#2E7D32] border-emerald-200',
+  },
+  logistics_provider_updated: {
+    label: 'Logistics Config Updated',
+    icon: 'fa-sliders',
+    badgeClass: 'bg-slate-100 text-slate-800 border-slate-300',
+  },
+  product_approved: {
+    label: 'Product Approved',
+    icon: 'fa-circle-check',
+    badgeClass: 'bg-emerald-50 text-[#2E7D32] border-emerald-200',
+  },
+  product_rejected: {
+    label: 'Product Rejected',
+    icon: 'fa-circle-xmark',
+    badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
+  },
+  category_updated: {
+    label: 'Category Updated',
+    icon: 'fa-layer-group',
+    badgeClass: 'bg-blue-50 text-[#2874F0] border-blue-200',
+  },
+  user_suspended: {
+    label: 'Customer Suspended',
+    icon: 'fa-user-slash',
+    badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
+  },
+  user_reactivated: {
+    label: 'Customer Reactivated',
+    icon: 'fa-user-check',
+    badgeClass: 'bg-emerald-50 text-[#2E7D32] border-emerald-200',
+  },
+  support_ticket_updated: {
+    label: 'Support Ticket Updated',
+    icon: 'fa-headset',
+    badgeClass: 'bg-blue-50 text-[#2874F0] border-blue-200',
+  },
+  product_featured_updated: {
+    label: 'Featured Status Updated',
+    icon: 'fa-star',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  product_visibility_updated: {
+    label: 'Product Visibility Updated',
+    icon: 'fa-eye',
+    badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+  },
+  brand_updated: {
+    label: 'Brand Catalog Updated',
+    icon: 'fa-tag',
+    badgeClass: 'bg-blue-50 text-[#2874F0] border-blue-200',
+  },
 };
 
 const PAGE_SIZE = 15;

@@ -19,6 +19,7 @@ import {
   DeliveryBoy,
   DeliverySettings,
   Order,
+  OrderActivityEntry,
   PaymentAuditLog,
   PayoutRequest,
   Product,
@@ -37,9 +38,11 @@ import {
   User,
   extractPincodeFromAddress,
   generateDeliveryOtp,
+  generateSellerApplicationId,
   isOnlinePaidOrder,
   normalizeProductVariants,
   normalizeSellerStatus,
+  sanitizeCategoryCommissions,
   sanitizeCommissionPercent,
 } from '../types';
 import {
@@ -331,47 +334,66 @@ export function syncFirebaseCustomerLocal(payload: {
   uid?: string;
   docId?: string;
   name?: string;
-  email: string;
+  email?: string;
   phone?: string;
   address?: string;
-  status?: 'active' | 'blocked';
+  status?: User['status'];
   role?: User['role'];
   isSeller?: boolean;
   sellerStoreName?: string;
+  termsAcceptedAt?: string;
+  deletionRequested?: boolean;
+  deletionRequestedAt?: string;
+  deletionReason?: string;
+  deletionStatus?: User['deletionStatus'];
 }): { success: boolean; message: string; user?: User } {
   ensureSeeded();
-  const cleanEmail = payload.email.trim().toLowerCase();
-  if (!cleanEmail) {
-    return { success: false, message: 'Valid email address is required.' };
+  const cleanEmail = (payload.email || '').trim().toLowerCase();
+  const cleanPhone = payload.phone ? payload.phone.replace(/\D/g, '').slice(-10) : '';
+  if (!cleanEmail && !cleanPhone && !payload.uid) {
+    return { success: false, message: 'Valid email address or mobile number is required.' };
   }
   const cleanName = payload.name?.trim() || '';
-  const cleanPhone = payload.phone ? payload.phone.replace(/\D/g, '').slice(-10) : '';
   const cleanAddress = payload.address?.trim() || '';
+  const fallbackName =
+    cleanName ||
+    (cleanEmail ? cleanEmail.split('@')[0] : '') ||
+    (cleanPhone ? `Customer ${cleanPhone.slice(-4)}` : 'Customer');
 
   const users = readJSON<StoredUser[]>(KEYS.users, []);
   const existingIdx = users.findIndex(
     (u) =>
       (payload.uid && u.uid === payload.uid) ||
-      (u.email && u.email.toLowerCase() === cleanEmail)
+      (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail) ||
+      (cleanPhone && u.phone && u.phone.replace(/\D/g, '').slice(-10) === cleanPhone)
   );
 
   if (existingIdx !== -1) {
     const found = users[existingIdx];
     const effectiveStatus = payload.status || found.status;
-    if (effectiveStatus === 'blocked') {
+    if (effectiveStatus === 'blocked' || effectiveStatus === 'suspended') {
       return { success: false, message: 'Your account has been suspended.' };
     }
     const updatedUser: StoredUser = {
       ...found,
       uid: payload.uid || found.uid,
       docId: payload.docId || found.docId || payload.uid,
-      name: cleanName && (!found.name || found.name === 'Smart Basket Customer') ? cleanName : found.name || cleanName || cleanEmail.split('@')[0],
+      name:
+        cleanName && (!found.name || found.name === 'Smart Basket Customer' || found.name === 'Customer')
+          ? cleanName
+          : found.name || fallbackName,
+      email: cleanEmail || found.email || '',
       phone: cleanPhone || found.phone || '',
       address: cleanAddress || found.address || '',
       status: effectiveStatus,
       role: payload.role ?? found.role,
       isSeller: payload.isSeller ?? found.isSeller,
       sellerStoreName: payload.sellerStoreName ?? found.sellerStoreName,
+      termsAcceptedAt: payload.termsAcceptedAt ?? found.termsAcceptedAt,
+      deletionRequested: payload.deletionRequested ?? found.deletionRequested,
+      deletionRequestedAt: payload.deletionRequestedAt ?? found.deletionRequestedAt,
+      deletionReason: payload.deletionReason ?? found.deletionReason,
+      deletionStatus: payload.deletionStatus ?? found.deletionStatus,
     };
     users[existingIdx] = updatedUser;
     writeJSON(KEYS.users, users);
@@ -385,7 +407,7 @@ export function syncFirebaseCustomerLocal(payload: {
     id: nextId,
     uid: payload.uid,
     docId: payload.docId || payload.uid,
-    name: cleanName || cleanEmail.split('@')[0] || 'Customer',
+    name: fallbackName,
     phone: cleanPhone,
     email: cleanEmail,
     password: '',
@@ -394,6 +416,11 @@ export function syncFirebaseCustomerLocal(payload: {
     role: payload.role,
     isSeller: payload.isSeller,
     sellerStoreName: payload.sellerStoreName,
+    termsAcceptedAt: payload.termsAcceptedAt,
+    deletionRequested: payload.deletionRequested,
+    deletionRequestedAt: payload.deletionRequestedAt,
+    deletionReason: payload.deletionReason,
+    deletionStatus: payload.deletionStatus,
     created_at: new Date().toISOString(),
   };
   writeJSON(KEYS.users, [newUser, ...users]);
@@ -753,7 +780,13 @@ export function restoreProductStockLocal(
 export function updateOrderStatusLocal(
   orderId: number,
   status: Order['status'],
-  extra?: { cancelReason?: string }
+  extra?: {
+    cancelReason?: string;
+    markSellerAccepted?: boolean;
+    rejectedBySeller?: boolean;
+    rejectedBy?: string;
+    activityEntry?: OrderActivityEntry;
+  }
 ): { success: boolean; message: string } {
   const orders = readJSON<Order[]>(KEYS.orders, []);
   const ord = orders.find((o) => o.id === orderId);
@@ -761,8 +794,16 @@ export function updateOrderStatusLocal(
   const nowIso = new Date().toISOString();
   ord.status = status;
   if (status === 'Confirmed' && !ord.confirmedAt) ord.confirmedAt = nowIso;
-  if (status === 'Processing' && !ord.processingAt) ord.processingAt = nowIso;
-  if (status === 'Packed' && !ord.packedAt) ord.packedAt = nowIso;
+  if (extra?.markSellerAccepted && !ord.sellerAcceptedAt) ord.sellerAcceptedAt = nowIso;
+  if (status === 'Processing') {
+    if (!ord.sellerAcceptedAt) ord.sellerAcceptedAt = nowIso;
+    if (!ord.processingAt) ord.processingAt = nowIso;
+  }
+  if (status === 'Packed') {
+    if (!ord.sellerAcceptedAt) ord.sellerAcceptedAt = nowIso;
+    if (!ord.packedAt) ord.packedAt = nowIso;
+    if (!ord.readyForPickupAt) ord.readyForPickupAt = nowIso;
+  }
   if ((status === 'Shipped' || status === 'Dispatched') && !ord.shippedAt) ord.shippedAt = nowIso;
   if (status === 'Out for Delivery' && !ord.deliveryOutForDeliveryAt) ord.deliveryOutForDeliveryAt = nowIso;
   if (status === 'Delivered' && !ord.deliveredAt) ord.deliveredAt = nowIso;
@@ -771,6 +812,14 @@ export function updateOrderStatusLocal(
   if (status === 'Cancelled') {
     ord.cancelledAt = ord.cancelledAt || nowIso;
     if (extra?.cancelReason) ord.cancelReason = extra.cancelReason;
+    if (extra?.rejectedBySeller) {
+      ord.rejectedBySeller = true;
+      if (extra.rejectedBy) ord.rejectedBy = extra.rejectedBy;
+    }
+  }
+  if (extra?.activityEntry) {
+    const prevHistory = Array.isArray(ord.activityHistory) ? ord.activityHistory : [];
+    ord.activityHistory = [...prevHistory, extra.activityEntry].slice(-50);
   }
   writeJSON(KEYS.orders, orders);
   return { success: true, message: `Order #${ord.id} updated to ${status}.` };
@@ -784,6 +833,7 @@ export function updateOrderTrackingLocal(
     trackingId?: string;
     trackingUrl?: string;
     trackingNote?: string;
+    activityEntry?: OrderActivityEntry;
   }
 ): { success: boolean; message: string; order?: Order } {
   const orders = readJSON<Order[]>(KEYS.orders, []);
@@ -793,7 +843,10 @@ export function updateOrderTrackingLocal(
   ord.status = payload.status;
   if (payload.status === 'Confirmed' && !ord.confirmedAt) ord.confirmedAt = nowIso;
   if (payload.status === 'Processing' && !ord.processingAt) ord.processingAt = nowIso;
-  if (payload.status === 'Packed' && !ord.packedAt) ord.packedAt = nowIso;
+  if (payload.status === 'Packed') {
+    if (!ord.packedAt) ord.packedAt = nowIso;
+    if (!ord.readyForPickupAt) ord.readyForPickupAt = nowIso;
+  }
   if ((payload.status === 'Shipped' || payload.status === 'Dispatched') && !ord.shippedAt) ord.shippedAt = nowIso;
   if (payload.status === 'Out for Delivery' && !ord.deliveryOutForDeliveryAt) ord.deliveryOutForDeliveryAt = nowIso;
   if (payload.status === 'Delivered' && !ord.deliveredAt) ord.deliveredAt = nowIso;
@@ -804,6 +857,10 @@ export function updateOrderTrackingLocal(
   ord.trackingId = (payload.trackingId || '').trim() || undefined;
   ord.trackingUrl = (payload.trackingUrl || '').trim() || undefined;
   ord.trackingNote = (payload.trackingNote || '').trim() || undefined;
+  if (payload.activityEntry) {
+    const prevHistory = Array.isArray(ord.activityHistory) ? ord.activityHistory : [];
+    ord.activityHistory = [...prevHistory, payload.activityEntry].slice(-50);
+  }
   writeJSON(KEYS.orders, orders);
   return { success: true, message: `Tracking updated for Order #${ord.id}.`, order: ord };
 }
@@ -849,10 +906,29 @@ export function toggleUserBlockLocal(userId: number, status: 'active' | 'blocked
 
 export function toggleUserBlockByIdentityLocal(
   target: Pick<User, 'id' | 'uid' | 'docId' | 'email' | 'name' | 'phone' | 'address' | 'created_at'>,
-  status: 'active' | 'blocked'
+  status: 'active' | 'blocked' | 'suspended',
+  meta?: { reason?: string; actor?: string; timestamp?: string }
 ): void {
   const users = readJSON<StoredUser[]>(KEYS.users, []);
   const emailLower = (target.email || '').trim().toLowerCase();
+  const isSuspended = status === 'blocked' || status === 'suspended';
+  const cleanReason = (meta?.reason || '').trim();
+  const ts = meta?.timestamp || new Date().toISOString();
+  const statusPatch: Partial<User> = {
+    status,
+    ...(isSuspended
+      ? {
+          suspensionReason: cleanReason || undefined,
+          suspendedAt: ts,
+          suspendedBy: meta?.actor,
+        }
+      : {
+          suspensionReason: undefined,
+          reactivatedAt: ts,
+          reactivationReason: cleanReason || undefined,
+        }),
+  };
+
   const idx = users.findIndex(
     (u) =>
       (target.docId && (u.docId === target.docId || u.uid === target.docId)) ||
@@ -861,10 +937,11 @@ export function toggleUserBlockByIdentityLocal(
       (target.id && u.id === target.id)
   );
   if (idx !== -1) {
-    users[idx] = { ...users[idx], status };
+    users[idx] = { ...users[idx], ...statusPatch };
   } else {
     users.unshift({
       ...target,
+      ...statusPatch,
       status,
       password: '',
     });
@@ -879,7 +956,7 @@ export function toggleUserBlockByIdentityLocal(
       (emailLower && (cur.email || '').trim().toLowerCase() === emailLower) ||
       (target.id && cur.id === target.id);
     if (matchesCurrent) {
-      writeJSON(KEYS.currentUser, { ...cur, status });
+      writeJSON(KEYS.currentUser, { ...cur, ...statusPatch });
     }
   }
 }
@@ -892,7 +969,7 @@ export function isUserBlockedLocal(uid?: string, email?: string): boolean {
       (uid && (u.uid === uid || u.docId === uid || String(u.id) === uid)) ||
       (cleanEmail && (u.email || '').trim().toLowerCase() === cleanEmail)
   );
-  return matched?.status === 'blocked';
+  return matched?.status === 'blocked' || matched?.status === 'suspended';
 }
 
 export function deleteUserLocal(userId: number): void {
@@ -1161,16 +1238,24 @@ export function saveSellerProfileLocal(payload: {
   id?: string;
   uid?: string;
   docId?: string;
+  applicationId?: string;
   email: string;
+  businessEmail?: string;
   storeName: string;
   ownerName: string;
   phone: string;
+  whatsappNumber?: string;
   gstOrPan?: string;
   idProofPhoto?: string;
   idProofLabel?: string;
   rejectionReason?: string;
   pickupAddress: string;
+  city?: string;
   pickupPincode?: string;
+  productCategories?: string[];
+  productDescription?: string;
+  shopLogo?: string;
+  shopLogoLabel?: string;
   payoutAccount?: string;
   commissionPercent?: number | null;
   totalPaidOut?: number;
@@ -1181,13 +1266,39 @@ export function saveSellerProfileLocal(payload: {
   payoutHistory?: SellerPayoutRecord[];
   status?: SellerProfile['status'];
   created_at?: string;
+  updatedAt?: string;
 }): { success: boolean; message: string; seller?: SellerProfile } {
   const cleanEmail = payload.email.trim().toLowerCase();
+  const cleanBusinessEmail =
+    payload.businessEmail !== undefined
+      ? payload.businessEmail.trim().toLowerCase() || undefined
+      : undefined;
   const cleanStore = payload.storeName.trim();
   const cleanOwner = payload.ownerName.trim();
   const cleanPhone = payload.phone.replace(/\D/g, '').slice(-10) || payload.phone.trim();
+  const cleanWhatsapp =
+    payload.whatsappNumber !== undefined
+      ? payload.whatsappNumber.replace(/\D/g, '').slice(-10) || undefined
+      : undefined;
+  const cleanAppId = payload.applicationId?.trim().toUpperCase() || undefined;
   const cleanAddress = payload.pickupAddress.trim();
+  const cleanCity = (payload.city || '').trim() || 'Delhi';
   const cleanPincode = (payload.pickupPincode || '').replace(/\D/g, '').slice(0, 6);
+  const cleanCategories = Array.isArray(payload.productCategories)
+    ? Array.from(
+        new Set(
+          payload.productCategories
+            .map((c) => String(c || '').trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 15)
+    : undefined;
+  const cleanProductDesc =
+    payload.productDescription !== undefined ? payload.productDescription.trim() : undefined;
+  const cleanShopLogo =
+    payload.shopLogo !== undefined ? payload.shopLogo.trim() || undefined : undefined;
+  const cleanShopLogoLabel =
+    payload.shopLogoLabel !== undefined ? payload.shopLogoLabel.trim() || undefined : undefined;
   const cleanPayoutAccount = (payload.payoutAccount || '').trim();
 
   if (!cleanEmail || !cleanStore || cleanStore.length < 2) {
@@ -1197,7 +1308,7 @@ export function saveSellerProfileLocal(payload: {
     return { success: false, message: 'Owner name is required.' };
   }
   if (!cleanAddress || cleanAddress.length < 5) {
-    return { success: false, message: 'Pickup address is required.' };
+    return { success: false, message: 'Shop address is required.' };
   }
 
   const sellers = getStoredSellersLocal();
@@ -1215,10 +1326,20 @@ export function saveSellerProfileLocal(payload: {
           ...sellers[existingIdx],
           uid: payload.uid || sellers[existingIdx].uid,
           docId: payload.docId || sellers[existingIdx].docId || payload.uid,
+          applicationId:
+            sellers[existingIdx].applicationId || cleanAppId || generateSellerApplicationId(),
           email: cleanEmail,
+          businessEmail:
+            payload.businessEmail !== undefined
+              ? cleanBusinessEmail
+              : sellers[existingIdx].businessEmail,
           storeName: cleanStore,
           ownerName: cleanOwner,
           phone: cleanPhone,
+          whatsappNumber:
+            payload.whatsappNumber !== undefined
+              ? cleanWhatsapp
+              : sellers[existingIdx].whatsappNumber,
           gstOrPan: payload.gstOrPan !== undefined ? payload.gstOrPan.trim() : sellers[existingIdx].gstOrPan || '',
           idProofPhoto:
             payload.idProofPhoto !== undefined
@@ -1233,7 +1354,24 @@ export function saveSellerProfileLocal(payload: {
               ? payload.rejectionReason.trim() || undefined
               : sellers[existingIdx].rejectionReason,
           pickupAddress: cleanAddress,
+          city: payload.city !== undefined ? cleanCity : sellers[existingIdx].city || 'Delhi',
           pickupPincode: cleanPincode || sellers[existingIdx].pickupPincode || '',
+          productCategories:
+            cleanCategories !== undefined
+              ? cleanCategories
+              : sellers[existingIdx].productCategories,
+          productDescription:
+            cleanProductDesc !== undefined
+              ? cleanProductDesc
+              : sellers[existingIdx].productDescription,
+          shopLogo:
+            payload.shopLogo !== undefined
+              ? cleanShopLogo
+              : sellers[existingIdx].shopLogo,
+          shopLogoLabel:
+            payload.shopLogoLabel !== undefined
+              ? cleanShopLogoLabel
+              : sellers[existingIdx].shopLogoLabel,
           payoutAccount: cleanPayoutAccount || sellers[existingIdx].payoutAccount || '',
           commissionPercent:
             payload.commissionPercent !== undefined
@@ -1248,21 +1386,30 @@ export function saveSellerProfileLocal(payload: {
           status: payload.status
             ? normalizeSellerStatus(payload.status)
             : normalizeSellerStatus(sellers[existingIdx].status),
+          updatedAt: payload.updatedAt || nowIso,
         }
       : {
           id: payload.id || payload.uid || `seller_${Date.now()}`,
           uid: payload.uid,
           docId: payload.docId || payload.uid,
+          applicationId: cleanAppId || generateSellerApplicationId(),
           email: cleanEmail,
+          businessEmail: cleanBusinessEmail,
           storeName: cleanStore,
           ownerName: cleanOwner,
           phone: cleanPhone,
+          whatsappNumber: cleanWhatsapp,
           gstOrPan: payload.gstOrPan?.trim() || '',
           idProofPhoto: payload.idProofPhoto || undefined,
           idProofLabel: payload.idProofLabel?.trim() || undefined,
           rejectionReason: payload.rejectionReason?.trim() || undefined,
           pickupAddress: cleanAddress,
+          city: cleanCity,
           pickupPincode: cleanPincode,
+          productCategories: cleanCategories || [],
+          productDescription: cleanProductDesc || '',
+          shopLogo: cleanShopLogo,
+          shopLogoLabel: cleanShopLogoLabel,
           payoutAccount: cleanPayoutAccount,
           commissionPercent: payload.commissionPercent ?? null,
           totalPaidOut: payload.totalPaidOut ?? 0,
@@ -1273,6 +1420,7 @@ export function saveSellerProfileLocal(payload: {
           payoutHistory: payload.payoutHistory ?? [],
           status: payload.status ? normalizeSellerStatus(payload.status) : 'pending',
           created_at: payload.created_at || nowIso,
+          updatedAt: payload.updatedAt || nowIso,
         };
 
   if (existingIdx !== -1) {
@@ -2442,32 +2590,55 @@ export function clearRecentlyViewedLocal(): void {
   writeJSON(KEYS.recentlyViewed, []);
 }
 
-export function getRecentSearchesLocal(): string[] {
-  const raw = readJSON<string[]>(KEYS.recentSearches, []);
-  return Array.isArray(raw) ? raw.filter((s) => typeof s === 'string' && s.trim().length > 0) : [];
+function getRecentSearchesStorageKey(userScope?: string): string {
+  const cleanScope = (userScope || '').trim();
+  return cleanScope ? `${KEYS.recentSearches}_${cleanScope}` : KEYS.recentSearches;
 }
 
-export function addRecentSearchLocal(term: string): string[] {
-  const clean = (term || '').trim();
-  if (clean.length < 2) return getRecentSearchesLocal();
-  const existing = getRecentSearchesLocal().filter(
+export function getRecentSearchesLocal(userScope?: string): string[] {
+  const raw = readJSON<string[]>(getRecentSearchesStorageKey(userScope), []);
+  return Array.isArray(raw)
+    ? raw.filter((s) => typeof s === 'string' && s.trim().length > 0).slice(0, 10)
+    : [];
+}
+
+export function saveRecentSearchesLocal(terms: string[], userScope?: string): string[] {
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const rawTerm of terms) {
+    const clean = (rawTerm || '').trim().slice(0, 80);
+    if (clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(clean);
+    if (cleaned.length >= 10) break;
+  }
+  writeJSON(getRecentSearchesStorageKey(userScope), cleaned);
+  return cleaned;
+}
+
+export function addRecentSearchLocal(term: string, userScope?: string): string[] {
+  const clean = (term || '').trim().slice(0, 80);
+  if (clean.length < 2) return getRecentSearchesLocal(userScope);
+  const existing = getRecentSearchesLocal(userScope).filter(
     (s) => s.toLowerCase() !== clean.toLowerCase()
   );
-  const next = [clean, ...existing].slice(0, 8);
-  writeJSON(KEYS.recentSearches, next);
+  const next = [clean, ...existing].slice(0, 10);
+  writeJSON(getRecentSearchesStorageKey(userScope), next);
   return next;
 }
 
-export function removeRecentSearchLocal(term: string): string[] {
-  const next = getRecentSearchesLocal().filter(
+export function removeRecentSearchLocal(term: string, userScope?: string): string[] {
+  const next = getRecentSearchesLocal(userScope).filter(
     (s) => s.toLowerCase() !== (term || '').trim().toLowerCase()
   );
-  writeJSON(KEYS.recentSearches, next);
+  writeJSON(getRecentSearchesStorageKey(userScope), next);
   return next;
 }
 
-export function clearRecentSearchesLocal(): void {
-  writeJSON(KEYS.recentSearches, []);
+export function clearRecentSearchesLocal(userScope?: string): void {
+  writeJSON(getRecentSearchesStorageKey(userScope), []);
 }
 
 export function getSavedForLaterLocal(): CartEntry[] {
@@ -2509,6 +2680,7 @@ export function getStoreSettingsLocal(): StoreSettings {
       stored?.defaultSellerCommissionPercent,
       DEFAULT_SELLER_COMMISSION_PERCENT
     ),
+    categoryCommissions: sanitizeCategoryCommissions(stored?.categoryCommissions),
     updatedAt: stored?.updatedAt,
   };
 }

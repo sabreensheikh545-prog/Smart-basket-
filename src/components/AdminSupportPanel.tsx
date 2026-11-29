@@ -36,6 +36,7 @@ export const AdminSupportPanel: React.FC<Props> = ({
 }) => {
   const [section, setSection] = useState<'chat' | 'tickets' | 'qa'>('chat');
   const [statusFilter, setStatusFilter] = useState<'All' | SupportTicketStatus>('All');
+  const [ticketQuery, setTicketQuery] = useState('');
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [qaReplyDrafts, setQaReplyDrafts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string>('');
@@ -90,9 +91,21 @@ export const AdminSupportPanel: React.FC<Props> = ({
   );
 
   const filteredTickets = useMemo(() => {
-    if (statusFilter === 'All') return tickets;
-    return tickets.filter((t) => t.status === statusFilter);
-  }, [tickets, statusFilter]);
+    const q = ticketQuery.trim().toLowerCase();
+    return tickets.filter((t) => {
+      if (statusFilter !== 'All' && t.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        t.ticketNumber.toLowerCase().includes(q) ||
+        t.customerName.toLowerCase().includes(q) ||
+        t.customerEmail.toLowerCase().includes(q) ||
+        t.customerPhone.toLowerCase().includes(q) ||
+        t.subject.toLowerCase().includes(q) ||
+        t.category.toLowerCase().includes(q) ||
+        (t.orderId ? String(t.orderId).includes(q) : false)
+      );
+    });
+  }, [tickets, statusFilter, ticketQuery]);
 
   const handleSendChatReply = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,6 +140,7 @@ export const AdminSupportPanel: React.FC<Props> = ({
       ticket,
       status: nextStatus,
       adminReply: reply,
+      repliedBy: adminName || 'Smart Basket Master Admin',
     });
     setBusyId('');
     if (res.success && res.ticket) {
@@ -378,22 +392,40 @@ export const AdminSupportPanel: React.FC<Props> = ({
         )
       ) : section === 'tickets' ? (
         <div className="space-y-4">
-          {/* Filter Bar */}
-          <div className="flex flex-wrap items-center gap-2">
-            {(['All', 'Open', 'In Progress', 'Resolved'] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setStatusFilter(st)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
-                  statusFilter === st
-                    ? 'bg-[#2874F0] text-white border-[#2874F0]'
-                    : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
-                }`}
-              >
-                {st}
-              </button>
-            ))}
+          {/* Filter & Search Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              {(['All', 'Open', 'In Progress', 'Resolved'] as const).map((st) => {
+                const count =
+                  st === 'All'
+                    ? tickets.length
+                    : tickets.filter((t) => t.status === st).length;
+                return (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition tabular-nums ${
+                      statusFilter === st
+                        ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                        : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    {st} ({count})
+                  </button>
+                );
+              })}
+            </div>
+            <div className="relative w-full sm:w-64">
+              <i className="fa-solid fa-magnifying-glass text-slate-400 text-xs absolute left-3 top-3"></i>
+              <input
+                type="text"
+                value={ticketQuery}
+                onChange={(e) => setTicketQuery(e.target.value)}
+                placeholder="Search SB-TKT-..., Order #, customer..."
+                className="w-full h-9 pl-8 pr-3 rounded-lg bg-white border border-slate-200 text-xs text-slate-900 focus:border-[#2874F0] focus:outline-none"
+              />
+            </div>
           </div>
 
           {filteredTickets.length === 0 ? (
@@ -401,7 +433,7 @@ export const AdminSupportPanel: React.FC<Props> = ({
               <i className="fa-solid fa-headset text-3xl text-slate-300"></i>
               <p className="text-sm font-bold text-slate-700">No support tickets found</p>
               <p className="text-xs text-slate-500">
-                Customer tickets submitted from the Account Help Center appear here in real time.
+                Customer complaints submitted from the Help Center (SB-TKT-XXXXXX) appear here in real time.
               </p>
             </div>
           ) : (
@@ -458,6 +490,17 @@ export const AdminSupportPanel: React.FC<Props> = ({
                       {tkt.message}
                     </p>
 
+                    {(tkt.repliedBy || tkt.resolvedAt) && (
+                      <p className="text-[11px] text-slate-500">
+                        {tkt.repliedBy ? `Last updated by ${tkt.repliedBy}` : 'Updated'}
+                        {tkt.resolvedAt
+                          ? ` · Resolved ${new Date(tkt.resolvedAt).toLocaleString('en-IN')}`
+                          : tkt.repliedAt
+                          ? ` · ${new Date(tkt.repliedAt).toLocaleString('en-IN')}`
+                          : ''}
+                      </p>
+                    )}
+
                     <div className="space-y-2">
                       <label className="block text-[11px] font-bold text-slate-600">
                         Admin Resolution Note / Reply to Customer
@@ -468,10 +511,20 @@ export const AdminSupportPanel: React.FC<Props> = ({
                         onChange={(e) =>
                           setReplyDrafts((prev) => ({ ...prev, [key]: e.target.value }))
                         }
-                        placeholder="Write resolution update for the customer..."
+                        placeholder="Write resolution update for the customer (sent with in-app notification)..."
                         className="w-full p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:bg-white focus:border-[#2874F0] focus:outline-none"
                       />
                       <div className="flex flex-wrap items-center justify-end gap-2">
+                        {tkt.status === 'Resolved' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleUpdateTicket(tkt, 'Open')}
+                            className="px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold disabled:opacity-50 transition"
+                          >
+                            Reopen
+                          </button>
+                        )}
                         {tkt.status !== 'In Progress' && (
                           <button
                             type="button"

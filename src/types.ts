@@ -3,6 +3,17 @@ export interface Category {
   docId?: string;
   name: string;
   image: string;
+  parentCategoryId?: number | null;
+  isActive?: boolean;
+}
+
+export type ProductApprovalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ProductModerationEntry {
+  status: ProductApprovalStatus;
+  reason?: string;
+  actor: string;
+  timestamp: string;
 }
 
 export interface ProductVariantGroup {
@@ -29,8 +40,55 @@ export interface Product {
   sellerId?: string;
   sellerEmail?: string;
   sellerName?: string;
+  brand?: string;
+  sku?: string;
+  subcategory?: string;
+  orderCount?: number;
+  serviceablePincodes?: string[];
+  warranty?: string;
+  returnPolicy?: string;
+  isFeatured?: boolean;
+  isVisible?: boolean;
   warehouseStock?: Record<string, number>;
   primaryWarehouseId?: string;
+  approvalStatus?: ProductApprovalStatus;
+  moderationReason?: string;
+  moderatedAt?: string;
+  moderatedBy?: string;
+  moderationHistory?: ProductModerationEntry[];
+}
+
+export interface BrandItem {
+  id: string;
+  docId?: string;
+  name: string;
+  slug: string;
+  active: boolean;
+  created_at: string;
+  updatedAt?: string;
+}
+
+export function getEffectiveProductApprovalStatus(
+  product?: Pick<Product, 'approvalStatus'> | null
+): ProductApprovalStatus {
+  const raw = typeof product?.approvalStatus === 'string'
+    ? product.approvalStatus.trim().toLowerCase()
+    : '';
+  if (!raw) return 'approved';
+  if (raw === 'pending' || raw === 'rejected') {
+    return raw;
+  }
+  return 'approved';
+}
+
+export function isProductStorefrontVisible(
+  product?: Pick<Product, 'approvalStatus' | 'isVisible'> | null
+): boolean {
+  return getEffectiveProductApprovalStatus(product) === 'approved' && product?.isVisible !== false;
+}
+
+export function isCategoryActive(category?: Pick<Category, 'isActive'> | null): boolean {
+  return category?.isActive !== false;
 }
 
 export interface WarehouseHub {
@@ -129,26 +187,43 @@ export function formatVariantSpecString(variants?: ProductVariantGroup[]): strin
   return variants.map((v) => `${v.label}: ${v.options.join(', ')}`).join('\n');
 }
 
-export type CatalogSortOption = 'relevance' | 'price_asc' | 'price_desc' | 'top_rated';
+export type CatalogSortOption =
+  | 'relevance'
+  | 'popularity'
+  | 'price_asc'
+  | 'price_desc'
+  | 'top_rated'
+  | 'newest'
+  | 'best_discount';
 
 export type PriceRangeBucket = 'under_500' | '500_2000' | 'above_2000';
 
 export interface CatalogFilterState {
   priceRanges: PriceRangeBucket[];
   categoryIds: number[];
+  discoveryCategories?: string[];
+  subcategories?: string[];
+  brands?: string[];
   inStockOnly: boolean;
   minPrice?: number;
   maxPrice?: number;
   minRating?: number;
+  minDiscount?: number;
+  deliveryPincode?: string;
 }
 
 export const EMPTY_CATALOG_FILTERS: CatalogFilterState = {
   priceRanges: [],
   categoryIds: [],
+  discoveryCategories: [],
+  subcategories: [],
+  brands: [],
   inStockOnly: false,
   minPrice: undefined,
   maxPrice: undefined,
   minRating: 0,
+  minDiscount: 0,
+  deliveryPincode: '',
 };
 
 export interface PincodeDeliveryEstimate {
@@ -219,6 +294,15 @@ export function getProductGalleryImages(product: Product, fallbackPool: string[]
   return unique.length > 0 ? unique : [product.image];
 }
 
+export type UserAccountStatus = 'active' | 'blocked' | 'suspended';
+
+export interface UserStatusHistoryEntry {
+  status: UserAccountStatus;
+  reason: string;
+  actor: string;
+  timestamp: string;
+}
+
 export interface User {
   id: number;
   uid?: string;
@@ -228,7 +312,13 @@ export interface User {
   phoneNumber?: string;
   email: string;
   address: string;
-  status: 'active' | 'blocked';
+  status: UserAccountStatus;
+  suspensionReason?: string;
+  suspendedAt?: string;
+  suspendedBy?: string;
+  reactivatedAt?: string;
+  reactivationReason?: string;
+  statusHistory?: UserStatusHistoryEntry[];
   created_at: string;
   role?: 'customer' | 'seller' | 'admin' | 'rider' | 'delivery';
   isSeller?: boolean;
@@ -247,6 +337,16 @@ export interface User {
   referralCount?: number;
   referralCoinsEarned?: number;
   recentlyViewedIds?: number[];
+  recentSearches?: string[];
+  termsAcceptedAt?: string;
+  deletionRequested?: boolean;
+  deletionRequestedAt?: string;
+  deletionReason?: string;
+  deletionStatus?: 'none' | 'requested' | 'processed';
+}
+
+export function isUserAccountSuspended(user?: Pick<User, 'status'> | null): boolean {
+  return user?.status === 'blocked' || user?.status === 'suspended';
 }
 
 export type RiderKycStatus = 'pending_kyc' | 'approved' | 'rejected';
@@ -300,6 +400,7 @@ export interface SavedAddress {
   name: string;
   phone: string;
   houseStreet: string;
+  landmark?: string;
   area?: string;
   city: string;
   state?: string;
@@ -410,6 +511,7 @@ export interface StoreSettings {
   gstin: string;
   businessAddress: string;
   defaultSellerCommissionPercent?: number;
+  categoryCommissions?: Record<string, number>;
   updatedAt?: string;
 }
 
@@ -422,6 +524,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   gstin: '',
   businessAddress: 'JJ Colony, Bawana, New Delhi - 110039, India',
   defaultSellerCommissionPercent: DEFAULT_SELLER_COMMISSION_PERCENT,
+  categoryCommissions: {},
 };
 
 export interface SecuritySettings {
@@ -450,10 +553,17 @@ export type AdminAuditAction =
   | 'seller_rejected'
   | 'seller_suspended'
   | 'seller_reactivated'
+  | 'product_approved'
+  | 'product_rejected'
+  | 'category_updated'
+  | 'user_suspended'
+  | 'user_reactivated'
   | 'payout_approved'
   | 'payout_rejected'
   | 'order_cancelled'
   | 'order_refunded'
+  | 'dispute_investigated'
+  | 'commission_updated'
   | 'store_settings_updated'
   | 'promo_code_created'
   | 'promo_code_updated'
@@ -461,7 +571,15 @@ export type AdminAuditAction =
   | 'admin_role_updated'
   | 'security_updated'
   | 'banner_updated'
-  | 'broadcast_sent';
+  | 'broadcast_sent'
+  | 'delivery_booked'
+  | 'delivery_failed_logged'
+  | 'delivery_reattempt_arranged'
+  | 'logistics_provider_updated'
+  | 'support_ticket_updated'
+  | 'product_featured_updated'
+  | 'product_visibility_updated'
+  | 'brand_updated';
 
 export interface AdminAuditLog {
   id: string;
@@ -598,17 +716,29 @@ export function calculateOrderSmartCoinsReward(orderTotal: number): number {
   return Math.min(250, Math.max(5, Math.floor(clean * 0.02)));
 }
 
+export type AdminRole = 'super_admin' | 'admin';
+
 export interface AdminRecord {
   uid: string;
   docId?: string;
   email: string;
   name?: string;
-  role: 'admin';
+  role: AdminRole;
   permissionRole?: AdminPermissionRole;
   active: boolean;
   addedBy?: string;
   created_at: string;
   updatedAt?: string;
+}
+
+export function isSuperAdminRecord(
+  rec?: Pick<AdminRecord, 'role' | 'email' | 'active'> | null,
+  masterEmail = 'sabreensheikh545@gmail.com'
+): boolean {
+  if (!rec) return false;
+  const cleanEmail = (rec.email || '').trim().toLowerCase();
+  if (cleanEmail && cleanEmail === masterEmail.trim().toLowerCase()) return true;
+  return rec.active !== false && rec.role === 'super_admin';
 }
 
 export type PaymentStatus = 'PAID' | 'PENDING' | 'COD' | 'FAILED' | 'REFUNDED';
@@ -670,6 +800,10 @@ export interface PromoCode {
   discountValue: number;
   maxDiscount?: number;
   minOrderValue: number;
+  categoryIds?: number[]; // empty/undefined = valid across all categories
+  expiresAt?: string; // ISO timestamp (end-of-day or exact expiry)
+  maxUsesPerUser?: number; // per-customer redemption limit
+  usageByUser?: Record<string, number>; // uid -> redemption count
   description?: string;
   active: boolean;
   usedCount?: number;
@@ -709,6 +843,9 @@ export interface ProductQuestion {
   created_at: string;
 }
 
+export const SMART_BASKET_SUPPORT_PHONE = '+91 8383892635';
+export const SMART_BASKET_SUPPORT_PHONE_RAW = '918383892635';
+
 export const SUPPORT_TICKET_CATEGORIES = [
   'Delivery Delay',
   'Damaged / Wrong Item',
@@ -736,13 +873,62 @@ export interface SupportTicket {
   message: string;
   status: SupportTicketStatus;
   adminReply?: string;
+  repliedBy?: string;
+  repliedAt?: string;
   resolvedAt?: string;
   created_at: string;
   updatedAt?: string;
 }
 
+export function isPromoExpired(
+  promo?: Pick<PromoCode, 'expiresAt'> | null,
+  nowMs: number = Date.now()
+): boolean {
+  if (!promo?.expiresAt) return false;
+  const raw = promo.expiresAt.trim();
+  if (!raw) return false;
+  // Treat YYYY-MM-DD dates as valid through the end of that day (23:59:59.999 local)
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+    ? new Date(`${raw}T23:59:59.999`)
+    : new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return false;
+  return parsed.getTime() < nowMs;
+}
+
+export function sanitizePromoUsageKey(uid?: string | null): string {
+  return (uid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+export function getPromoUserUsageCount(
+  promo?: Pick<PromoCode, 'code' | 'usageByUser'> | null,
+  userId?: string | null,
+  userOrders?: Order[]
+): number {
+  if (!promo) return 0;
+  const cleanUid = (userId || '').trim();
+  const safeKey = sanitizePromoUsageKey(cleanUid);
+  const mapCount =
+    cleanUid && promo.usageByUser
+      ? Math.max(
+          0,
+          Math.floor(Number(promo.usageByUser[cleanUid] ?? promo.usageByUser[safeKey] ?? 0))
+        )
+      : 0;
+  const cleanCode = (promo.code || '').trim().toUpperCase();
+  const orderCount =
+    cleanCode && Array.isArray(userOrders)
+      ? userOrders.filter((ord) => {
+          const st = normalizeOrderStatus(ord.status);
+          if (st === 'Cancelled' || st === 'Refunded') return false;
+          if (ord.paymentStatus === 'FAILED') return false;
+          return (ord.couponCode || '').trim().toUpperCase() === cleanCode;
+        }).length
+      : 0;
+  return Math.max(mapCount, orderCount);
+}
+
 export function calculatePromoDiscount(subtotal: number, promo?: PromoCode | null): number {
-  if (!promo || !promo.active) return 0;
+  if (!promo || !promo.active || isPromoExpired(promo)) return 0;
   const cleanSubtotal = Math.max(0, Number(subtotal) || 0);
   if (cleanSubtotal <= 0 || cleanSubtotal < Number(promo.minOrderValue || 0)) return 0;
   if (promo.discountType === 'percent') {
@@ -755,9 +941,297 @@ export function calculatePromoDiscount(subtotal: number, promo?: PromoCode | nul
   return Math.min(cleanSubtotal, Math.round(flat));
 }
 
-export function formatSavedAddressLine(addr: Pick<SavedAddress, 'houseStreet' | 'area' | 'city' | 'state' | 'pincode'>): string {
-  const parts = [addr.houseStreet, addr.area, addr.city, addr.state].filter(Boolean);
+export interface PromoEligibilityResult {
+  eligible: boolean;
+  discount: number;
+  eligibleSubtotal: number;
+  userUsedCount: number;
+  reason?: string;
+}
+
+export function evaluatePromoForCart(params: {
+  promo?: PromoCode | null;
+  cartEntries: CartEntry[];
+  subtotal?: number;
+  categories?: Category[];
+  userId?: string | null;
+  userOrders?: Order[];
+}): PromoEligibilityResult {
+  const { promo, cartEntries, categories = [], userId, userOrders } = params;
+  if (!promo || !promo.active) {
+    return {
+      eligible: false,
+      discount: 0,
+      eligibleSubtotal: 0,
+      userUsedCount: 0,
+      reason: 'This promo code is currently inactive.',
+    };
+  }
+
+  if (isPromoExpired(promo)) {
+    return {
+      eligible: false,
+      discount: 0,
+      eligibleSubtotal: 0,
+      userUsedCount: 0,
+      reason: `Promo code ${promo.code} has expired.`,
+    };
+  }
+
+  const userUsedCount = getPromoUserUsageCount(promo, userId, userOrders);
+  const maxPerUser =
+    typeof promo.maxUsesPerUser === 'number' && promo.maxUsesPerUser > 0
+      ? Math.floor(promo.maxUsesPerUser)
+      : 0;
+  if (maxPerUser > 0 && userUsedCount >= maxPerUser) {
+    return {
+      eligible: false,
+      discount: 0,
+      eligibleSubtotal: 0,
+      userUsedCount,
+      reason: `You have already reached the per-user limit (${maxPerUser} use${
+        maxPerUser === 1 ? '' : 's'
+      }) for ${promo.code}.`,
+    };
+  }
+
+  const restrictedCatIds = Array.isArray(promo.categoryIds)
+    ? promo.categoryIds.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)
+    : [];
+
+  let eligibleSubtotal = 0;
+  if (restrictedCatIds.length > 0) {
+    const allowedSet = new Set<number>(restrictedCatIds);
+    // Include child subcategories of any allowed parent category
+    categories.forEach((cat) => {
+      if (cat.parentCategoryId && allowedSet.has(cat.parentCategoryId)) {
+        allowedSet.add(cat.id);
+      }
+    });
+    eligibleSubtotal = cartEntries.reduce((sum, entry) => {
+      const catId = Number(entry.product.cat_id || 0);
+      if (allowedSet.has(catId)) {
+        return sum + Math.max(0, Number(entry.product.price) || 0) * Math.max(1, Number(entry.quantity) || 1);
+      }
+      return sum;
+    }, 0);
+
+    if (eligibleSubtotal <= 0) {
+      const catNames = restrictedCatIds
+        .map((id) => categories.find((c) => c.id === id)?.name)
+        .filter((name): name is string => Boolean(name));
+      return {
+        eligible: false,
+        discount: 0,
+        eligibleSubtotal: 0,
+        userUsedCount,
+        reason:
+          catNames.length > 0
+            ? `${promo.code} applies only to: ${catNames.join(', ')}.`
+            : `${promo.code} does not apply to the items in your cart.`,
+      };
+    }
+  } else {
+    eligibleSubtotal =
+      params.subtotal !== undefined
+        ? Math.max(0, Number(params.subtotal) || 0)
+        : cartEntries.reduce(
+            (sum, entry) =>
+              sum + Math.max(0, Number(entry.product.price) || 0) * Math.max(1, Number(entry.quantity) || 1),
+            0
+          );
+  }
+
+  const minOrder = Math.max(0, Number(promo.minOrderValue || 0));
+  if (eligibleSubtotal < minOrder) {
+    return {
+      eligible: false,
+      discount: 0,
+      eligibleSubtotal,
+      userUsedCount,
+      reason:
+        restrictedCatIds.length > 0
+          ? `Add ${formatINR(minOrder - eligibleSubtotal)} more in eligible category items (min ${formatINR(minOrder)}) for ${promo.code}.`
+          : `Minimum order value of ${formatINR(minOrder)} required for ${promo.code}.`,
+    };
+  }
+
+  const discount = calculatePromoDiscount(eligibleSubtotal, promo);
+  if (discount <= 0) {
+    return {
+      eligible: false,
+      discount: 0,
+      eligibleSubtotal,
+      userUsedCount,
+      reason: `${promo.code} is not applicable to this cart.`,
+    };
+  }
+
+  return {
+    eligible: true,
+    discount,
+    eligibleSubtotal,
+    userUsedCount,
+  };
+}
+
+export function formatSavedAddressLine(
+  addr: Pick<SavedAddress, 'houseStreet' | 'landmark' | 'area' | 'city' | 'state' | 'pincode'>
+): string {
+  const landmarkPart = addr.landmark?.trim() ? `Near ${addr.landmark.trim()}` : '';
+  const parts = [addr.houseStreet, landmarkPart, addr.area, addr.city, addr.state].filter(Boolean);
   return `${parts.join(', ')}${addr.pincode ? ` - ${addr.pincode}` : ''}`;
+}
+
+export const SMART_BASKET_SERVICEABLE_PINCODES: Record<
+  string,
+  { zoneLabel: string; estimatedDelivery: string }
+> = {
+  '110039': { zoneLabel: 'Bawana Main Hub (Express Zone)', estimatedDelivery: 'Same-Day / Next-Day Delivery' },
+  '110040': { zoneLabel: 'Narela & Bawana Industrial Area', estimatedDelivery: '1–2 Business Days' },
+  '110042': { zoneLabel: 'Samaypur Badli / Libaspur', estimatedDelivery: '1–2 Business Days' },
+  '110036': { zoneLabel: 'Alipur & Bakhtawarpur', estimatedDelivery: '1–2 Business Days' },
+  '110081': { zoneLabel: 'Kanjhawala & Karala', estimatedDelivery: '1–2 Business Days' },
+  '110082': { zoneLabel: 'Khera Kalan & Shahbad Dairy', estimatedDelivery: '1–2 Business Days' },
+  '110084': { zoneLabel: 'Burari & Sant Nagar', estimatedDelivery: '1–2 Business Days' },
+  '110085': { zoneLabel: 'Rohini Sectors 1–18', estimatedDelivery: '1–2 Business Days' },
+  '110086': { zoneLabel: 'Sultanpuri & Mangolpuri', estimatedDelivery: '1–2 Business Days' },
+  '110088': { zoneLabel: 'Shalimar Bagh', estimatedDelivery: '1–2 Business Days' },
+  '110089': { zoneLabel: 'Rohini Sectors 16–24', estimatedDelivery: '1–2 Business Days' },
+  '110033': { zoneLabel: 'Jahangirpuri & Azadpur', estimatedDelivery: '1–2 Business Days' },
+  '110034': { zoneLabel: 'Pitampura & Shakurpur', estimatedDelivery: '1–2 Business Days' },
+  '110052': { zoneLabel: 'Ashok Vihar', estimatedDelivery: '1–2 Business Days' },
+  '110009': { zoneLabel: 'Model Town & GTB Nagar', estimatedDelivery: '1–2 Business Days' },
+};
+
+export interface PincodeServiceabilityResult {
+  pincode: string;
+  validFormat: boolean;
+  serviceable: boolean;
+  blocked: boolean;
+  zoneLabel?: string;
+  estimatedDelivery?: string;
+  warning?: string;
+}
+
+export function checkPincodeServiceability(
+  rawPincode: string,
+  options?: {
+    extraServiceablePincodes?: string[];
+    blockedPincodes?: string[];
+  }
+): PincodeServiceabilityResult {
+  const pincode = String(rawPincode || '').replace(/\D/g, '').slice(0, 6);
+  const validFormat = /^[1-9][0-9]{5}$/.test(pincode);
+  if (!validFormat) {
+    return {
+      pincode,
+      validFormat: false,
+      serviceable: false,
+      blocked: false,
+      warning: pincode.length === 6 ? 'Enter a valid 6-digit Indian PIN code.' : undefined,
+    };
+  }
+
+  const blockedSet = new Set(
+    (options?.blockedPincodes || []).map((p) => String(p || '').replace(/\D/g, '').slice(0, 6))
+  );
+  if (blockedSet.has(pincode)) {
+    return {
+      pincode,
+      validFormat: true,
+      serviceable: false,
+      blocked: true,
+      warning: `Delivery is currently suspended for PIN code ${pincode}. Please choose an alternate delivery address.`,
+    };
+  }
+
+  const builtIn = SMART_BASKET_SERVICEABLE_PINCODES[pincode];
+  if (builtIn) {
+    return {
+      pincode,
+      validFormat: true,
+      serviceable: true,
+      blocked: false,
+      zoneLabel: builtIn.zoneLabel,
+      estimatedDelivery: builtIn.estimatedDelivery,
+    };
+  }
+
+  const extraSet = new Set(
+    (options?.extraServiceablePincodes || []).map((p) => String(p || '').replace(/\D/g, '').slice(0, 6))
+  );
+  if (extraSet.has(pincode)) {
+    return {
+      pincode,
+      validFormat: true,
+      serviceable: true,
+      blocked: false,
+      zoneLabel: 'Smart Basket Partner Hub Zone',
+      estimatedDelivery: '1–3 Business Days',
+    };
+  }
+
+  return {
+    pincode,
+    validFormat: true,
+    serviceable: false,
+    blocked: false,
+    warning: `PIN code ${pincode} is currently outside Smart Basket's serviceable delivery zones (Bawana 110039 & North-West Delhi). You can still save this address, but delivery is unavailable here right now.`,
+  };
+}
+
+export interface ProfileCompletionSummary {
+  percent: number;
+  completedCount: number;
+  totalCount: number;
+  missingItems: string[];
+}
+
+export function calculateProfileCompletion(
+  user: User | null | undefined,
+  savedAddresses: SavedAddress[] = []
+): ProfileCompletionSummary {
+  if (!user) {
+    return {
+      percent: 0,
+      completedCount: 0,
+      totalCount: 5,
+      missingItems: ['Full Name', 'Mobile Number', 'Email Address', 'Saved Address', 'Default Delivery PIN'],
+    };
+  }
+
+  const checks: { ok: boolean; label: string }[] = [
+    {
+      ok: Boolean(user.name && user.name.trim().length >= 2 && user.name.trim() !== 'Customer' && user.name.trim() !== 'Smart Basket Customer'),
+      label: 'Full Name',
+    },
+    {
+      ok: /^[6-9][0-9]{9}$/.test(String(user.phone || '').replace(/\D/g, '').slice(-10)),
+      label: '10-digit Mobile Number',
+    },
+    {
+      ok: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(user.email || '').trim()),
+      label: 'Email Address',
+    },
+    {
+      ok: savedAddresses.length > 0 || Boolean(user.address && user.address.trim().length >= 8),
+      label: 'Delivery Address',
+    },
+    {
+      ok:
+        savedAddresses.some((a) => a.isDefault && /^[1-9][0-9]{5}$/.test(a.pincode)) ||
+        /\b[1-9][0-9]{5}\b/.test(String(user.address || '')),
+      label: 'Verified Default PIN Code',
+    },
+  ];
+
+  const completedCount = checks.filter((c) => c.ok).length;
+  const totalCount = checks.length;
+  const percent = Math.round((completedCount / totalCount) * 100);
+  const missingItems = checks.filter((c) => !c.ok).map((c) => c.label);
+
+  return { percent, completedCount, totalCount, missingItems };
 }
 
 export const SELLER_PLATFORM_COMMISSION_RATE = DEFAULT_SELLER_COMMISSION_PERCENT / 100;
@@ -766,6 +1240,20 @@ export function sanitizeCommissionPercent(raw: unknown, fallback = DEFAULT_SELLE
   const num = Number(raw);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(50, Math.max(0, Math.round(num * 100) / 100));
+}
+
+export function sanitizeCategoryCommissions(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, number> = {};
+  Object.entries(raw as Record<string, unknown>).forEach(([key, val]) => {
+    const cleanKey = String(key || '').trim();
+    if (!cleanKey || cleanKey.length > 80) return;
+    if (val === null || val === undefined || val === '') return;
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < 0 || num > 50) return;
+    result[cleanKey] = Math.round(num * 100) / 100;
+  });
+  return result;
 }
 
 export function resolveSellerCommissionPercent(
@@ -787,6 +1275,67 @@ export function resolveSellerCommissionPercent(
   return {
     percent: sanitizeCommissionPercent(globalCommissionPercent, DEFAULT_SELLER_COMMISSION_PERCENT),
     isCustom: false,
+  };
+}
+
+export function resolveItemCommissionPercent(params: {
+  categoryId?: number | string | null;
+  categoryName?: string | null;
+  seller?: Pick<SellerProfile, 'commissionPercent'> | null;
+  globalCommissionPercent?: number;
+  categoryCommissions?: Record<string, number> | null;
+}): { percent: number; source: 'seller' | 'category' | 'global'; categoryLabel?: string } {
+  const sellerResolved = resolveSellerCommissionPercent(
+    params.seller,
+    params.globalCommissionPercent ?? DEFAULT_SELLER_COMMISSION_PERCENT
+  );
+  if (sellerResolved.isCustom) {
+    return {
+      percent: sellerResolved.percent,
+      source: 'seller',
+      categoryLabel: params.categoryName || undefined,
+    };
+  }
+
+  const catMap = params.categoryCommissions || {};
+  const catIdKey =
+    params.categoryId !== undefined && params.categoryId !== null
+      ? String(params.categoryId).trim()
+      : '';
+  const catNameKey = (params.categoryName || '').trim();
+
+  if (catIdKey && typeof catMap[catIdKey] === 'number' && Number.isFinite(catMap[catIdKey])) {
+    return {
+      percent: sanitizeCommissionPercent(catMap[catIdKey], sellerResolved.percent),
+      source: 'category',
+      categoryLabel: catNameKey || `Category #${catIdKey}`,
+    };
+  }
+  if (catNameKey) {
+    if (typeof catMap[catNameKey] === 'number' && Number.isFinite(catMap[catNameKey])) {
+      return {
+        percent: sanitizeCommissionPercent(catMap[catNameKey], sellerResolved.percent),
+        source: 'category',
+        categoryLabel: catNameKey,
+      };
+    }
+    const lowerTarget = catNameKey.toLowerCase();
+    const matchedEntry = Object.entries(catMap).find(
+      ([k, v]) => k.trim().toLowerCase() === lowerTarget && typeof v === 'number' && Number.isFinite(v)
+    );
+    if (matchedEntry) {
+      return {
+        percent: sanitizeCommissionPercent(matchedEntry[1], sellerResolved.percent),
+        source: 'category',
+        categoryLabel: catNameKey,
+      };
+    }
+  }
+
+  return {
+    percent: sellerResolved.percent,
+    source: 'global',
+    categoryLabel: catNameKey || undefined,
   };
 }
 
@@ -829,16 +1378,24 @@ export interface SellerProfile {
   id: string;
   uid?: string;
   docId?: string;
+  applicationId?: string;
   email: string;
+  businessEmail?: string;
   storeName: string;
   ownerName: string;
   phone: string;
+  whatsappNumber?: string;
   gstOrPan?: string;
   idProofPhoto?: string;
   idProofLabel?: string;
   rejectionReason?: string;
   pickupAddress: string;
+  city?: string;
   pickupPincode?: string;
+  productCategories?: string[];
+  productDescription?: string;
+  shopLogo?: string;
+  shopLogoLabel?: string;
   payoutAccount?: string;
   commissionPercent?: number | null;
   totalPaidOut?: number;
@@ -849,6 +1406,24 @@ export interface SellerProfile {
   payoutHistory?: SellerPayoutRecord[];
   status: SellerStatus | 'blocked' | 'active';
   created_at: string;
+  updatedAt?: string;
+}
+
+const SELLER_APP_ID_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function generateSellerApplicationId(): string {
+  let suffix = '';
+  const randomBytes =
+    typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function'
+      ? crypto.getRandomValues(new Uint8Array(6))
+      : null;
+  for (let i = 0; i < 6; i++) {
+    const idx = randomBytes
+      ? randomBytes[i] % SELLER_APP_ID_CHARS.length
+      : Math.floor(Math.random() * SELLER_APP_ID_CHARS.length);
+    suffix += SELLER_APP_ID_CHARS[idx];
+  }
+  return `SB-APP-${suffix}`;
 }
 
 export function calculateSellerEarnings(
@@ -876,6 +1451,392 @@ export function calculateSellerEarnings(
     totalPaidOut,
     pendingPayout,
     withdrawableBalance,
+  };
+}
+
+export interface SellerOrderCommissionBreakdown {
+  sellingPrice: number;
+  commissionAmount: number;
+  effectiveCommissionPercent: number;
+  netEarnings: number;
+  rateSources: Array<'seller' | 'category' | 'global'>;
+  categoryNames: string[];
+}
+
+export function calculateSellerOrderCommission(
+  order: Pick<Order, 'items' | 'total_amount'>,
+  context: {
+    products?: Product[];
+    categories?: Category[];
+    seller?: Pick<SellerProfile, 'commissionPercent'> | null;
+    globalCommissionPercent?: number;
+    categoryCommissions?: Record<string, number> | null;
+  }
+): SellerOrderCommissionBreakdown {
+  const productById = new Map<number, Product>();
+  const productByDocId = new Map<string, Product>();
+  (context.products || []).forEach((p) => {
+    productById.set(p.id, p);
+    if (p.docId) productByDocId.set(p.docId, p);
+  });
+  const categoryNameById = new Map<number, string>();
+  (context.categories || []).forEach((c) => {
+    categoryNameById.set(c.id, c.name);
+  });
+
+  const items = Array.isArray(order.items) ? order.items : [];
+  if (items.length === 0) {
+    const gross = Math.max(0, Math.round(Number(order.total_amount || 0) * 100) / 100);
+    const resolved = resolveItemCommissionPercent({
+      seller: context.seller,
+      globalCommissionPercent: context.globalCommissionPercent,
+      categoryCommissions: context.categoryCommissions,
+    });
+    const fee = Math.round(gross * (resolved.percent / 100) * 100) / 100;
+    return {
+      sellingPrice: gross,
+      commissionAmount: fee,
+      effectiveCommissionPercent: resolved.percent,
+      netEarnings: Math.max(0, Math.round((gross - fee) * 100) / 100),
+      rateSources: [resolved.source],
+      categoryNames: [],
+    };
+  }
+
+  let grossSum = 0;
+  let commissionSum = 0;
+  const sourceSet = new Set<'seller' | 'category' | 'global'>();
+  const catNames = new Set<string>();
+
+  items.forEach((it) => {
+    const lineGross = Math.max(
+      0,
+      Math.round(Number(it.price || 0) * Math.max(1, Number(it.quantity || 1)) * 100) / 100
+    );
+    grossSum += lineGross;
+    const prod =
+      productById.get(it.product_id) ||
+      (it.product_doc_id ? productByDocId.get(it.product_doc_id) : undefined);
+    const catId = prod?.cat_id;
+    const catName = catId !== undefined ? categoryNameById.get(catId) : undefined;
+    if (catName) catNames.add(catName);
+
+    const resolved = resolveItemCommissionPercent({
+      categoryId: catId,
+      categoryName: catName,
+      seller: context.seller,
+      globalCommissionPercent: context.globalCommissionPercent,
+      categoryCommissions: context.categoryCommissions,
+    });
+    sourceSet.add(resolved.source);
+    commissionSum += lineGross * (resolved.percent / 100);
+  });
+
+  const sellingPrice = Math.round(grossSum * 100) / 100;
+  const commissionAmount = Math.round(commissionSum * 100) / 100;
+  const effectiveCommissionPercent =
+    sellingPrice > 0
+      ? Math.round((commissionAmount / sellingPrice) * 10000) / 100
+      : resolveSellerCommissionPercent(
+          context.seller,
+          context.globalCommissionPercent ?? DEFAULT_SELLER_COMMISSION_PERCENT
+        ).percent;
+  const netEarnings = Math.max(0, Math.round((sellingPrice - commissionAmount) * 100) / 100);
+
+  return {
+    sellingPrice,
+    commissionAmount,
+    effectiveCommissionPercent,
+    netEarnings,
+    rateSources: Array.from(sourceSet),
+    categoryNames: Array.from(catNames),
+  };
+}
+
+export interface SellerFinanceLedgerOrderRow {
+  orderKey: string;
+  orderId: number;
+  date: string;
+  customerName: string;
+  status: OrderStatus;
+  entryType: 'delivered_credit' | 'refund_adjustment' | 'in_progress';
+  itemsSummary: string;
+  categoriesSummary: string;
+  grossAmount: number;
+  commissionPercent: number;
+  commissionDeducted: number;
+  adjustmentDeducted: number;
+  netImpact: number;
+  note: string;
+}
+
+export interface SellerFinanceLedgerPayoutRow {
+  id: string;
+  date: string;
+  payoutAccount: string;
+  amount: number;
+  status: 'pending' | 'paid' | 'rejected';
+  utrNumber?: string;
+  rejectionReason?: string;
+}
+
+export interface SellerFinanceLedger {
+  totalSales: number;
+  totalOrderCount: number;
+  grossDeliveredEarnings: number;
+  deliveredOrderCount: number;
+  inProgressSales: number;
+  inProgressOrderCount: number;
+  platformCommissionDeducted: number;
+  effectiveCommissionPercent: number;
+  hasCustomSellerCommission: boolean;
+  usesCategoryCommissions: boolean;
+  refundCancellationAdjustments: number;
+  adjustmentOrderCount: number;
+  cancelledOrderCount: number;
+  refundedOrderCount: number;
+  netDeliveredEarnings: number;
+  completedSettlements: number;
+  pendingRequestedSettlement: number;
+  availableForSettlement: number;
+  pendingSettlementTotal: number;
+  orderRows: SellerFinanceLedgerOrderRow[];
+  payoutRows: SellerFinanceLedgerPayoutRow[];
+}
+
+export function calculateSellerFinanceLedger(params: {
+  orders: Order[];
+  products: Product[];
+  categories: Category[];
+  seller?: SellerProfile | null;
+  storeSettings?: StoreSettings | null;
+  payoutRequests?: PayoutRequest[];
+}): SellerFinanceLedger {
+  const globalCommissionPercent = sanitizeCommissionPercent(
+    params.storeSettings?.defaultSellerCommissionPercent,
+    DEFAULT_SELLER_COMMISSION_PERCENT
+  );
+  const categoryCommissions = sanitizeCategoryCommissions(
+    params.storeSettings?.categoryCommissions
+  );
+  const sellerCommMeta = resolveSellerCommissionPercent(params.seller, globalCommissionPercent);
+
+  const seenOrderKeys = new Set<string>();
+  const seenAdjustmentKeys = new Set<string>();
+
+  let totalSales = 0;
+  let totalOrderCount = 0;
+  let grossDeliveredEarnings = 0;
+  let deliveredOrderCount = 0;
+  let inProgressSales = 0;
+  let inProgressOrderCount = 0;
+  let platformCommissionDeducted = 0;
+  let refundCancellationAdjustments = 0;
+  let adjustmentOrderCount = 0;
+  let cancelledOrderCount = 0;
+  let refundedOrderCount = 0;
+  let usesCategoryCommissions = false;
+
+  const orderRows: SellerFinanceLedgerOrderRow[] = [];
+
+  params.orders.forEach((ord) => {
+    const orderKey = String(ord.docId || ord.id);
+    // Strict deduplication: prevents duplicate counting of any order or refund deduction
+    if (seenOrderKeys.has(orderKey)) return;
+    seenOrderKeys.add(orderKey);
+
+    const breakdown = calculateSellerOrderCommission(ord, {
+      products: params.products,
+      categories: params.categories,
+      seller: params.seller,
+      globalCommissionPercent,
+      categoryCommissions,
+    });
+    if (breakdown.rateSources.includes('category')) {
+      usesCategoryCommissions = true;
+    }
+
+    const normStatus = normalizeOrderStatus(ord.status);
+    const isRefundOrCancelled =
+      normStatus === 'Cancelled' ||
+      normStatus === 'Refunded' ||
+      normStatus === 'Return Approved' ||
+      ord.refundStatus === 'refunded';
+    const isDelivered = normStatus === 'Delivered' && !isRefundOrCancelled;
+
+    totalSales += breakdown.sellingPrice;
+    totalOrderCount += 1;
+
+    const itemsSummary = (ord.items || [])
+      .map((it) => `${it.product_name} x${it.quantity}`)
+      .join(' | ');
+    const categoriesSummary =
+      breakdown.categoryNames.length > 0 ? breakdown.categoryNames.join(', ') : 'General';
+
+    if (isDelivered) {
+      grossDeliveredEarnings += breakdown.sellingPrice;
+      deliveredOrderCount += 1;
+      platformCommissionDeducted += breakdown.commissionAmount;
+      orderRows.push({
+        orderKey,
+        orderId: ord.id,
+        date: ord.deliveredAt || ord.created_at,
+        customerName: ord.name || 'Customer',
+        status: normStatus,
+        entryType: 'delivered_credit',
+        itemsSummary,
+        categoriesSummary,
+        grossAmount: breakdown.sellingPrice,
+        commissionPercent: breakdown.effectiveCommissionPercent,
+        commissionDeducted: breakdown.commissionAmount,
+        adjustmentDeducted: 0,
+        netImpact: breakdown.netEarnings,
+        note: 'Delivered — eligible for settlement',
+      });
+    } else if (isRefundOrCancelled) {
+      // Idempotent guard: never deduct the same cancelled/refunded order twice
+      if (!seenAdjustmentKeys.has(orderKey)) {
+        seenAdjustmentKeys.add(orderKey);
+        refundCancellationAdjustments += breakdown.sellingPrice;
+        adjustmentOrderCount += 1;
+        if (normStatus === 'Cancelled') {
+          cancelledOrderCount += 1;
+        } else {
+          refundedOrderCount += 1;
+        }
+      }
+      orderRows.push({
+        orderKey,
+        orderId: ord.id,
+        date: ord.refundedAt || ord.cancelledAt || ord.returnApprovedAt || ord.created_at,
+        customerName: ord.name || 'Customer',
+        status: normStatus,
+        entryType: 'refund_adjustment',
+        itemsSummary,
+        categoriesSummary,
+        grossAmount: breakdown.sellingPrice,
+        commissionPercent: 0,
+        commissionDeducted: 0,
+        adjustmentDeducted: breakdown.sellingPrice,
+        netImpact: 0,
+        note:
+          normStatus === 'Cancelled'
+            ? ord.rejectedBySeller
+              ? `Rejected by Seller${ord.cancelReason ? `: ${ord.cancelReason}` : ''}`
+              : `Cancelled${ord.cancelReason ? `: ${ord.cancelReason}` : ''}`
+            : `Refund / Return Adjustment${ord.returnReason ? `: ${ord.returnReason}` : ''}`,
+      });
+    } else {
+      inProgressSales += breakdown.sellingPrice;
+      inProgressOrderCount += 1;
+      orderRows.push({
+        orderKey,
+        orderId: ord.id,
+        date: ord.created_at,
+        customerName: ord.name || 'Customer',
+        status: normStatus,
+        entryType: 'in_progress',
+        itemsSummary,
+        categoriesSummary,
+        grossAmount: breakdown.sellingPrice,
+        commissionPercent: breakdown.effectiveCommissionPercent,
+        commissionDeducted: 0,
+        adjustmentDeducted: 0,
+        netImpact: 0,
+        note: `${getOrderStatusLabel(normStatus)} — settles after delivery`,
+      });
+    }
+  });
+
+  // Deduplicate payout history records across live payout_requests + legacy seller.payoutHistory
+  const seenPayoutIds = new Set<string>();
+  const payoutRows: SellerFinanceLedgerPayoutRow[] = [];
+  (params.payoutRequests || []).forEach((req) => {
+    seenPayoutIds.add(req.id);
+    payoutRows.push({
+      id: req.id,
+      date: req.paidAt || req.rejectedAt || req.requestedAt,
+      payoutAccount: req.payoutAccount || params.seller?.payoutAccount || 'UPI/Bank',
+      amount: Math.max(0, Math.round(Number(req.amount || 0) * 100) / 100),
+      status: req.status,
+      utrNumber: req.utrNumber,
+      rejectionReason: req.rejectionReason,
+    });
+  });
+  (params.seller?.payoutHistory || []).forEach((rec) => {
+    if (seenPayoutIds.has(rec.id)) return;
+    seenPayoutIds.add(rec.id);
+    payoutRows.push({
+      id: rec.id,
+      date: rec.paidAt || rec.rejectedAt || rec.requestedAt,
+      payoutAccount: rec.payoutAccount || params.seller?.payoutAccount || 'UPI/Bank',
+      amount: Math.max(0, Math.round(Number(rec.amount || 0) * 100) / 100),
+      status:
+        rec.status === 'paid'
+          ? 'paid'
+          : rec.status === 'rejected'
+          ? 'rejected'
+          : 'pending',
+      utrNumber: rec.utrNumber,
+      rejectionReason: rec.rejectionReason,
+    });
+  });
+  payoutRows.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+  orderRows.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+  totalSales = Math.round(totalSales * 100) / 100;
+  grossDeliveredEarnings = Math.round(grossDeliveredEarnings * 100) / 100;
+  inProgressSales = Math.round(inProgressSales * 100) / 100;
+  platformCommissionDeducted = Math.round(platformCommissionDeducted * 100) / 100;
+  refundCancellationAdjustments = Math.round(refundCancellationAdjustments * 100) / 100;
+
+  const netDeliveredEarnings = Math.max(
+    0,
+    Math.round((grossDeliveredEarnings - platformCommissionDeducted) * 100) / 100
+  );
+  const completedSettlements = Math.max(
+    0,
+    Math.round(Number(params.seller?.totalPaidOut || 0) * 100) / 100
+  );
+  const pendingRequestedSettlement = Math.max(
+    0,
+    Math.round(Number(params.seller?.pendingPayoutAmount || 0) * 100) / 100
+  );
+  const availableForSettlement = Math.max(
+    0,
+    Math.round((netDeliveredEarnings - completedSettlements - pendingRequestedSettlement) * 100) / 100
+  );
+  const pendingSettlementTotal = Math.max(
+    0,
+    Math.round((netDeliveredEarnings - completedSettlements) * 100) / 100
+  );
+  const effectiveCommissionPercent =
+    grossDeliveredEarnings > 0
+      ? Math.round((platformCommissionDeducted / grossDeliveredEarnings) * 10000) / 100
+      : sellerCommMeta.percent;
+
+  return {
+    totalSales,
+    totalOrderCount,
+    grossDeliveredEarnings,
+    deliveredOrderCount,
+    inProgressSales,
+    inProgressOrderCount,
+    platformCommissionDeducted,
+    effectiveCommissionPercent,
+    hasCustomSellerCommission: sellerCommMeta.isCustom,
+    usesCategoryCommissions,
+    refundCancellationAdjustments,
+    adjustmentOrderCount,
+    cancelledOrderCount,
+    refundedOrderCount,
+    netDeliveredEarnings,
+    completedSettlements,
+    pendingRequestedSettlement,
+    availableForSettlement,
+    pendingSettlementTotal,
+    orderRows,
+    payoutRows,
   };
 }
 
@@ -937,7 +1898,42 @@ export const CANCEL_REASONS = [
   'Other reason',
 ] as const;
 
+export type DeliveryProviderKey = 'in_house' | 'shiprocket' | 'delhivery' | 'porter' | 'custom';
+
+export type DeliveryProviderMode = 'in_house_qr_otp' | 'manual_booking' | 'api_configured';
+
+export interface DeliveryProviderConfig {
+  id: DeliveryProviderKey;
+  name: string;
+  enabled: boolean;
+  isDefault: boolean;
+  mode: DeliveryProviderMode;
+  apiConfigured: boolean;
+  apiEndpoint?: string;
+  defaultCharge: number;
+  pickupHubPincode: string;
+  notes?: string;
+}
+
+export interface LogisticsProvidersConfig {
+  defaultProvider: DeliveryProviderKey;
+  providers: DeliveryProviderConfig[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export const STRUCTURED_DELIVERY_FAILURE_STATUSES = [
+  'Customer Unavailable',
+  'Incorrect Address',
+  'Provider Cancelled',
+] as const;
+
+export type DeliveryFailureStatus = (typeof STRUCTURED_DELIVERY_FAILURE_STATUSES)[number];
+
 export const FAILED_DELIVERY_REASONS = [
+  'Customer Unavailable',
+  'Incorrect Address',
+  'Provider Cancelled',
   'Customer Unreachable',
   'Door Locked',
   'Customer Refused',
@@ -946,6 +1942,54 @@ export const FAILED_DELIVERY_REASONS = [
 
 export type FailedDeliveryReason = (typeof FAILED_DELIVERY_REASONS)[number];
 
+export const SELLER_REJECT_ORDER_REASONS = [
+  'Item currently out of stock',
+  'Unable to prepare within delivery timeline',
+  'Item damaged during quality inspection',
+  'Pricing or catalog listing discrepancy',
+  'Store temporarily closed / Bawana pickup unavailable',
+] as const;
+
+export interface OrderActivityEntry {
+  status: string;
+  label: string;
+  previousStatus?: string;
+  timestamp: string;
+  actor: string;
+  actorRole: 'seller' | 'admin' | 'customer' | 'rider' | 'system';
+  note?: string;
+}
+
+export type DeliveryActivityEventType =
+  | 'assigned'
+  | 'booked'
+  | 'picked_up'
+  | 'in_transit'
+  | 'out_for_delivery'
+  | 'delivered'
+  | 'failed'
+  | 'reattempt_scheduled'
+  | 'status_updated';
+
+export interface DeliveryActivityEntry {
+  event: DeliveryActivityEventType;
+  label: string;
+  timestamp: string;
+  actor: string;
+  actorRole: 'admin' | 'rider' | 'seller' | 'system';
+  providerName?: string;
+  bookingId?: string;
+  trackingId?: string;
+  note?: string;
+}
+
+export type DeliveryReportStatus =
+  | 'Assigned'
+  | 'Picked Up'
+  | 'In Transit'
+  | 'Delivered'
+  | 'Failed';
+
 export interface DeliveryAttemptLog {
   attemptNumber: number;
   reason: FailedDeliveryReason;
@@ -953,6 +1997,10 @@ export interface DeliveryAttemptLog {
   attemptedAt: string;
   riderId?: string;
   riderName?: string;
+  providerName?: string;
+  bookingId?: string;
+  loggedByRole?: 'rider' | 'admin';
+  reattemptAction?: string;
   lat?: number;
   lng?: number;
 }
@@ -1082,6 +2130,24 @@ export interface Order {
   lastFailedAttemptReason?: string;
   lastFailedAttemptAt?: string;
   otpAlertSentAt?: string;
+  providerName?: string;
+  providerKey?: DeliveryProviderKey;
+  bookingId?: string;
+  deliveryCharge?: number;
+  deliveryBooked?: boolean;
+  deliveryBookedAt?: string;
+  deliveryBookingMode?: 'in_house' | 'manual_external';
+  deliveryFailureStatus?: DeliveryFailureStatus;
+  deliveryFailureNote?: string;
+  deliveryAttemptState?: 'none' | 'failed' | 'reattempt_scheduled';
+  reattemptScheduledAt?: string;
+  reattemptNote?: string;
+  sellerAcceptedAt?: string;
+  readyForPickupAt?: string;
+  rejectedBySeller?: boolean;
+  rejectedBy?: string;
+  activityHistory?: OrderActivityEntry[];
+  deliveryActivityHistory?: DeliveryActivityEntry[];
 }
 
 export function getOrderParcelCode(order: Pick<Order, 'id'>): string {
@@ -1243,6 +2309,22 @@ export function extractPincodeFromAddress(address?: string, explicitPincode?: st
   return match ? match[1] : '';
 }
 
+export function isVerifiedRazorpayOrder(
+  order: Pick<
+    Order,
+    'paymentMethod' | 'paymentStatus' | 'paymentVerified' | 'razorpayPaymentId' | 'razorpay_payment_id'
+  >
+): boolean {
+  if (order.paymentStatus === 'FAILED' || order.paymentStatus === 'PENDING' || order.paymentStatus === 'COD') {
+    return false;
+  }
+  const rzpId = (order.razorpayPaymentId || order.razorpay_payment_id || '').trim();
+  const hasValidRazorpayId = /^pay_[a-zA-Z0-9]+$/.test(rzpId);
+  if (order.paymentVerified === true && hasValidRazorpayId) return true;
+  if (order.paymentStatus === 'PAID' && hasValidRazorpayId) return true;
+  return false;
+}
+
 export function isOnlinePaidOrder(
   order: Pick<
     Order,
@@ -1283,6 +2365,51 @@ export function getOrderDeliveryStage(order: Order): 'Assigned' | 'Out for Deliv
     return null;
   }
   return 'Assigned';
+}
+
+export function getOrderDeliveryReportStatus(order: Order): DeliveryReportStatus | null {
+  if (order.status === 'Cancelled' || order.status === 'Refunded') {
+    return null;
+  }
+  if (
+    order.status === 'Delivered' ||
+    order.status === 'Return Requested' ||
+    order.status === 'Return Approved'
+  ) {
+    return 'Delivered';
+  }
+  if (
+    order.deliveryAttemptState === 'failed' ||
+    Boolean(order.deliveryFailureStatus)
+  ) {
+    return 'Failed';
+  }
+  if (order.status === 'Out for Delivery' || order.status === 'Shipped' || order.status === 'Dispatched') {
+    if (
+      order.pickupScannedAt &&
+      order.status !== 'Out for Delivery' &&
+      order.dispatchMode !== 'courier'
+    ) {
+      return 'Picked Up';
+    }
+    return 'In Transit';
+  }
+  if (order.pickupScannedAt || order.readyForPickupAt || order.status === 'Packed') {
+    if (order.pickupScannedAt || order.deliveryBooked || order.deliveryBoyId) {
+      return 'Picked Up';
+    }
+  }
+  if (
+    order.deliveryBooked ||
+    order.deliveryBoyId ||
+    order.deliveryBoyName ||
+    order.providerName ||
+    order.courierName ||
+    order.bookingId
+  ) {
+    return 'Assigned';
+  }
+  return null;
 }
 
 export function isOrderCancellable(order: Pick<Order, 'status'>): boolean {

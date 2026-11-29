@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CatalogFilterState,
   CatalogSortOption,
@@ -8,20 +8,27 @@ import {
   formatINR,
   getDiscountPercent,
   getEffectiveMrp,
+  isProductStorefrontVisible,
 } from '../types';
 import {
   ProductReviewStatSummary,
   ShopSortFilterBar,
   applyCatalogFiltersAndSort,
+  countActiveCatalogFilters,
 } from './ShopSortFilterBar';
 import { SmartSearchBar } from './SmartSearchBar';
 import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
+import {
+  DISCOVERY_CATEGORY_GROUPS,
+  productMatchesDiscoveryCategoryKey,
+} from '../utils/productSearch';
 
 interface Props {
   categories: Category[];
   products: Product[];
   productsLoaded?: boolean;
   reviewStats?: Map<number, ProductReviewStatSummary>;
+  orderCounts?: Map<number, number>;
   wishlistIds?: number[];
   freeDeliveryThreshold?: number;
   cartCount: number;
@@ -40,6 +47,14 @@ interface Props {
     sortBy?: CatalogSortOption;
   }) => void;
   showModal: (opts: { title: string; message: string; type?: 'info' | 'success' | 'error' }) => void;
+  defaultDeliveryPincode?: string;
+  extraServiceablePincodes?: string[];
+  blockedPincodes?: string[];
+  userScope?: string;
+  recentSearches?: string[];
+  onAddRecentSearch?: (term: string) => void;
+  onRemoveRecentSearch?: (term: string) => void;
+  onClearRecentSearches?: () => void;
   lang?: AppLanguage;
 }
 
@@ -48,17 +63,19 @@ interface SidebarCategoryItem {
   label: string;
   icon: string;
   catId?: number;
-  matchKeyword?: string;
+  discoveryKey?: string;
 }
+
+const CATEGORIES_PAGE_SIZE = 12;
 
 const CANONICAL_SIDEBAR_CATEGORIES: SidebarCategoryItem[] = [
   { key: 'all', label: 'All', icon: 'fa-border-all' },
-  { key: 'grocery', label: 'Grocery', icon: 'fa-basket-shopping', matchKeyword: 'grocer' },
-  { key: 'mobiles', label: 'Mobiles', icon: 'fa-mobile-screen-button', matchKeyword: 'mobile' },
-  { key: 'fashion', label: 'Fashion', icon: 'fa-shirt', matchKeyword: 'fashion' },
-  { key: 'electronics', label: 'Electronics', icon: 'fa-laptop', matchKeyword: 'electron' },
-  { key: 'home', label: 'Home', icon: 'fa-couch', matchKeyword: 'home' },
-  { key: 'beauty', label: 'Beauty', icon: 'fa-spa', matchKeyword: 'beauty' },
+  ...DISCOVERY_CATEGORY_GROUPS.map((grp) => ({
+    key: grp.key,
+    label: grp.label,
+    icon: grp.icon,
+    discoveryKey: grp.key,
+  })),
 ];
 
 export const CategoriesView: React.FC<Props> = ({
@@ -66,6 +83,7 @@ export const CategoriesView: React.FC<Props> = ({
   products,
   productsLoaded = true,
   reviewStats,
+  orderCounts,
   wishlistIds = [],
   freeDeliveryThreshold = 499,
   cartCount,
@@ -77,22 +95,40 @@ export const CategoriesView: React.FC<Props> = ({
   onBackHome,
   onOpenAdmin,
   onOpenSeller,
+  defaultDeliveryPincode = '110039',
+  extraServiceablePincodes = [],
+  blockedPincodes = [],
+  userScope = '',
+  recentSearches,
+  onAddRecentSearch,
+  onRemoveRecentSearch,
+  onClearRecentSearches,
   lang = 'en',
 }) => {
   const [selectedKey, setSelectedKey] = useState<string>('all');
   const [sortBy, setSortBy] = useState<CatalogSortOption>('relevance');
   const [filters, setFilters] = useState<CatalogFilterState>(EMPTY_CATALOG_FILTERS);
   const [localSearchOpen, setLocalSearchOpen] = useState(false);
+  const [visibleCount, setVisibleCount] = useState<number>(CATEGORIES_PAGE_SIZE);
 
-  // Build left vertical sidebar: All + Grocery, Mobiles, Fashion, Electronics, Home, Beauty + any extra Admin Firestore categories
+  // Defense-in-depth: hide pending/rejected products, keep approved & legacy products visible
+  const storefrontProducts = useMemo(
+    () => products.filter((p) => isProductStorefrontVisible(p)),
+    [products]
+  );
+
+  // Build left vertical sidebar: All + 10 Marketplace Categories + any extra Admin Firestore categories
   const sidebarItems = useMemo<SidebarCategoryItem[]>(() => {
     const matchedFirestoreIds = new Set<number>();
 
     const canonicalResolved = CANONICAL_SIDEBAR_CATEGORIES.map((item) => {
-      if (!item.matchKeyword) return item;
-      const found = categories.find((c) =>
-        c.name.toLowerCase().includes(item.matchKeyword!)
-      );
+      if (!item.discoveryKey) return item;
+      const group = DISCOVERY_CATEGORY_GROUPS.find((g) => g.key === item.discoveryKey);
+      if (!group) return item;
+      const found = categories.find((c) => {
+        const lower = c.name.toLowerCase();
+        return group.keywords.slice(0, 4).some((kw) => lower.includes(kw));
+      });
       if (found) {
         matchedFirestoreIds.add(found.id);
         return { ...item, catId: found.id };
@@ -101,7 +137,7 @@ export const CategoriesView: React.FC<Props> = ({
     });
 
     const extraAdminCategories: SidebarCategoryItem[] = categories
-      .filter((c) => !matchedFirestoreIds.has(c.id))
+      .filter((c) => !matchedFirestoreIds.has(c.id) && !c.parentCategoryId)
       .map((c) => ({
         key: `cat-${c.id}`,
         label: c.name,
@@ -117,23 +153,26 @@ export const CategoriesView: React.FC<Props> = ({
     [sidebarItems, selectedKey]
   );
 
+  const matchesSidebarItem = (prod: Product, item: SidebarCategoryItem): boolean => {
+    if (item.key === 'all') return true;
+    if (item.catId && prod.cat_id === item.catId) return true;
+    if (item.catId) {
+      const catObj = categories.find((c) => c.id === prod.cat_id);
+      if (catObj?.parentCategoryId === item.catId) return true;
+    }
+    if (item.discoveryKey) {
+      return productMatchesDiscoveryCategoryKey(prod, item.discoveryKey, categories);
+    }
+    return false;
+  };
+
   // Products belonging to the currently selected left-sidebar category
   const categoryScopedProducts = useMemo(() => {
     if (activeSidebarItem.key === 'all') {
-      return products;
+      return storefrontProducts;
     }
-    return products.filter((prod) => {
-      if (activeSidebarItem.catId && prod.cat_id === activeSidebarItem.catId) {
-        return true;
-      }
-      if (activeSidebarItem.matchKeyword) {
-        const catName =
-          categories.find((c) => c.id === prod.cat_id)?.name?.toLowerCase() || '';
-        return catName.includes(activeSidebarItem.matchKeyword);
-      }
-      return false;
-    });
-  }, [products, categories, activeSidebarItem]);
+    return storefrontProducts.filter((prod) => matchesSidebarItem(prod, activeSidebarItem));
+  }, [storefrontProducts, categories, activeSidebarItem]);
 
   // Apply sticky Sort + Filter + optional inline search over the category's real Firestore products
   const displayedProducts = useMemo(
@@ -145,11 +184,34 @@ export const CategoriesView: React.FC<Props> = ({
         filters:
           activeSidebarItem.key === 'all'
             ? filters
-            : { ...filters, categoryIds: [] },
+            : { ...filters, categoryIds: [], discoveryCategories: [] },
         sortBy,
         reviewStats,
+        orderCounts,
+        extraServiceablePincodes,
+        blockedPincodes,
       }),
-    [categoryScopedProducts, categories, searchQuery, filters, activeSidebarItem.key, sortBy, reviewStats]
+    [
+      categoryScopedProducts,
+      categories,
+      searchQuery,
+      filters,
+      activeSidebarItem.key,
+      sortBy,
+      reviewStats,
+      orderCounts,
+      extraServiceablePincodes,
+      blockedPincodes,
+    ]
+  );
+
+  useEffect(() => {
+    setVisibleCount(CATEGORIES_PAGE_SIZE);
+  }, [selectedKey, sortBy, filters, searchQuery]);
+
+  const paginatedProducts = useMemo(
+    () => displayedProducts.slice(0, visibleCount),
+    [displayedProducts, visibleCount]
   );
 
   // Live product counts per sidebar category
@@ -157,26 +219,18 @@ export const CategoriesView: React.FC<Props> = ({
     const map = new Map<string, number>();
     sidebarItems.forEach((item) => {
       if (item.key === 'all') {
-        map.set(item.key, products.length);
+        map.set(item.key, storefrontProducts.length);
         return;
       }
-      const count = products.filter((prod) => {
-        if (item.catId && prod.cat_id === item.catId) return true;
-        if (item.matchKeyword) {
-          const catName =
-            categories.find((c) => c.id === prod.cat_id)?.name?.toLowerCase() || '';
-          return catName.includes(item.matchKeyword);
-        }
-        return false;
-      }).length;
+      const count = storefrontProducts.filter((prod) => matchesSidebarItem(prod, item)).length;
       map.set(item.key, count);
     });
     return map;
-  }, [sidebarItems, products, categories]);
+  }, [sidebarItems, storefrontProducts, categories]);
 
   const handleSelectSidebarCategory = (key: string) => {
     setSelectedKey(key);
-    setFilters((prev) => ({ ...prev, categoryIds: [] }));
+    setFilters((prev) => ({ ...prev, categoryIds: [], discoveryCategories: [] }));
   };
 
   const handleResetAllFilters = () => {
@@ -186,12 +240,7 @@ export const CategoriesView: React.FC<Props> = ({
   };
 
   const hasActiveFilterOrSearch =
-    filters.priceRanges.length > 0 ||
-    (filters.minPrice || 0) > 0 ||
-    (filters.maxPrice || 0) > 0 ||
-    (filters.minRating || 0) > 0 ||
-    filters.categoryIds.length > 0 ||
-    filters.inStockOnly ||
+    countActiveCatalogFilters(filters) > 0 ||
     sortBy !== 'relevance' ||
     searchQuery.trim().length > 0;
 
@@ -246,8 +295,13 @@ export const CategoriesView: React.FC<Props> = ({
               value={searchQuery}
               variant="mobile"
               lang={lang}
-              products={products}
+              products={storefrontProducts}
               categories={categories}
+              userScope={userScope}
+              recentSearches={recentSearches}
+              onAddRecentSearch={onAddRecentSearch}
+              onRemoveRecentSearch={onRemoveRecentSearch}
+              onClearRecentSearches={onClearRecentSearches}
               onChange={(val) => onSearchChange(val)}
               onSubmitSearch={(term) => onSearchChange(term)}
               onSelectProduct={onOpenProduct}
@@ -354,16 +408,20 @@ export const CategoriesView: React.FC<Props> = ({
             filters={
               activeSidebarItem.key === 'all'
                 ? filters
-                : { ...filters, categoryIds: [] }
+                : { ...filters, categoryIds: [], discoveryCategories: [] }
             }
             onApplyFilters={(next) => setFilters(next)}
             onResetAll={handleResetAllFilters}
             categories={categories}
             allProducts={categoryScopedProducts}
             reviewStats={reviewStats}
+            orderCounts={orderCounts}
             searchQuery={searchQuery}
             stickyTopClass="top-[52px]"
             hideCategoryFilter={activeSidebarItem.key !== 'all'}
+            defaultDeliveryPincode={defaultDeliveryPincode}
+            extraServiceablePincodes={extraServiceablePincodes}
+            blockedPincodes={blockedPincodes}
             lang={lang}
           />
 
@@ -464,8 +522,9 @@ export const CategoriesView: React.FC<Props> = ({
               </div>
             ) : (
               /* Authentic Clean 2-Column Flipkart Product Cards */
-              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
-                {displayedProducts.map((prod) => {
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
+                  {paginatedProducts.map((prod) => {
                   const mrp = getEffectiveMrp(prod.price, prod.mrp);
                   const discount = getDiscountPercent(prod.price, mrp);
                   const stats = reviewStats?.get(prod.id);
@@ -600,6 +659,28 @@ export const CategoriesView: React.FC<Props> = ({
                     </div>
                   );
                 })}
+                </div>
+
+                {displayedProducts.length > CATEGORIES_PAGE_SIZE && (
+                  <div className="pt-1 pb-2 flex flex-col items-center gap-2">
+                    <p className="text-xs text-slate-500 font-medium tabular-nums">
+                      {lang === 'hi'
+                        ? `${paginatedProducts.length} / ${displayedProducts.length} प्रोडक्ट्स दिखाए जा रहे हैं`
+                        : `Showing ${paginatedProducts.length} of ${displayedProducts.length} products`}
+                    </p>
+                    {visibleCount < displayedProducts.length && (
+                      <button
+                        type="button"
+                        onClick={() => setVisibleCount((prev) => prev + CATEGORIES_PAGE_SIZE)}
+                        className="px-6 h-10 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] text-white text-xs sm:text-sm font-bold transition shadow-xs"
+                      >
+                        {lang === 'hi'
+                          ? `और दिखाएं (+${Math.min(CATEGORIES_PAGE_SIZE, displayedProducts.length - visibleCount)})`
+                          : `Load More (+${Math.min(CATEGORIES_PAGE_SIZE, displayedProducts.length - visibleCount)})`}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>

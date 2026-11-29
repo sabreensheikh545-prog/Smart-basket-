@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK & Signed Release AAB
 
 on:
   push:
@@ -16,40 +16,68 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Install dependencies and build web app
         run: |
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Setup Capacitor and Build APK
+      - name: Setup Capacitor and Sync Android
         run: |
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 --legacy-peer-deps
+          npm install @capacitor/cli@8 @capacitor/android@8 --legacy-peer-deps
           cat << 'EOF' > capacitor.config.json
           {
-            "appId": "com.smartbasket.app",
+            "appId": "com.smartbasket.bawana",
             "appName": "Smart Basket",
             "webDir": "dist"
           }
           EOF
+
+          # Preserve tracked build.gradle and AndroidManifest.xml if generating Capacitor Android shell
+          if [ -f android/app/build.gradle ]; then
+            cp android/app/build.gradle /tmp/smartbasket-app-build.gradle
+          fi
+          if [ -f android/app/src/main/AndroidManifest.xml ]; then
+            cp android/app/src/main/AndroidManifest.xml /tmp/smartbasket-AndroidManifest.xml
+          fi
+
           if [ ! -f android/gradlew ]; then
             rm -rf android
             npx cap add android
           fi
 
+          if [ -f /tmp/smartbasket-app-build.gradle ]; then
+            cp /tmp/smartbasket-app-build.gradle android/app/build.gradle
+          fi
+
+          # Ensure Android SDK variables target API 35 (Play Store requirement)
+          if [ -f android/variables.gradle ]; then
+            node -e '
+              const fs = require("fs");
+              const varsPath = "android/variables.gradle";
+              let content = fs.readFileSync(varsPath, "utf8");
+              content = content.replace(/compileSdkVersion\s*=\s*\d+/g, "compileSdkVersion = 35");
+              content = content.replace(/targetSdkVersion\s*=\s*\d+/g, "targetSdkVersion = 35");
+              fs.writeFileSync(varsPath, content, "utf8");
+            '
+          fi
+
+          # Ensure required Android permissions (including Android 13+ POST_NOTIFICATIONS) are present
           node -e '
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
             let xml = fs.readFileSync(manifestPath, "utf8");
 
             const requiredPermissions = [
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.VIBRATE",
               "android.permission.CAMERA",
               "android.permission.ACCESS_COARSE_LOCATION",
               "android.permission.ACCESS_FINE_LOCATION",
@@ -94,20 +122,75 @@ jobs:
             fs.writeFileSync(manifestPath, xml, "utf8");
           '
 
+          grep -q 'android.permission.POST_NOTIFICATIONS' android/app/src/main/AndroidManifest.xml
           grep -q 'android.permission.CAMERA' android/app/src/main/AndroidManifest.xml
           grep -q 'android.permission.RECORD_AUDIO' android/app/src/main/AndroidManifest.xml
           grep -q 'android.permission.MODIFY_AUDIO_SETTINGS' android/app/src/main/AndroidManifest.xml
+          grep -q 'applicationId "com.smartbasket.bawana"' android/app/build.gradle
 
-          npm install @capacitor/assets --save-dev --legacy-peer-deps
-          npx capacitor-assets generate --android
-          npx cap sync
+          if [ -d assets ]; then
+            npm install @capacitor/assets --save-dev --legacy-peer-deps
+            npx capacitor-assets generate --android || true
+          fi
+
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: Upload APK
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: app-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
-          
+
+      - name: Build Signed Release AAB (Play Store)
+        id: release_aab
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "KEYSTORE_BASE64 secret not configured — skipping signed release AAB build."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::KEYSTORE_BASE64 is set, but one or more of KEYSTORE_PASSWORD, KEY_ALIAS, or KEY_PASSWORD secrets are missing."
+            exit 1
+          fi
+
+          cleanup_keystore() {
+            rm -f android/app/release-keystore.jks
+          }
+          trap cleanup_keystore EXIT
+
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/release-keystore.jks
+          chmod 600 android/app/release-keystore.jks
+
+          (
+            cd android
+            chmod +x gradlew
+            ./gradlew bundleRelease
+          )
+
+          if [ ! -f android/app/build/outputs/bundle/release/app-release.aab ]; then
+            echo "::error::Signed release AAB was not generated."
+            exit 1
+          fi
+
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Signed Release AAB
+        if: steps.release_aab.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-basket-release-aab
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error

@@ -17,6 +17,12 @@ import {
   markAllNotificationsReadFirestore,
   markNotificationReadFirestore,
 } from '../services/firestoreService';
+import {
+  UnifiedNotificationPermission,
+  getNotificationPermissionStatus,
+  requestNotificationPermission,
+  sendSystemNotification,
+} from '../services/notificationService';
 import { AppLanguage, t } from '../utils/i18n';
 
 interface NotificationBellProps {
@@ -56,10 +62,24 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   const [open, setOpen] = useState(false);
   const [dismissedPromoIds, setDismissedPromoIds] = useState<string[]>([]);
   const [readBroadcastIds, setReadBroadcastIds] = useState<string[]>(() => loadReadBroadcastIds());
-  const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
-    return window.Notification.permission;
+  const [pushPermission, setPushPermission] = useState<UnifiedNotificationPermission>(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'prompt';
+    return window.Notification.permission === 'granted'
+      ? 'granted'
+      : window.Notification.permission === 'denied'
+      ? 'denied'
+      : 'prompt';
   });
+
+  useEffect(() => {
+    let active = true;
+    void getNotificationPermissionStatus().then((status) => {
+      if (active) setPushPermission(status);
+    });
+    return () => {
+      active = false;
+    };
+  }, [open]);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
   const initialLoadedRef = useRef(false);
@@ -111,7 +131,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
     [combinedList]
   );
 
-  // Fire native browser/WebView Push Notification when a fresh Firestore alert arrives
+  // Fire native Android / browser system notification when a fresh non-order Firestore alert arrives
+  // (Order status & 4-digit Delivery OTP alerts are handled authoritatively with duplicate guards by notificationService)
   useEffect(() => {
     if (!initialLoadedRef.current) {
       notifications.forEach((n) => seenNotifIdsRef.current.add(n.id));
@@ -122,19 +143,19 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
     fresh.forEach((n) => {
       seenNotifIdsRef.current.add(n.id);
       if (
-        typeof window !== 'undefined' &&
-        'Notification' in window &&
-        window.Notification.permission === 'granted'
+        n.type === 'order_placed' ||
+        n.type === 'out_for_delivery' ||
+        n.type === 'delivered' ||
+        n.type === 'order_update'
       ) {
-        try {
-          new window.Notification(n.title, {
-            body: n.body,
-            tag: n.id,
-          });
-        } catch {
-          // WebView environments may restrict constructor
-        }
+        return;
       }
+      void sendSystemNotification({
+        title: n.title,
+        body: n.body,
+        tag: `sb-inbox-${n.id}`,
+        orderId: n.orderId,
+      });
     });
   }, [notifications]);
 
@@ -151,27 +172,19 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   }, [open]);
 
   const handleEnablePush = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) {
-      onNotify?.('Push notifications are not supported in this browser.', 'info');
-      return;
-    }
-    try {
-      const result = await window.Notification.requestPermission();
-      setPushPermission(result);
-      if (result === 'granted') {
-        onNotify?.('Push notifications enabled for Smart Basket!', 'success');
-        try {
-          new window.Notification('Smart Basket Alerts Active', {
-            body: 'You will now receive live Order, Delivery & Offer updates.',
-          });
-        } catch {
-          // ignore if WebView blocks direct Notification constructor
-        }
-      } else if (result === 'denied') {
-        onNotify?.('Notification permission blocked in browser settings.', 'error');
-      }
-    } catch {
-      onNotify?.('Unable to request notification permission right now.', 'error');
+    const result = await requestNotificationPermission({ silentIfPromptedBefore: false });
+    setPushPermission(result);
+    if (result === 'granted') {
+      onNotify?.('Order & Delivery OTP notifications enabled for Smart Basket!', 'success');
+      void sendSystemNotification({
+        title: 'Smart Basket Alerts Active',
+        body: 'You will now receive live Order Status updates & 4-digit Delivery OTPs.',
+        tag: 'sb-alerts-enabled',
+      });
+    } else if (result === 'denied') {
+      onNotify?.('Notification permission is blocked in device/browser settings.', 'error');
+    } else if (result === 'unsupported') {
+      onNotify?.('System notifications are not supported on this device/browser.', 'info');
     }
   };
 

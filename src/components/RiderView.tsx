@@ -226,7 +226,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
 
   // Stage 4: Failed Delivery / RTO Modal
   const [failedAttemptOrder, setFailedAttemptOrder] = useState<Order | null>(null);
-  const [failedReason, setFailedReason] = useState<FailedDeliveryReason>('Customer Unreachable');
+  const [failedReason, setFailedReason] = useState<FailedDeliveryReason>('Customer Unavailable');
   const [failedNote, setFailedNote] = useState<string>('');
   const [submittingFailedAttempt, setSubmittingFailedAttempt] = useState<boolean>(false);
 
@@ -707,7 +707,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
 
   const openFailedAttemptModal = (order: Order) => {
     setFailedAttemptOrder(order);
-    setFailedReason('Customer Unreachable');
+    setFailedReason('Customer Unavailable');
     setFailedNote('');
   };
 
@@ -721,6 +721,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
       note: failedNote,
       rider: effectiveRider,
       coords,
+      actorRole: 'rider',
+      actorName: effectiveRider?.name || 'Delivery Partner',
     });
     setSubmittingFailedAttempt(false);
     if (!res.success) {

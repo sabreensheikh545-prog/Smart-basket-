@@ -1,9 +1,19 @@
 {
   "name": "smart-basket-functions",
-  "description": "Optional Firebase Cloud Functions (Blaze Plan) for Smart Basket server-side Razorpay order creation and HMAC-SHA256 payment verification.",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Production Firebase Cloud Functions for Smart Basket Razorpay payment security (createRazorpayOrder, verifyRazorpayPayment, razorpayWebhook, processRazorpayRefund).",
   "main": "index.js",
   "engines": {
     "node": "20"
+  },
+  "scripts": {
+    "serve": "firebase emulators:start --only functions",
+    "shell": "firebase functions:shell",
+    "start": "npm run shell",
+    "deploy": "firebase deploy --only functions",
+    "logs": "firebase functions:log",
+    "check": "node --check index.js"
   },
   "dependencies": {
     "firebase-admin": "^13.0.0",

@@ -1,5 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { AddressLabel, SavedAddress, formatSavedAddressLine } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AddressLabel,
+  SavedAddress,
+  checkPincodeServiceability,
+  formatSavedAddressLine,
+} from '../types';
 import {
   isValidIndianMobile,
   isValidIndianPincodeFormat,
@@ -13,6 +18,8 @@ interface Props {
   selectedAddressId?: string;
   defaultName?: string;
   defaultPhone?: string;
+  serviceablePincodes?: string[];
+  blockedPincodes?: string[];
   onSaveAddresses: (next: SavedAddress[], selectedId?: string) => Promise<void> | void;
   onSelectAddress?: (addr: SavedAddress) => void;
   mode?: 'manage' | 'select';
@@ -31,6 +38,8 @@ export const AddressBookModal: React.FC<Props> = ({
   selectedAddressId,
   defaultName = '',
   defaultPhone = '',
+  serviceablePincodes,
+  blockedPincodes,
   onSaveAddresses,
   onSelectAddress,
   mode = 'manage',
@@ -42,6 +51,7 @@ export const AddressBookModal: React.FC<Props> = ({
   const [name, setName] = useState(defaultName);
   const [phone, setPhone] = useState(defaultPhone);
   const [houseStreet, setHouseStreet] = useState('');
+  const [landmark, setLandmark] = useState('');
   const [area, setArea] = useState('');
   const [city, setCity] = useState('New Delhi');
   const [stateName, setStateName] = useState('Delhi');
@@ -52,6 +62,15 @@ export const AddressBookModal: React.FC<Props> = ({
   const [pinInfo, setPinInfo] = useState('');
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const livePinServiceability = useMemo(
+    () =>
+      checkPincodeServiceability(pincode, {
+        extraServiceablePincodes: serviceablePincodes,
+        blockedPincodes,
+      }),
+    [pincode, serviceablePincodes, blockedPincodes]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -64,6 +83,7 @@ export const AddressBookModal: React.FC<Props> = ({
       setName(defaultName);
       setPhone(defaultPhone);
       setHouseStreet('');
+      setLandmark('');
       setArea('');
       setCity('New Delhi');
       setStateName('Delhi');
@@ -83,6 +103,7 @@ export const AddressBookModal: React.FC<Props> = ({
     setName(defaultName);
     setPhone(defaultPhone);
     setHouseStreet('');
+    setLandmark('');
     setArea('');
     setCity('New Delhi');
     setStateName('Delhi');
@@ -99,6 +120,7 @@ export const AddressBookModal: React.FC<Props> = ({
     setName(addr.name || defaultName);
     setPhone(addr.phone || defaultPhone);
     setHouseStreet(addr.houseStreet || '');
+    setLandmark(addr.landmark || '');
     setArea(addr.area || '');
     setCity(addr.city || '');
     setStateName(addr.state || '');
@@ -123,7 +145,7 @@ export const AddressBookModal: React.FC<Props> = ({
         if (res.postOffice && !area.trim()) setArea(res.postOffice);
         setPinInfo(`${res.postOffice ? `${res.postOffice}, ` : ''}${res.district}, ${res.state}`);
       } else {
-        setPinInfo(res.error || 'Could not verify pincode');
+        setPinInfo(res.error || 'Could not verify pincode via India Post');
       }
     }
   };
@@ -135,6 +157,7 @@ export const AddressBookModal: React.FC<Props> = ({
     const cleanName = name.trim();
     const cleanPhone = phone.replace(/\D/g, '').slice(-10);
     const cleanHouse = houseStreet.trim();
+    const cleanLandmark = landmark.trim();
     const cleanCity = city.trim();
     const cleanPin = pincode.replace(/\D/g, '').slice(0, 6);
 
@@ -167,6 +190,7 @@ export const AddressBookModal: React.FC<Props> = ({
       name: cleanName,
       phone: cleanPhone,
       houseStreet: cleanHouse,
+      landmark: cleanLandmark || undefined,
       area: area.trim() || undefined,
       city: cleanCity,
       state: stateName.trim() || undefined,
@@ -234,14 +258,14 @@ export const AddressBookModal: React.FC<Props> = ({
                   : 'My Saved Addresses'}
             </h2>
             <p className="text-[11px] text-blue-100 mt-0.5">
-              Save Home, Work &amp; Other addresses with 6-digit Indian Pincode verification
+              Save Home, Work &amp; Other addresses with Smart Basket PIN code serviceability check
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close address modal"
-            className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center text-white"
+            className="w-9 h-9 rounded-lg hover:bg-white/15 flex items-center justify-center text-white focus:outline-none focus:ring-2 focus:ring-white/60"
           >
             <i className="fa-solid fa-xmark"></i>
           </button>
@@ -249,10 +273,10 @@ export const AddressBookModal: React.FC<Props> = ({
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3">
           {showForm ? (
-            <form onSubmit={handleSaveForm} className="space-y-3">
+            <form onSubmit={handleSaveForm} className="space-y-3.5">
               {formError && (
-                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
-                  <i className="fa-solid fa-circle-exclamation"></i>
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-start gap-2">
+                  <i className="fa-solid fa-circle-exclamation mt-0.5 shrink-0"></i>
                   <span>{formError}</span>
                 </div>
               )}
@@ -267,7 +291,7 @@ export const AddressBookModal: React.FC<Props> = ({
                       key={item.value}
                       type="button"
                       onClick={() => setLabel(item.value)}
-                      className={`h-9 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+                      className={`h-10 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition focus:outline-none focus:ring-2 focus:ring-[#2874F0]/40 ${
                         label === item.value
                           ? 'bg-[#2874F0] border-[#2874F0] text-white'
                           : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -296,11 +320,13 @@ export const AddressBookModal: React.FC<Props> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">10-Digit Mobile *</label>
                   <input
                     type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
                     required
                     value={phone}
                     onChange={(e) => setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
                     placeholder="9876543210"
-                    className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm tabular-nums focus:bg-white focus:border-[#2874F0] focus:outline-none"
                   />
                 </div>
               </div>
@@ -308,7 +334,7 @@ export const AddressBookModal: React.FC<Props> = ({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Pincode (6 digits) *
+                    PIN Code (6 digits) *
                   </label>
                   <div className="relative">
                     <input
@@ -319,7 +345,7 @@ export const AddressBookModal: React.FC<Props> = ({
                       value={pincode}
                       onChange={(e) => handlePincodeChange(e.target.value)}
                       placeholder="110039"
-                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-mono font-semibold focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-mono font-semibold tabular-nums focus:bg-white focus:border-[#2874F0] focus:outline-none"
                     />
                     {pinLoading && (
                       <i className="fa-solid fa-spinner fa-spin text-[#2874F0] text-xs absolute right-3 top-3"></i>
@@ -339,23 +365,64 @@ export const AddressBookModal: React.FC<Props> = ({
                 </div>
               </div>
 
-              {pinInfo && (
-                <p className="text-[11px] font-semibold text-emerald-700 flex items-center gap-1.5">
-                  <i className="fa-solid fa-circle-check"></i>
-                  <span>{pinInfo}</span>
-                </p>
+              {/* Live Smart Basket PIN Code Serviceability Feedback */}
+              {pincode.length === 6 && (
+                <div
+                  className={`p-3 rounded-lg border text-xs leading-relaxed flex items-start gap-2.5 ${
+                    livePinServiceability.serviceable
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : livePinServiceability.blocked
+                        ? 'bg-rose-50 border-rose-200 text-rose-800'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <i
+                    className={`fa-solid mt-0.5 shrink-0 ${
+                      livePinServiceability.serviceable
+                        ? 'fa-circle-check text-emerald-600'
+                        : livePinServiceability.blocked
+                          ? 'fa-ban text-rose-600'
+                          : 'fa-triangle-exclamation text-amber-600'
+                    }`}
+                  ></i>
+                  <div className="min-w-0 space-y-0.5">
+                    {livePinServiceability.serviceable ? (
+                      <>
+                        <p className="font-bold">
+                          Delivery Available · {livePinServiceability.zoneLabel}
+                        </p>
+                        <p className="text-[11px] opacity-90">
+                          {livePinServiceability.estimatedDelivery}
+                          {pinInfo ? ` · ${pinInfo}` : ''}
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="font-bold">
+                          {livePinServiceability.blocked
+                            ? 'PIN Code Temporarily Blocked'
+                            : 'Currently Outside Serviceable Delivery Area'}
+                        </p>
+                        <p className="text-[11px] opacity-95">
+                          {livePinServiceability.warning}
+                          {pinInfo ? ` (${pinInfo})` : ''}
+                        </p>
+                      </>
+                    )}
+                  </div>
+                </div>
               )}
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  House / Flat No., Building, Street *
+                  Full Address (House / Flat No., Building, Street) *
                 </label>
                 <input
                   type="text"
                   required
                   value={houseStreet}
                   onChange={(e) => setHouseStreet(e.target.value)}
-                  placeholder="House No. 42, Main Market Road"
+                  placeholder="House No. 42, JJ Colony, Main Market Road"
                   className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
                 />
               </div>
@@ -363,29 +430,42 @@ export const AddressBookModal: React.FC<Props> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Area / Landmark
+                    Landmark (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={landmark}
+                    onChange={(e) => setLandmark(e.target.value)}
+                    placeholder="Near Metro Pillar / School / Temple"
+                    className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Locality / Area
                   </label>
                   <input
                     type="text"
                     value={area}
                     onChange={(e) => setArea(e.target.value)}
-                    placeholder="Bawana / Near Metro"
-                    className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">State</label>
-                  <input
-                    type="text"
-                    value={stateName}
-                    onChange={(e) => setStateName(e.target.value)}
-                    placeholder="Delhi"
+                    placeholder="Bawana"
                     className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
                   />
                 </div>
               </div>
 
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 pt-1 cursor-pointer">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">State</label>
+                <input
+                  type="text"
+                  value={stateName}
+                  onChange={(e) => setStateName(e.target.value)}
+                  placeholder="Delhi"
+                  className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                />
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-700 pt-1 cursor-pointer min-h-[36px]">
                 <input
                   type="checkbox"
                   checked={isDefault}
@@ -422,7 +502,7 @@ export const AddressBookModal: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={openAddForm}
-                className="w-full py-3 px-4 rounded-lg border border-dashed border-[#2874F0] bg-blue-50/50 hover:bg-blue-50 text-[#2874F0] text-xs font-extrabold flex items-center justify-center gap-2 transition"
+                className="w-full min-h-[44px] py-3 px-4 rounded-lg border border-dashed border-[#2874F0] bg-blue-50/50 hover:bg-blue-50 text-[#2874F0] text-xs font-extrabold flex items-center justify-center gap-2 transition"
               >
                 <i className="fa-solid fa-plus"></i>
                 <span>ADD A NEW ADDRESS</span>
@@ -431,6 +511,10 @@ export const AddressBookModal: React.FC<Props> = ({
               <div className="space-y-2.5">
                 {addresses.map((addr) => {
                   const isSelected = selectedAddressId === addr.id;
+                  const pinCheck = checkPincodeServiceability(addr.pincode, {
+                    extraServiceablePincodes: serviceablePincodes,
+                    blockedPincodes,
+                  });
                   return (
                     <div
                       key={addr.id}
@@ -442,14 +526,18 @@ export const AddressBookModal: React.FC<Props> = ({
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-extrabold uppercase tracking-wider">
+                          <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                            <span className="font-extrabold uppercase tracking-wider text-[#2874F0] text-[11px]">
                               {addr.label}
                             </span>
+                            <span className="text-slate-300">·</span>
                             <span className="text-sm font-bold text-slate-900">{addr.name}</span>
-                            <span className="text-xs font-semibold text-slate-600">{addr.phone}</span>
+                            <span className="text-slate-300">·</span>
+                            <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                              {addr.phone}
+                            </span>
                             {addr.isDefault && (
-                              <span className="text-[10px] font-bold text-emerald-700">
+                              <span className="text-[11px] font-bold text-emerald-700">
                                 · Default
                               </span>
                             )}
@@ -457,15 +545,41 @@ export const AddressBookModal: React.FC<Props> = ({
                           <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
                             {formatSavedAddressLine(addr)}
                           </p>
+                          <p
+                            className={`mt-1.5 text-[11px] font-semibold flex items-center gap-1.5 ${
+                              pinCheck.serviceable
+                                ? 'text-emerald-700'
+                                : pinCheck.blocked
+                                  ? 'text-rose-700'
+                                  : 'text-amber-700'
+                            }`}
+                          >
+                            <i
+                              className={`fa-solid ${
+                                pinCheck.serviceable
+                                  ? 'fa-circle-check'
+                                  : pinCheck.blocked
+                                    ? 'fa-ban'
+                                    : 'fa-triangle-exclamation'
+                              }`}
+                            ></i>
+                            <span>
+                              {pinCheck.serviceable
+                                ? `Serviceable (${addr.pincode}) · ${pinCheck.estimatedDelivery}`
+                                : pinCheck.blocked
+                                  ? `Delivery suspended for PIN ${addr.pincode}`
+                                  : `Unserviceable PIN (${addr.pincode}) · Currently outside Bawana & Delhi delivery zones`}
+                            </span>
+                          </p>
                         </div>
                       </div>
 
                       <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-3 text-xs font-bold">
+                        <div className="flex items-center gap-3.5 text-xs font-bold">
                           <button
                             type="button"
                             onClick={() => openEditForm(addr)}
-                            className="text-[#2874F0] hover:underline"
+                            className="text-[#2874F0] hover:underline py-1"
                           >
                             Edit
                           </button>
@@ -473,7 +587,7 @@ export const AddressBookModal: React.FC<Props> = ({
                             <button
                               type="button"
                               onClick={() => handleSetDefault(addr.id)}
-                              className="text-slate-600 hover:text-slate-900"
+                              className="text-slate-600 hover:text-slate-900 py-1"
                             >
                               Set Default
                             </button>
@@ -481,7 +595,7 @@ export const AddressBookModal: React.FC<Props> = ({
                           <button
                             type="button"
                             onClick={() => handleDelete(addr.id)}
-                            className="text-rose-600 hover:underline"
+                            className="text-rose-600 hover:underline py-1"
                           >
                             Delete
                           </button>
@@ -494,7 +608,7 @@ export const AddressBookModal: React.FC<Props> = ({
                               onSelectAddress(addr);
                               onClose();
                             }}
-                            className={`px-3.5 py-1.5 rounded text-xs font-extrabold transition ${
+                            className={`px-3.5 py-2 rounded-lg text-xs font-extrabold transition ${
                               isSelected
                                 ? 'bg-[#2874F0] text-white'
                                 : 'bg-[#FB641B] hover:bg-[#e55a14] text-white'

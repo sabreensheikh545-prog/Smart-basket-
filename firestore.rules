@@ -39,6 +39,16 @@ service cloud.firestore {
         request.auth.token.email.lower() == 'sabreensheikh545@gmail.com';
     }
 
+    // Super Admin: Master Store Owner (always) OR explicitly assigned active super_admin
+    function isSuperAdmin() {
+      return isMasterAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'admin') == 'super_admin'
+      );
+    }
+
     // Admin privileges strictly restricted to Master Owner or active records in `admins` collection
     function isVerifiedAdmin() {
       return isMasterAdmin() || (
@@ -48,6 +58,29 @@ service cloud.firestore {
           (hasVerifiedEmail() &&
             exists(/databases/$(database)/documents/admins/$(preAuthAdminDocId())) &&
             get(/databases/$(database)/documents/admins/$(preAuthAdminDocId())).data.active == true)
+        )
+      );
+    }
+
+    // Never allow manually flipping a FAILED / PENDING / unverified online payment to PAID or verified
+    function preservesOnlinePaymentVerification() {
+      return (
+        // Either paymentStatus & paymentVerified are untouched
+        (
+          request.resource.data.get('paymentStatus', '') == resource.data.get('paymentStatus', '') &&
+          request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false)
+        ) ||
+        // Or it's a legitimate COD doorstep UPI completion verified via 4-digit OTP
+        (
+          resource.data.get('paymentStatus', '') == 'COD' &&
+          request.resource.data.get('codCollectionMode', '') == 'UPI' &&
+          request.resource.data.get('deliveryOtpVerified', false) == true
+        ) ||
+        // Or it's transitioning an already PAID/COD order to REFUNDED (never unverified -> PAID)
+        (
+          request.resource.data.get('paymentStatus', '') == 'REFUNDED' &&
+          resource.data.get('paymentStatus', '') in ['PAID', 'COD'] &&
+          request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false)
         )
       );
     }
@@ -67,6 +100,11 @@ service cloud.firestore {
           get(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)).data.kycStatus == 'approved' &&
           get(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)).data.status == 'active')
       );
+    }
+
+    function isNotSuspendedUser() {
+      return !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+        !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'active') in ['blocked', 'suspended']);
     }
 
     // ==================== INPUT & PAYLOAD VALIDATORS ====================
@@ -93,7 +131,55 @@ service cloud.firestore {
         data.stock is number &&
         data.stock >= 0 &&
         data.stock <= 1000000 &&
-        (!('mrp' in data) || data.mrp == null || (data.mrp is number && data.mrp >= 0));
+        (!('mrp' in data) || data.mrp == null || (data.mrp is number && data.mrp >= 0)) &&
+        (!('brand' in data) || (data.brand is string && data.brand.size() <= 80)) &&
+        (!('sku' in data) || (data.sku is string && data.sku.size() <= 60)) &&
+        (!('warranty' in data) || (data.warranty is string && data.warranty.size() <= 200)) &&
+        (!('returnPolicy' in data) || (data.returnPolicy is string && data.returnPolicy.size() <= 200)) &&
+        (!('isFeatured' in data) || data.isFeatured is bool) &&
+        (!('isVisible' in data) || data.isVisible is bool);
+    }
+
+    function isValidSellerApplication(data, sellerId) {
+      return (!('uid' in data) || data.uid == sellerId) &&
+        (!('applicationId' in data) || (
+          data.applicationId is string &&
+          data.applicationId.size() <= 32 &&
+          (data.applicationId == '' || data.applicationId.matches('^SB-APP-[A-Z0-9]{6}$'))
+        )) &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 200 &&
+        (!('businessEmail' in data) || (data.businessEmail is string && data.businessEmail.size() <= 200)) &&
+        data.storeName is string &&
+        data.storeName.size() >= 2 &&
+        data.storeName.size() <= 120 &&
+        data.ownerName is string &&
+        data.ownerName.size() >= 2 &&
+        data.ownerName.size() <= 100 &&
+        isValidPhone(data.phone) &&
+        (!('whatsappNumber' in data) || (
+          data.whatsappNumber is string &&
+          (data.whatsappNumber == '' || isValidPhone(data.whatsappNumber))
+        )) &&
+        data.pickupAddress is string &&
+        data.pickupAddress.size() >= 5 &&
+        data.pickupAddress.size() <= 400 &&
+        (!('city' in data) || (data.city is string && data.city.size() >= 2 && data.city.size() <= 80)) &&
+        isValidPincode(data.pickupPincode) &&
+        (!('productCategories' in data) || (
+          data.productCategories is list &&
+          data.productCategories.size() <= 15 &&
+          (data.productCategories.size() == 0 || data.productCategories[0] is string)
+        )) &&
+        (!('productDescription' in data) || (data.productDescription is string && data.productDescription.size() <= 600)) &&
+        (!('shopLogo' in data) || (data.shopLogo is string && data.shopLogo.size() <= 500000)) &&
+        (!('shopLogoLabel' in data) || (data.shopLogoLabel is string && data.shopLogoLabel.size() <= 160)) &&
+        (!('gstOrPan' in data) || (data.gstOrPan is string && data.gstOrPan.size() <= 40)) &&
+        (!('idProofPhoto' in data) || (data.idProofPhoto is string && data.idProofPhoto.size() <= 500000)) &&
+        (!('idProofLabel' in data) || (data.idProofLabel is string && data.idProofLabel.size() <= 160)) &&
+        (!('payoutAccount' in data) || (data.payoutAccount is string && data.payoutAccount.size() <= 160)) &&
+        data.status in ['pending', 'approved', 'rejected', 'suspended'];
     }
 
     function isValidOrderCreate(data) {
@@ -215,26 +301,74 @@ service cloud.firestore {
       return isOrderSeller(resource.data) &&
         (
           request.resource.data.status == resource.data.status ||
-          request.resource.data.status in ['Confirmed', 'Processing', 'Packed', 'Shipped', 'Return Approved']
+          request.resource.data.status in ['Confirmed', 'Processing', 'Packed', 'Shipped', 'Return Approved'] ||
+          (
+            resource.data.status in ['Pending', 'Placed', 'Confirmed'] &&
+            request.resource.data.status == 'Cancelled' &&
+            request.resource.data.cancelReason is string &&
+            request.resource.data.cancelReason.size() >= 5 &&
+            request.resource.data.cancelReason.size() <= 400
+          )
         ) &&
+        (!('activityHistory' in request.resource.data) || (
+          request.resource.data.activityHistory is list &&
+          request.resource.data.activityHistory.size() <= 50
+        )) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'status', 'confirmedAt', 'processingAt', 'packedAt', 'shippedAt',
-          'returnApprovedAt',
+          'status', 'confirmedAt', 'sellerAcceptedAt', 'processingAt', 'packedAt',
+          'readyForPickupAt', 'shippedAt', 'returnApprovedAt',
+          'cancelledAt', 'cancelReason', 'rejectedBySeller', 'rejectedBy',
+          'stockRestored', 'stockRestoredAt',
           'courierName', 'trackingId', 'trackingUrl', 'trackingNote',
-          'updatedAt'
+          'activityHistory', 'updatedAt'
+        ]);
+    }
+
+    function isDeliveryMilestoneMutation() {
+      return request.resource.data.status in ['Out for Delivery', 'Delivered'] ||
+        request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'deliveredAt', 'deliveryOtpVerified', 'deliveryOutForDeliveryAt',
+          'pickupScannedAt', 'pickupScannedCode', 'doorstepScannedAt',
+          'deliveryBoyId', 'deliveryBoyName', 'deliveryBoyPhone',
+          'deliveryBoyEmail', 'deliveryBoyVehicle', 'deliveryAssignedAt',
+          'deliveryBooked', 'deliveryBookedAt', 'deliveryBookingMode',
+          'providerKey', 'providerName', 'bookingId', 'deliveryCharge',
+          'deliveryAttempts', 'deliveryFailureStatus', 'deliveryFailureNote',
+          'deliveryAttemptState', 'reattemptScheduledAt', 'reattemptNote',
+          'deliveryActivityHistory', 'codCashCollected', 'codCollectionMode',
+          'riderPayoutAmount'
         ]);
     }
 
     function isRiderOrderUpdate() {
       return isAssignedRider(resource.data) &&
+        (
+          request.resource.data.status == resource.data.status ||
+          request.resource.data.status == 'Out for Delivery' ||
+          (
+            request.resource.data.status == 'Delivered' &&
+            request.resource.data.deliveryOtpVerified == true &&
+            request.resource.data.deliveredAt is string
+          )
+        ) &&
+        (!('activityHistory' in request.resource.data) || (
+          request.resource.data.activityHistory is list &&
+          request.resource.data.activityHistory.size() <= 50
+        )) &&
+        (!('deliveryActivityHistory' in request.resource.data) || (
+          request.resource.data.deliveryActivityHistory is list &&
+          request.resource.data.deliveryActivityHistory.size() <= 50
+        )) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status', 'deliveryOutForDeliveryAt', 'deliveryOtp', 'deliveryOtpVerified',
           'deliveredAt', 'pickupScannedAt', 'pickupScannedCode', 'doorstepScannedAt',
           'riderLiveLat', 'riderLiveLng', 'riderLocationUpdatedAt',
           'codCashCollected', 'codCollectionMode', 'riderPayoutAmount',
           'paymentStatus', 'paymentVerified', 'failedOtpAttempts',
-          'deliveryAttempts', 'lastFailedAttemptReason', 'lastFailedAttemptAt',
-          'trackingNote', 'coinsAwarded', 'smartCoinsEarned', 'updatedAt'
+          'deliveryAttempts', 'deliveryFailureStatus', 'deliveryFailureNote',
+          'deliveryAttemptState', 'lastFailedAttemptReason', 'lastFailedAttemptAt',
+          'activityHistory', 'deliveryActivityHistory', 'trackingNote',
+          'coinsAwarded', 'smartCoinsEarned', 'updatedAt'
         ]);
     }
 
@@ -255,7 +389,8 @@ service cloud.firestore {
         hasVerifiedEmail() &&
         resource.data.email == request.auth.token.email.lower()
       );
-      allow create, update, delete: if isValidId(adminId) && isVerifiedAdmin();
+      // Strictly Super Admin (sabreensheikh545@gmail.com / super_admin) can grant, modify, or revoke admin roles
+      allow create, update, delete: if isValidId(adminId) && isSuperAdmin();
     }
 
     // ==================== USERS & WISHLIST SUBCOLLECTION ====================
@@ -281,7 +416,12 @@ service cloud.firestore {
           // Prevent self-unblocking or status tampering
           request.resource.data.get('status', 'active') == resource.data.get('status', 'active') &&
           // Prevent self-minting Smart Coins (owner can only keep or spend coins on checkout)
-          request.resource.data.get('smartCoinsBalance', 0) <= resource.data.get('smartCoinsBalance', 0)
+          request.resource.data.get('smartCoinsBalance', 0) <= resource.data.get('smartCoinsBalance', 0) &&
+          // Validate private customer search history array bounds
+          (!('recentSearches' in request.resource.data) || (
+            request.resource.data.recentSearches is list &&
+            request.resource.data.recentSearches.size() <= 10
+          ))
         ) || (
           // Allow approved riders / sellers completing delivery to credit order & referral Smart Coins
           (isApprovedRider() || isApprovedSeller()) &&
@@ -296,33 +436,93 @@ service cloud.firestore {
       match /wishlist/{itemId} {
         allow read, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
       }
+
+      match /addresses/{addressId} {
+        allow read, write: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isVerifiedAdmin());
+      }
     }
 
-    // ==================== USER CARTS, WISHLISTS & ADDRESSES ====================
+    // ==================== USER CARTS, WISHLISTS & ADDRESSES (STRICTLY PRIVATE PII) ====================
     match /user_carts/{userId} {
-      allow read, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow get, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow list: if isVerifiedAdmin();
     }
 
     match /wishlists/{userId} {
-      allow read, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow get, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow list: if isVerifiedAdmin();
     }
 
     match /user_addresses/{userId} {
-      allow read, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow get, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow list: if isVerifiedAdmin();
     }
 
-    // ==================== PUBLIC CATALOG (CATEGORIES & PRODUCTS) ====================
+    match /search_history/{userId} {
+      allow get, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow list: if isVerifiedAdmin();
+    }
+
+    // ==================== ACCOUNT DELETION COMPLIANCE REQUESTS ====================
+    match /account_deletion_requests/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow list: if isVerifiedAdmin();
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'requested' &&
+        (!('email' in request.resource.data) ||
+          request.resource.data.email.lower() != 'sabreensheikh545@gmail.com');
+      allow update: if isValidId(userId) && (
+        isVerifiedAdmin() || (
+          isOwner(userId) &&
+          request.resource.data.userId == request.auth.uid &&
+          request.resource.data.status in ['requested', 'cancelled']
+        )
+      );
+      allow delete: if false; // Retained for legal/tax compliance audit integrity
+    }
+
+    // ==================== PUBLIC CATALOG (CATEGORIES, BRANDS & PRODUCTS) ====================
     match /categories/{categoryId} {
       allow read: if true;
       allow write: if isValidId(categoryId) && isVerifiedAdmin();
     }
 
-    match /products/{productId} {
+    match /brands/{brandId} {
       allow read: if true;
+      allow create, update, delete: if isValidId(brandId) && isVerifiedAdmin();
+    }
+
+    match /products/{productId} {
+      // Unapproved/rejected seller products and hidden items cannot be publicly fetched or queried
+      allow get: if (
+        resource.data.get('approvalStatus', 'approved') == 'approved' &&
+        resource.data.get('isVisible', true) != false
+      ) || isVerifiedAdmin() || (
+        isSignedIn() &&
+        'sellerId' in resource.data &&
+        resource.data.sellerId == request.auth.uid
+      );
+      allow list: if isVerifiedAdmin() || (
+        isSignedIn() &&
+        'sellerId' in resource.data &&
+        resource.data.sellerId == request.auth.uid
+      ) || (
+        resource.data.approvalStatus == 'approved'
+      );
       allow create: if isValidId(productId) && isValidProductData(request.resource.data) && (
         isVerifiedAdmin() || (
           isApprovedSeller() &&
-          request.resource.data.sellerId == request.auth.uid
+          request.resource.data.sellerId == request.auth.uid &&
+          (!('sellerEmail' in request.resource.data) ||
+            request.auth.token.email == null ||
+            request.resource.data.sellerEmail.lower() == request.auth.token.email.lower()) &&
+          // External seller products must enter moderation queue as 'pending' and cannot self-feature
+          request.resource.data.get('approvalStatus', 'pending') == 'pending' &&
+          request.resource.data.get('isFeatured', false) == false &&
+          !('moderatedBy' in request.resource.data) &&
+          !('moderatedAt' in request.resource.data)
         )
       );
       allow update: if isValidId(productId) && (
@@ -331,13 +531,30 @@ service cloud.firestore {
           isApprovedSeller() &&
           resource.data.sellerId == request.auth.uid &&
           request.resource.data.sellerId == resource.data.sellerId &&
-          isValidProductData(request.resource.data)
+          isValidProductData(request.resource.data) &&
+          // Sellers cannot self-approve products or toggle Featured status
+          (
+            request.resource.data.get('approvalStatus', 'approved') == resource.data.get('approvalStatus', 'approved') ||
+            (resource.data.get('approvalStatus', 'approved') == 'rejected' &&
+              request.resource.data.get('approvalStatus', 'pending') == 'pending')
+          ) &&
+          request.resource.data.get('isFeatured', false) == resource.data.get('isFeatured', false) &&
+          request.resource.data.get('moderatedBy', '') == resource.data.get('moderatedBy', '') &&
+          request.resource.data.get('moderatedAt', '') == resource.data.get('moderatedAt', '') &&
+          request.resource.data.get('moderationReason', '') == resource.data.get('moderationReason', '')
         ) || (
           // Authenticated buyers adjusting stock during atomic order placement / cancel / return
           isSignedIn() &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'warehouseStock', 'updatedAt']) &&
           request.resource.data.stock is number &&
           request.resource.data.stock >= 0
+        ) || (
+          // Authenticated buyers monotonically incrementing real product orderCount on checkout
+          isSignedIn() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['orderCount', 'updatedAt']) &&
+          request.resource.data.orderCount is number &&
+          request.resource.data.orderCount >= resource.data.get('orderCount', 0) &&
+          request.resource.data.orderCount <= resource.data.get('orderCount', 0) + 99
         ) || (
           // Verified buyer updating aggregate product rating & review count after posting a review
           isSignedIn() &&
@@ -363,9 +580,17 @@ service cloud.firestore {
         isOrderOwner(resource.data) ||
         isOrderSeller(resource.data) ||
         isAssignedRider(resource.data);
-      allow create: if isValidId(orderId) && isSignedIn() && isValidOrderCreate(request.resource.data);
-      allow update: if isValidId(orderId) && (
-        isVerifiedAdmin() ||
+      allow create: if isValidId(orderId) &&
+        isSignedIn() &&
+        isNotSuspendedUser() &&
+        isValidOrderCreate(request.resource.data);
+      allow update: if isValidId(orderId) &&
+        preservesOnlinePaymentVerification() && (
+        // Super Admin / Master Admin (sabreensheikh545@gmail.com) has full authority including delivery milestones & completion
+        isSuperAdmin() ||
+        // Non-super verified admins may update non-delivery admin fields only (cannot alter delivery milestones or force Delivered)
+        (isVerifiedAdmin() && !isDeliveryMilestoneMutation()) ||
+        // Assigned delivery partner may update delivery milestones & OTP-verified completion
         isRiderOrderUpdate() ||
         isSellerOrderUpdate() ||
         isCustomerOrderCancel() ||
@@ -373,7 +598,7 @@ service cloud.firestore {
         isCustomerOrderStockRestoreMark() ||
         isCustomerOrderRefundRequest()
       );
-      allow delete: if isValidId(orderId) && isVerifiedAdmin();
+      allow delete: if isValidId(orderId) && isSuperAdmin();
     }
 
     // ==================== PAYMENTS LEDGER (payments/{paymentId}) ====================
@@ -386,7 +611,12 @@ service cloud.firestore {
         request.resource.data.amount >= 0 &&
         request.resource.data.status in ['PAID', 'VERIFIED', 'FAILED', 'CANCELLED', 'COD'];
       allow update: if isValidId(paymentId) && (
-        isVerifiedAdmin() || (
+        (
+          isVerifiedAdmin() &&
+          // Never allow manually flipping a FAILED or CANCELLED payment to PAID or VERIFIED
+          !(resource.data.status in ['FAILED', 'CANCELLED'] &&
+            request.resource.data.status in ['PAID', 'VERIFIED'])
+        ) || (
           isSignedIn() &&
           resource.data.userId == request.auth.uid &&
           request.resource.data.userId == resource.data.userId &&
@@ -442,8 +672,7 @@ service cloud.firestore {
         request.resource.data.userId == request.auth.uid &&
         request.resource.data.amount is number &&
         request.resource.data.amount >= 0;
-      allow update: if isValidId(logId) && isVerifiedAdmin();
-      allow delete: if false; // Immutable payment audit trail
+      allow update, delete: if false; // Strictly immutable payment verification audit trail
     }
 
     // ==================== ADMIN ACTIVITY AUDIT LOGS (admin_logs) ====================
@@ -468,25 +697,109 @@ service cloud.firestore {
 
     // ==================== SELLERS & PAYOUTS ====================
     match /sellers/{sellerId} {
-      allow read: if true;
+      // Strictly private: users can read ONLY their own seller application; Master Admin & active admins can review all applications
+      allow read: if isValidId(sellerId) && (isOwner(sellerId) || isVerifiedAdmin());
       allow create: if isValidId(sellerId) &&
         isOwner(sellerId) &&
+        isValidSellerApplication(request.resource.data, sellerId) &&
         request.resource.data.status == 'pending' &&
         (!('commissionPercent' in request.resource.data) || request.resource.data.commissionPercent == null) &&
         (!('totalPaidOut' in request.resource.data) || request.resource.data.totalPaidOut == 0) &&
-        isValidPhone(request.resource.data.phone) &&
-        isValidPincode(request.resource.data.pickupPincode);
+        (!('pendingPayoutAmount' in request.resource.data) || request.resource.data.pendingPayoutAmount == 0) &&
+        (!('payoutStatus' in request.resource.data) || request.resource.data.payoutStatus == 'none') &&
+        !('commissionUpdatedBy' in request.resource.data) &&
+        !('commissionUpdatedAt' in request.resource.data) &&
+        !('approvedAt' in request.resource.data) &&
+        !('suspendedAt' in request.resource.data) &&
+        !('reviewedBy' in request.resource.data) &&
+        !('statusUpdatedBy' in request.resource.data);
       allow update: if isValidId(sellerId) && (
-        // Strictly Master Admin (sabreensheikh545@gmail.com) can Approve, Reject, Suspend, Reactivate, set commissionPercent, or settle payouts
+        // Master Admin (sabreensheikh545@gmail.com) has full approval, commission, and settlement authority
         isMasterAdmin() || (
+          // Active admins in `admins` collection can review application status while commission & payout totals stay Master-Admin-only
           isVerifiedAdmin() &&
-          request.resource.data.status == resource.data.status &&
+          request.resource.data.status in ['pending', 'approved', 'rejected', 'suspended'] &&
           request.resource.data.get('commissionPercent', null) == resource.data.get('commissionPercent', null) &&
-          request.resource.data.get('totalPaidOut', 0) == resource.data.get('totalPaidOut', 0)
+          request.resource.data.get('commissionUpdatedBy', '') == resource.data.get('commissionUpdatedBy', '') &&
+          request.resource.data.get('commissionUpdatedAt', '') == resource.data.get('commissionUpdatedAt', '') &&
+          request.resource.data.get('totalPaidOut', 0) == resource.data.get('totalPaidOut', 0) &&
+          request.resource.data.get('lastPayoutPaidAt', '') == resource.data.get('lastPayoutPaidAt', '')
         ) || (
+          // Seller owner updating their own profile or resubmitting a rejected application (NEVER allowed to self-approve or edit commission/settlements)
           isOwner(sellerId) &&
+          isValidSellerApplication(request.resource.data, sellerId) &&
+          (
+            resource.data.get('applicationId', '') == '' ||
+            request.resource.data.get('applicationId', '') == resource.data.get('applicationId', '')
+          ) &&
           request.resource.data.get('commissionPercent', null) == resource.data.get('commissionPercent', null) &&
-          request.resource.data.get('totalPaidOut', 0) == resource.data.get('totalPaidOut', 0) && (
+          request.resource.data.get('commissionUpdatedBy', '') == resource.data.get('commissionUpdatedBy', '') &&
+          request.resource.data.get('commissionUpdatedAt', '') == resource.data.get('commissionUpdatedAt', '') &&
+          request.resource.data.get('totalPaidOut', 0) == resource.data.get('totalPaidOut', 0) &&
+          request.resource.data.get('lastPayoutPaidAt', '') == resource.data.get('lastPayoutPaidAt', '') &&
+          request.resource.data.get('approvedAt', '') == resource.data.get('approvedAt', '') &&
+          request.resource.data.get('suspendedAt', '') == resource.data.get('suspendedAt', '') &&
+          request.resource.data.get('reviewedBy', '') == resource.data.get('reviewedBy', '') &&
+          request.resource.data.get('statusUpdatedBy', '') == resource.data.get('statusUpdatedBy', '') &&
+          (
+            request.resource.data.get('payoutStatus', 'none') == resource.data.get('payoutStatus', 'none') ||
+            (resource.data.status == 'approved' && request.resource.data.get('payoutStatus', 'none') == 'requested')
+          ) &&
+          (
+            request.resource.data.status == resource.data.status ||
+            (resource.data.status == 'rejected' && request.resource.data.status == 'pending')
+          )
+        ) || (
+          // Approved seller submitting a payout request on their own seller doc (commission & totalPaidOut strictly immutable)
+          isOwner(sellerId) &&
+          resource.data.status == 'approved' &&
+          request.resource.data.status == 'approved' &&
+          request.resource.data.payoutStatus == 'requested' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'payoutAccount', 'pendingPayoutAmount', 'payoutStatus', 'payoutRequestedAt', 'payoutHistory', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isValidId(sellerId) && isMasterAdmin();
+    }
+
+    // Privacy-safe duplicate mobile index (stores ONLY ownerUid + updatedAt; zero PII, no listing by non-admins)
+    match /seller_phone_index/{phoneKey} {
+      allow get: if isSignedIn() && isValidPhone(phoneKey);
+      allow list: if isVerifiedAdmin();
+      allow create: if isSignedIn() &&
+        isValidPhone(phoneKey) &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.keys().hasOnly(['ownerUid', 'updatedAt']);
+      allow update: if isVerifiedAdmin() || (
+        isSignedIn() &&
+        isValidPhone(phoneKey) &&
+        resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.keys().hasOnly(['ownerUid', 'updatedAt'])
+      );
+      allow delete: if isMasterAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+    }
+
+    // Privacy-safe public storefront seller directory (strictly NO phone, email, address, GST, ID proof, or bank/UPI)
+    match /public_sellers/{sellerId} {
+      allow read: if true;
+      allow create: if isValidId(sellerId) && (
+        isVerifiedAdmin() || (
+          isOwner(sellerId) &&
+          request.resource.data.status == 'pending' &&
+          request.resource.data.keys().hasOnly([
+            'id', 'uid', 'storeName', 'city', 'shopLogo', 'productCategories', 'status', 'updatedAt'
+          ])
+        )
+      );
+      allow update: if isValidId(sellerId) && (
+        isVerifiedAdmin() || (
+          isOwner(sellerId) &&
+          request.resource.data.keys().hasOnly([
+            'id', 'uid', 'storeName', 'city', 'shopLogo', 'productCategories', 'status', 'updatedAt'
+          ]) &&
+          (
             request.resource.data.status == resource.data.status ||
             (resource.data.status == 'rejected' && request.resource.data.status == 'pending')
           )
@@ -502,9 +815,13 @@ service cloud.firestore {
         request.resource.data.sellerId == request.auth.uid &&
         request.resource.data.status == 'pending' &&
         request.resource.data.amount is number &&
-        request.resource.data.amount > 0;
-      // Strictly Master Admin (sabreensheikh545@gmail.com) can Approve/Pay or Reject seller payouts
-      allow update, delete: if isValidId(reqId) && isMasterAdmin();
+        request.resource.data.amount > 0 &&
+        !('paidAt' in request.resource.data) &&
+        !('paidBy' in request.resource.data) &&
+        !('utrNumber' in request.resource.data) &&
+        !('rejectedBy' in request.resource.data);
+      // Strictly Super Admin / Master Admin (sabreensheikh545@gmail.com) can Approve/Pay or Reject seller settlements
+      allow update, delete: if isValidId(reqId) && isSuperAdmin();
     }
 
     // ==================== PROMOS, SETTINGS, SUPPORT, REVIEWS & Q&A ====================
@@ -514,7 +831,11 @@ service cloud.firestore {
       allow update: if isValidId(promoId) && (
         isVerifiedAdmin() || (
           isSignedIn() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount', 'updatedAt'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount', 'usageByUser', 'updatedAt']) &&
+          request.resource.data.usedCount is number &&
+          request.resource.data.usedCount >= resource.data.get('usedCount', 0) &&
+          request.resource.data.get('usageByUser', {}).diff(resource.data.get('usageByUser', {})).affectedKeys().hasOnly([request.auth.uid]) &&
+          request.resource.data.get('usageByUser', {}).get(request.auth.uid, 0) >= resource.data.get('usageByUser', {}).get(request.auth.uid, 0)
         )
       );
     }
@@ -522,34 +843,75 @@ service cloud.firestore {
     match /settings/{settingId} {
       allow read: if true;
       allow create, update: if isValidId(settingId) && (
-        isMasterAdmin() || (
-          isVerifiedAdmin() && (
+        // Super Admin / Master Admin (sabreensheikh545@gmail.com) has exclusive authority to change global or category-wise commission rates
+        (
+          isSuperAdmin() &&
+          (!('defaultSellerCommissionPercent' in request.resource.data) || (
+            request.resource.data.defaultSellerCommissionPercent is number &&
+            request.resource.data.defaultSellerCommissionPercent >= 0 &&
+            request.resource.data.defaultSellerCommissionPercent <= 50
+          )) &&
+          (!('categoryCommissions' in request.resource.data) ||
+            request.resource.data.categoryCommissions is map)
+        ) || (
+          isVerifiedAdmin() &&
+          settingId != 'logistics' && (
             settingId != 'store' ||
             (
               resource != null &&
               request.resource.data.get('defaultSellerCommissionPercent', 0) ==
-                resource.data.get('defaultSellerCommissionPercent', 0)
+                resource.data.get('defaultSellerCommissionPercent', 0) &&
+              request.resource.data.get('categoryCommissions', {}) ==
+                resource.data.get('categoryCommissions', {}) &&
+              request.resource.data.get('commissionUpdatedBy', '') ==
+                resource.data.get('commissionUpdatedBy', '')
             )
           )
         )
       );
-      allow delete: if isValidId(settingId) && isMasterAdmin();
+      allow delete: if isValidId(settingId) && isSuperAdmin();
     }
 
     match /support_tickets/{ticketId} {
+      // Strictly private: customers can ONLY read their own tickets (never other customers' complaints or phone numbers); Master Admin & verified admins can manage all tickets
       allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow create: if isValidId(ticketId) &&
         isSignedIn() &&
-        request.resource.data.userId == request.auth.uid;
+        isNotSuspendedUser() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'Open' &&
+        request.resource.data.ticketNumber is string &&
+        request.resource.data.ticketNumber.matches('^SB-TKT-[A-Z0-9]{6}$') &&
+        request.resource.data.subject is string &&
+        request.resource.data.subject.size() >= 4 &&
+        request.resource.data.subject.size() <= 160 &&
+        request.resource.data.message is string &&
+        request.resource.data.message.size() >= 10 &&
+        request.resource.data.message.size() <= 1500 &&
+        (!('adminReply' in request.resource.data) || request.resource.data.adminReply == '') &&
+        !('repliedBy' in request.resource.data) &&
+        !('repliedAt' in request.resource.data) &&
+        !('resolvedAt' in request.resource.data);
       allow update: if isValidId(ticketId) && (
-        isVerifiedAdmin() || (
+        // Master Admin (sabreensheikh545@gmail.com) & verified admins can reply and resolve tickets
+        (
+          isVerifiedAdmin() &&
+          request.resource.data.status in ['Open', 'In Progress', 'Resolved']
+        ) || (
+          // Ticket owner can only append/edit their message while Open; cannot forge admin replies or alter status/ticketNumber
           isSignedIn() &&
           resource.data.userId == request.auth.uid &&
+          resource.data.status == 'Open' &&
           request.resource.data.userId == resource.data.userId &&
-          request.resource.data.status == resource.data.status
+          request.resource.data.status == resource.data.status &&
+          request.resource.data.ticketNumber == resource.data.ticketNumber &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['message', 'updatedAt']) &&
+          request.resource.data.message is string &&
+          request.resource.data.message.size() >= 10 &&
+          request.resource.data.message.size() <= 1500
         )
       );
-      allow delete: if isValidId(ticketId) && isVerifiedAdmin();
+      allow delete: if isValidId(ticketId) && isMasterAdmin();
     }
 
     match /reviews/{reviewId} {
@@ -642,7 +1004,8 @@ service cloud.firestore {
     }
 
     match /support_chats/{chatUserId} {
-      allow read, create, update: if isValidId(chatUserId) && (isVerifiedAdmin() || isOwner(chatUserId));
+      allow get, create, update: if isValidId(chatUserId) && (isVerifiedAdmin() || isOwner(chatUserId));
+      allow list: if isVerifiedAdmin();
       allow delete: if isValidId(chatUserId) && isVerifiedAdmin();
     }
 

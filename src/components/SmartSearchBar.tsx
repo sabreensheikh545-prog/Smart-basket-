@@ -6,8 +6,23 @@ import {
   getRecentSearchesLocal,
   removeRecentSearchLocal,
 } from '../store/localStore';
-import { Category, Product, formatINR } from '../types';
+import {
+  Category,
+  Product,
+  formatINR,
+  getDiscountPercent,
+  getEffectiveMrp,
+  isProductStorefrontVisible,
+} from '../types';
 import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
+import {
+  evaluateProductSearchMatch,
+  findDidYouMeanSuggestion,
+  getEffectiveProductBrand,
+  getEffectiveProductCategoryPath,
+  getEffectiveProductSku,
+  matchCategoryWithTypoTolerance,
+} from '../utils/productSearch';
 
 interface Props {
   value: string;
@@ -20,6 +35,11 @@ interface Props {
   variant?: 'desktop' | 'mobile';
   lang?: AppLanguage;
   onNotify?: (text: string, type?: 'info' | 'success' | 'error') => void;
+  userScope?: string;
+  recentSearches?: string[];
+  onAddRecentSearch?: (term: string) => void;
+  onRemoveRecentSearch?: (term: string) => void;
+  onClearRecentSearches?: () => void;
 }
 
 interface SpeechRecognitionResultItem {
@@ -55,9 +75,57 @@ export const SmartSearchBar: React.FC<Props> = ({
   variant = 'desktop',
   lang = 'en',
   onNotify,
+  userScope = '',
+  recentSearches: controlledRecentSearches,
+  onAddRecentSearch,
+  onRemoveRecentSearch,
+  onClearRecentSearches,
 }) => {
   const [open, setOpen] = useState(false);
-  const [recentSearches, setRecentSearches] = useState<string[]>(() => getRecentSearchesLocal());
+  const [localRecentSearches, setLocalRecentSearches] = useState<string[]>(() =>
+    getRecentSearchesLocal(userScope)
+  );
+
+  useEffect(() => {
+    if (!controlledRecentSearches) {
+      setLocalRecentSearches(getRecentSearchesLocal(userScope));
+    }
+  }, [userScope, controlledRecentSearches]);
+
+  const recentSearches = controlledRecentSearches ?? localRecentSearches;
+
+  const pushRecentSearch = useCallback(
+    (term: string) => {
+      const clean = term.trim();
+      if (clean.length < 2) return;
+      if (onAddRecentSearch) {
+        onAddRecentSearch(clean);
+      } else {
+        setLocalRecentSearches(addRecentSearchLocal(clean, userScope));
+      }
+    },
+    [onAddRecentSearch, userScope]
+  );
+
+  const handleRemoveRecent = useCallback(
+    (term: string) => {
+      if (onRemoveRecentSearch) {
+        onRemoveRecentSearch(term);
+      } else {
+        setLocalRecentSearches(removeRecentSearchLocal(term, userScope));
+      }
+    },
+    [onRemoveRecentSearch, userScope]
+  );
+
+  const handleClearRecent = useCallback(() => {
+    if (onClearRecentSearches) {
+      onClearRecentSearches();
+    } else {
+      clearRecentSearchesLocal(userScope);
+      setLocalRecentSearches([]);
+    }
+  }, [onClearRecentSearches, userScope]);
 
   // Voice Search Modal & Live Transcript State
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
@@ -103,13 +171,13 @@ export const SmartSearchBar: React.FC<Props> = ({
     (term: string) => {
       const clean = term.trim();
       if (clean.length >= 2) {
-        setRecentSearches(addRecentSearchLocal(clean));
+        pushRecentSearch(clean);
       }
       onChange(clean);
       onSubmitSearch(clean);
       setOpen(false);
     },
-    [onChange, onSubmitSearch]
+    [onChange, onSubmitSearch, pushRecentSearch]
   );
 
   const closeVoiceModal = useCallback(() => {
@@ -151,26 +219,59 @@ export const SmartSearchBar: React.FC<Props> = ({
     };
   }, [stopRecognition]);
 
+  // Defense-in-depth: never expose pending or rejected products in autocomplete
+  const visibleProducts = useMemo(
+    () => products.filter((p) => isProductStorefrontVisible(p)),
+    [products]
+  );
+
   const cleanQuery = value.trim().toLowerCase();
 
   const matchingCategories = useMemo(() => {
     if (!cleanQuery) return categories.slice(0, 6);
-    return categories.filter((c) => c.name.toLowerCase().includes(cleanQuery)).slice(0, 4);
+    return categories
+      .map((c) => ({ cat: c, score: matchCategoryWithTypoTolerance(c, cleanQuery) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 4)
+      .map((entry) => entry.cat);
   }, [categories, cleanQuery]);
 
-  const matchingProducts = useMemo(() => {
+  const matchingProductEntries = useMemo(() => {
     if (!cleanQuery) return [];
-    return products
-      .filter((p) => {
-        const catName = categories.find((c) => c.id === p.cat_id)?.name?.toLowerCase() || '';
-        return (
-          p.name.toLowerCase().includes(cleanQuery) ||
-          p.description.toLowerCase().includes(cleanQuery) ||
-          catName.includes(cleanQuery)
-        );
-      })
+    return visibleProducts
+      .map((prod) => ({
+        prod,
+        match: evaluateProductSearchMatch(prod, cleanQuery, categories),
+      }))
+      .filter((entry) => entry.match.matched)
+      .sort((a, b) => b.match.score - a.match.score)
       .slice(0, 6);
-  }, [products, categories, cleanQuery]);
+  }, [visibleProducts, categories, cleanQuery]);
+
+  const matchingBrands = useMemo(() => {
+    if (!cleanQuery || cleanQuery.length < 2) return [];
+    const seen = new Set<string>();
+    const results: string[] = [];
+    for (const entry of matchingProductEntries) {
+      const brand = getEffectiveProductBrand(entry.prod);
+      if (!brand) continue;
+      const key = brand.toLowerCase();
+      if (!seen.has(key) && (key.includes(cleanQuery) || entry.match.matchedField === 'brand')) {
+        seen.add(key);
+        results.push(brand);
+        if (results.length >= 4) break;
+      }
+    }
+    return results;
+  }, [matchingProductEntries, cleanQuery]);
+
+  const didYouMeanTerm = useMemo(() => {
+    if (!cleanQuery || cleanQuery.length < 3) return null;
+    const hasExactMatch = matchingProductEntries.some((e) => !e.match.isFuzzyMatch);
+    if (hasExactMatch && matchingProductEntries.length > 0) return null;
+    return findDidYouMeanSuggestion(value, visibleProducts, categories);
+  }, [cleanQuery, value, matchingProductEntries, visibleProducts, categories]);
 
   const ensureMicrophonePermission = useCallback(
     async (lang: VoiceLang): Promise<{ granted: boolean; errorMessage?: string }> => {
@@ -451,7 +552,9 @@ export const SmartSearchBar: React.FC<Props> = ({
           type="text"
           value={value}
           onFocus={() => {
-            setRecentSearches(getRecentSearchesLocal());
+            if (!controlledRecentSearches) {
+              setLocalRecentSearches(getRecentSearchesLocal(userScope));
+            }
             setOpen(true);
           }}
           onChange={(e) => {
@@ -515,8 +618,8 @@ export const SmartSearchBar: React.FC<Props> = ({
 
       {/* Live Autocomplete Dropdown */}
       {open && (
-        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden text-slate-900 max-h-[70vh] overflow-y-auto">
-          {/* Recent Search Chips */}
+        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden text-slate-900 max-h-[72vh] overflow-y-auto">
+          {/* Per-User Recent Searches with Clear History */}
           {recentSearches.length > 0 && (
             <div className="px-3.5 py-3 border-b border-slate-100">
               <div className="flex items-center justify-between mb-2">
@@ -525,13 +628,10 @@ export const SmartSearchBar: React.FC<Props> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    clearRecentSearchesLocal();
-                    setRecentSearches([]);
-                  }}
+                  onClick={handleClearRecent}
                   className="text-[11px] font-bold text-[#2874F0] hover:underline"
                 >
-                  {t(lang, 'clearAll')}
+                  {lang === 'hi' ? 'इतिहास साफ़ करें' : 'Clear History'}
                 </button>
               </div>
               <div className="flex flex-wrap gap-1.5">
@@ -551,7 +651,7 @@ export const SmartSearchBar: React.FC<Props> = ({
                     <button
                       type="button"
                       aria-label={`Remove ${term} from recent searches`}
-                      onClick={() => setRecentSearches(removeRecentSearchLocal(term))}
+                      onClick={() => handleRemoveRecent(term)}
                       className="px-1.5 py-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
                     >
                       <i className="fa-solid fa-xmark text-[10px]"></i>
@@ -562,30 +662,77 @@ export const SmartSearchBar: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Matching Real Firestore Products */}
+          {/* Typo Suggestion ("Did you mean ...?") */}
+          {cleanQuery.length >= 3 && didYouMeanTerm && (
+            <div className="px-3.5 py-2 bg-blue-50/60 border-b border-blue-100 flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-600">
+                {lang === 'hi' ? 'क्या आपका मतलब यह था:' : 'Did you mean:'}{' '}
+                <button
+                  type="button"
+                  onClick={() => commitSearch(didYouMeanTerm)}
+                  className="font-extrabold text-[#2874F0] hover:underline"
+                >
+                  {didYouMeanTerm}
+                </button>
+                ?
+              </span>
+            </div>
+          )}
+
+          {/* Matching Brands */}
+          {matchingBrands.length > 0 && (
+            <div className="px-3.5 py-2 border-b border-slate-100 flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-bold text-slate-400 mr-1">
+                {lang === 'hi' ? 'ब्रांड:' : 'Brands:'}
+              </span>
+              {matchingBrands.map((brand) => (
+                <button
+                  key={brand}
+                  type="button"
+                  onClick={() => commitSearch(brand)}
+                  className="px-2 py-0.5 rounded bg-blue-50 text-[#2874F0] hover:bg-blue-100 text-[11px] font-bold transition"
+                >
+                  {brand}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Matching Real Firestore Products (Typo-Tolerant & SKU/ID/Brand/Category Indexed) */}
           {cleanQuery.length > 0 && (
             <div className="py-1.5">
-              {matchingProducts.length > 0 ? (
+              {matchingProductEntries.length > 0 ? (
                 <>
-                  <p className="px-3.5 py-1 text-[11px] font-bold text-slate-400">
-                    {t(lang, 'matchingProducts')}
-                  </p>
+                  <div className="px-3.5 py-1 flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-bold text-slate-400">
+                      {t(lang, 'matchingProducts')}
+                    </p>
+                    {matchingProductEntries.every((e) => e.match.isFuzzyMatch) && (
+                      <span className="text-[10px] font-semibold text-[#2874F0]">
+                        {lang === 'hi' ? 'मिलते-जुलते परिणाम' : 'Close spelling matches'}
+                      </span>
+                    )}
+                  </div>
                   <div className="divide-y divide-slate-100">
-                    {matchingProducts.map((prod) => {
-                      const rawCatName =
-                        categories.find((c) => c.id === prod.cat_id)?.name || 'Smart Basket';
-                      const catName =
-                        rawCatName === 'Smart Basket'
-                          ? rawCatName
-                          : getLocalizedCategoryName(rawCatName, lang);
+                    {matchingProductEntries.map(({ prod, match }) => {
+                      const { categoryName, subcategoryName } = getEffectiveProductCategoryPath(
+                        prod,
+                        categories
+                      );
+                      const catLabel = categoryName
+                        ? getLocalizedCategoryName(categoryName, lang)
+                        : 'Smart Basket';
+                      const brand = getEffectiveProductBrand(prod);
+                      const sku = getEffectiveProductSku(prod);
+                      const mrp = getEffectiveMrp(prod.price, prod.mrp);
+                      const discount = getDiscountPercent(prod.price, mrp);
+
                       return (
                         <button
                           key={prod.docId || prod.id}
                           type="button"
                           onClick={() => {
-                            setRecentSearches(
-                              addRecentSearchLocal(prod.name.split(' ').slice(0, 3).join(' '))
-                            );
+                            pushRecentSearch(prod.name.split(' ').slice(0, 3).join(' '));
                             setOpen(false);
                             onSelectProduct(prod);
                           }}
@@ -608,12 +755,24 @@ export const SmartSearchBar: React.FC<Props> = ({
                               {prod.name}
                             </p>
                             <p className="text-[11px] text-slate-500 truncate">
-                              {lang === 'hi' ? `${catName} में` : `in ${catName}`}
+                              {brand ? `${brand} · ` : ''}
+                              {catLabel}
+                              {subcategoryName ? ` / ${subcategoryName}` : ''}
+                              {(match.matchedField === 'sku' || match.matchedField === 'id') && sku
+                                ? ` · ${sku}`
+                                : ''}
                             </p>
                           </div>
-                          <span className="text-xs font-extrabold font-mono text-slate-900 tabular-nums shrink-0">
-                            {formatINR(prod.price)}
-                          </span>
+                          <div className="text-right shrink-0">
+                            <span className="block text-xs font-extrabold font-mono text-slate-900 tabular-nums">
+                              {formatINR(prod.price)}
+                            </span>
+                            {discount > 0 && (
+                              <span className="block text-[10px] font-bold text-[#2E7D32] tabular-nums">
+                                {discount}% off
+                              </span>
+                            )}
+                          </div>
                         </button>
                       );
                     })}
@@ -629,10 +788,38 @@ export const SmartSearchBar: React.FC<Props> = ({
                   </button>
                 </>
               ) : (
-                <div className="px-4 py-4 text-center text-xs text-slate-500">
-                  {lang === 'hi'
-                    ? `"${value.trim()}" के लिए कोई सीधा प्रोडक्ट नहीं मिला। कैटलॉग में खोजने के लिए Enter दबाएं।`
-                    : `No direct product matches for "${value.trim()}". Press Enter to search catalog.`}
+                <div className="px-4 py-5 text-center space-y-2">
+                  <div className="w-9 h-9 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
+                    <i className="fa-solid fa-magnifying-glass text-sm"></i>
+                  </div>
+                  <p className="text-xs font-bold text-slate-800">
+                    {lang === 'hi'
+                      ? `"${value.trim()}" के लिए कोई प्रोडक्ट नहीं मिला`
+                      : `No products matched "${value.trim()}"`}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {lang === 'hi'
+                      ? 'कृपया वर्तनी जांचें, ब्रांड/SKU/प्रोडक्ट आईडी से खोजें, या नीचे से कैटेगरी चुनें।'
+                      : 'Check spelling, search by Brand, Category, SKU, or Product ID, or browse categories below.'}
+                  </p>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    {didYouMeanTerm && (
+                      <button
+                        type="button"
+                        onClick={() => commitSearch(didYouMeanTerm)}
+                        className="px-3 py-1.5 rounded-md bg-[#2874F0] text-white text-[11px] font-bold hover:bg-[#1e60d5] transition"
+                      >
+                        {lang === 'hi' ? `"${didYouMeanTerm}" खोजें` : `Search "${didYouMeanTerm}"`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onChange('')}
+                      className="px-3 py-1.5 rounded-md border border-slate-300 text-slate-700 text-[11px] font-bold hover:bg-slate-50 transition"
+                    >
+                      {lang === 'hi' ? 'खोज साफ़ करें' : 'Clear Search'}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

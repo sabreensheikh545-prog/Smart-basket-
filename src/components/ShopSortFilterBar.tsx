@@ -6,25 +6,48 @@ import {
   EMPTY_CATALOG_FILTERS,
   PriceRangeBucket,
   Product,
+  checkPincodeServiceability,
+  getDiscountPercent,
+  getEffectiveMrp,
+  isProductStorefrontVisible,
 } from '../types';
 import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
+import {
+  DISCOVERY_CATEGORY_GROUPS,
+  evaluateProductSearchMatch,
+  extractCatalogBrands,
+  getEffectiveProductBrand,
+  productMatchesDiscoveryCategoryKey,
+  productMatchesSubcategoryFilter,
+} from '../utils/productSearch';
 
 export interface ProductReviewStatSummary {
   avg: number;
   count: number;
 }
 
-export const SORT_OPTIONS: { id: CatalogSortOption; label: string }[] = [
-  { id: 'relevance', label: 'Relevance' },
-  { id: 'price_asc', label: 'Price: Low to High' },
-  { id: 'price_desc', label: 'Price: High to Low' },
-  { id: 'top_rated', label: 'Top Rated' },
+export const SORT_OPTIONS: { id: CatalogSortOption; label: string; hiLabel: string; hint?: string }[] = [
+  { id: 'relevance', label: 'Relevance', hiLabel: 'प्रासंगिकता' },
+  { id: 'popularity', label: 'Popularity', hiLabel: 'लोकप्रियता (अधिक ऑर्डर)', hint: 'Based on real orders' },
+  { id: 'price_asc', label: 'Price: Low to High', hiLabel: 'कीमत: कम से ज़्यादा' },
+  { id: 'price_desc', label: 'Price: High to Low', hiLabel: 'कीमत: ज़्यादा से कम' },
+  { id: 'top_rated', label: 'Highest Rated', hiLabel: 'उच्चतम रेटेड' },
+  { id: 'newest', label: 'New Arrivals', hiLabel: 'नए उत्पाद' },
+  { id: 'best_discount', label: 'Best Discounts', hiLabel: 'सर्वोत्तम छूट' },
 ];
 
 export const PRICE_RANGE_OPTIONS: { id: PriceRangeBucket; label: string }[] = [
   { id: 'under_500', label: 'Under ₹500' },
   { id: '500_2000', label: '₹500 – ₹2,000' },
   { id: 'above_2000', label: 'Above ₹2,000' },
+];
+
+export const DISCOUNT_FILTER_OPTIONS: { value: number; label: string; hiLabel: string }[] = [
+  { value: 50, label: '50% Off or more', hiLabel: '50% या अधिक छूट' },
+  { value: 30, label: '30% Off or more', hiLabel: '30% या अधिक छूट' },
+  { value: 20, label: '20% Off or more', hiLabel: '20% या अधिक छूट' },
+  { value: 10, label: '10% Off or more', hiLabel: '10% या अधिक छूट' },
+  { value: 0, label: 'All Discounts', hiLabel: 'सभी उत्पाद' },
 ];
 
 export function matchesPriceBuckets(price: number, buckets: PriceRangeBucket[]): boolean {
@@ -42,12 +65,20 @@ export function countActiveCatalogFilters(filters: CatalogFilterState, maxPrice 
     (typeof filters.minPrice === 'number' && filters.minPrice > 0) ||
     (typeof filters.maxPrice === 'number' && filters.maxPrice > 0);
   const hasMinRating = typeof filters.minRating === 'number' && filters.minRating > 0;
+  const hasMinDiscount = typeof filters.minDiscount === 'number' && filters.minDiscount > 0;
+  const cleanPin = (filters.deliveryPincode || '').replace(/\D/g, '');
+  const hasDeliveryPin = /^[1-9][0-9]{5}$/.test(cleanPin);
   return (
     filters.priceRanges.length +
     (hasCustomSliderRange ? 1 : 0) +
     filters.categoryIds.length +
+    (filters.discoveryCategories?.length || 0) +
+    (filters.subcategories?.length || 0) +
+    (filters.brands?.length || 0) +
     (hasMinRating ? 1 : 0) +
+    (hasMinDiscount ? 1 : 0) +
     (filters.inStockOnly ? 1 : 0) +
+    (hasDeliveryPin ? 1 : 0) +
     (maxPrice > 0 ? 1 : 0)
   );
 }
@@ -60,14 +91,84 @@ export function applyCatalogFiltersAndSort(params: {
   maxPrice?: number;
   sortBy: CatalogSortOption;
   reviewStats?: Map<number, ProductReviewStatSummary>;
+  orderCounts?: Map<number, number>;
+  extraServiceablePincodes?: string[];
+  blockedPincodes?: string[];
 }): Product[] {
-  const { products, categories, searchQuery = '', filters, maxPrice = 0, sortBy, reviewStats } = params;
-  const q = searchQuery.trim().toLowerCase();
-  const catNameById = new Map(categories.map((c) => [c.id, c.name.toLowerCase()]));
+  const {
+    products,
+    categories,
+    searchQuery = '',
+    filters,
+    maxPrice = 0,
+    sortBy,
+    reviewStats,
+    orderCounts,
+    extraServiceablePincodes = [],
+    blockedPincodes = [],
+  } = params;
+
+  const q = searchQuery.trim();
+
+  // Expand selected category IDs to also include their Admin subcategories (parentCategoryId)
+  const expandedCategoryIds = new Set<number>();
+  if (filters.categoryIds.length > 0) {
+    filters.categoryIds.forEach((cid) => {
+      expandedCategoryIds.add(cid);
+      categories
+        .filter((c) => c.parentCategoryId === cid)
+        .forEach((sub) => expandedCategoryIds.add(sub.id));
+    });
+  }
+
+  const selectedDiscoveryKeys = filters.discoveryCategories || [];
+  const selectedSubcategories = filters.subcategories || [];
+  const selectedBrandsLower = new Set(
+    (filters.brands || []).map((b) => b.trim().toLowerCase()).filter(Boolean)
+  );
+
+  const cleanPin = (filters.deliveryPincode || '').replace(/\D/g, '').slice(0, 6);
+  const hasValidDeliveryPin = /^[1-9][0-9]{5}$/.test(cleanPin);
+  const pinCheck = hasValidDeliveryPin
+    ? checkPincodeServiceability(cleanPin, {
+        extraServiceablePincodes,
+        blockedPincodes,
+      })
+    : null;
+
+  const searchScores = new Map<number, number>();
 
   const filtered = products.filter((p) => {
-    if (filters.categoryIds.length > 0 && !filters.categoryIds.includes(p.cat_id)) return false;
+    // STRICT VISIBILITY RULE: Hide products explicitly marked pending or rejected; keep approved/legacy visible
+    if (!isProductStorefrontVisible(p)) return false;
+
+    // Category / Discovery Category filter (OR between selected Firestore IDs and canonical groups when both present)
+    if (expandedCategoryIds.size > 0 || selectedDiscoveryKeys.length > 0) {
+      const matchesCatId = expandedCategoryIds.size > 0 && expandedCategoryIds.has(p.cat_id);
+      const matchesDiscovery =
+        selectedDiscoveryKeys.length > 0 &&
+        selectedDiscoveryKeys.some((key) => productMatchesDiscoveryCategoryKey(p, key, categories));
+      if (!matchesCatId && !matchesDiscovery) return false;
+    }
+
+    // Subcategory filter
+    if (selectedSubcategories.length > 0) {
+      const matchesSub = selectedSubcategories.some((sub) =>
+        productMatchesSubcategoryFilter(p, sub, categories)
+      );
+      if (!matchesSub) return false;
+    }
+
+    // Brand filter
+    if (selectedBrandsLower.size > 0) {
+      const prodBrand = getEffectiveProductBrand(p).toLowerCase();
+      if (!prodBrand || !selectedBrandsLower.has(prodBrand)) return false;
+    }
+
+    // Availability filter
     if (filters.inStockOnly && p.stock <= 0) return false;
+
+    // Price buckets & custom min/max price
     if (!matchesPriceBuckets(p.price, filters.priceRanges)) return false;
     if (typeof filters.minPrice === 'number' && filters.minPrice > 0 && p.price < filters.minPrice) {
       return false;
@@ -76,35 +177,71 @@ export function applyCatalogFiltersAndSort(params: {
       return false;
     }
     if (maxPrice > 0 && p.price > maxPrice) return false;
+
+    // Customer Rating filter
     if (typeof filters.minRating === 'number' && filters.minRating > 0) {
       const stat = reviewStats?.get(p.id);
       const effectiveRating = stat && stat.count > 0 ? stat.avg : Number(p.rating || 0);
       if (effectiveRating < filters.minRating) return false;
     }
 
-    if (q) {
-      const catName = catNameById.get(p.cat_id) || '';
-      const matchName = p.name.toLowerCase().includes(q);
-      const matchDesc = p.description.toLowerCase().includes(q);
-      const matchCat = catName.includes(q);
-      const matchSeller = Boolean(p.sellerName && p.sellerName.toLowerCase().includes(q));
-      if (!matchName && !matchDesc && !matchCat && !matchSeller) return false;
+    // Minimum Discount % filter
+    if (typeof filters.minDiscount === 'number' && filters.minDiscount > 0) {
+      const effectiveMrp = getEffectiveMrp(p.price, p.mrp);
+      const discountPct = getDiscountPercent(p.price, effectiveMrp);
+      if (discountPct < filters.minDiscount) return false;
     }
+
+    // Delivery PIN code serviceability filter
+    if (hasValidDeliveryPin && pinCheck) {
+      if (pinCheck.blocked) return false;
+      const productPins = Array.isArray(p.serviceablePincodes) ? p.serviceablePincodes : [];
+      if (productPins.length > 0) {
+        if (!productPins.includes(cleanPin)) return false;
+      } else if (!pinCheck.serviceable) {
+        return false;
+      }
+    }
+
+    // Typo-tolerant & partial search across Name, Brand, Category, Subcategory, SKU, ID, Description
+    if (q) {
+      const res = evaluateProductSearchMatch(p, q, categories);
+      if (!res.matched) return false;
+      searchScores.set(p.id, res.score);
+    }
+
     return true;
   });
 
+  const getProductOrderCount = (item: Product): number => {
+    const mapCnt = orderCounts?.get(item.id) || 0;
+    const fieldCnt = typeof item.orderCount === 'number' ? item.orderCount : 0;
+    return Math.max(mapCnt, fieldCnt);
+  };
+
   if (sortBy === 'price_asc') {
-    return [...filtered].sort((a, b) => a.price - b.price);
+    return [...filtered].sort((a, b) => a.price - b.price || a.id - b.id);
   }
   if (sortBy === 'price_desc') {
-    return [...filtered].sort((a, b) => b.price - a.price);
+    return [...filtered].sort((a, b) => b.price - a.price || b.id - a.id);
+  }
+  if (sortBy === 'popularity') {
+    return [...filtered].sort((a, b) => {
+      const ordDiff = getProductOrderCount(b) - getProductOrderCount(a);
+      if (ordDiff !== 0) return ordDiff;
+      const sA = reviewStats?.get(a.id);
+      const sB = reviewStats?.get(b.id);
+      const revDiff = (sB?.count ?? Number(b.reviews || 0)) - (sA?.count ?? Number(a.reviews || 0));
+      if (revDiff !== 0) return revDiff;
+      return (sB?.avg ?? Number(b.rating || 0)) - (sA?.avg ?? Number(a.rating || 0));
+    });
   }
   if (sortBy === 'top_rated') {
     return [...filtered].sort((a, b) => {
       const sA = reviewStats?.get(a.id);
       const sB = reviewStats?.get(b.id);
-      const avgA = sA?.avg ?? Number(a.rating || 0);
-      const avgB = sB?.avg ?? Number(b.rating || 0);
+      const avgA = sA && sA.count > 0 ? sA.avg : Number(a.rating || 0);
+      const avgB = sB && sB.count > 0 ? sB.avg : Number(b.rating || 0);
       const diff = avgB - avgA;
       if (diff !== 0) return diff;
       const cntA = sA?.count ?? Number(a.reviews || 0);
@@ -112,17 +249,28 @@ export function applyCatalogFiltersAndSort(params: {
       return cntB - cntA;
     });
   }
+  if (sortBy === 'newest') {
+    return [...filtered].sort((a, b) => {
+      const tA = Date.parse(a.created_at || '') || 0;
+      const tB = Date.parse(b.created_at || '') || 0;
+      if (tB !== tA) return tB - tA;
+      return b.id - a.id;
+    });
+  }
+  if (sortBy === 'best_discount') {
+    return [...filtered].sort((a, b) => {
+      const dA = getDiscountPercent(a.price, getEffectiveMrp(a.price, a.mrp));
+      const dB = getDiscountPercent(b.price, getEffectiveMrp(b.price, b.mrp));
+      if (dB !== dA) return dB - dA;
+      return a.price - b.price;
+    });
+  }
 
   if (q) {
     return [...filtered].sort((a, b) => {
-      const score = (item: Product) => {
-        const n = item.name.toLowerCase();
-        if (n.startsWith(q)) return 3;
-        if (n.includes(q)) return 2;
-        if ((catNameById.get(item.cat_id) || '').includes(q)) return 1;
-        return 0;
-      };
-      return score(b) - score(a);
+      const scoreDiff = (searchScores.get(b.id) || 0) - (searchScores.get(a.id) || 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      return getProductOrderCount(b) - getProductOrderCount(a);
     });
   }
 
@@ -138,14 +286,25 @@ interface Props {
   categories: Category[];
   allProducts: Product[];
   reviewStats?: Map<number, ProductReviewStatSummary>;
+  orderCounts?: Map<number, number>;
   searchQuery?: string;
   maxPrice?: number;
   stickyTopClass?: string;
   hideCategoryFilter?: boolean;
+  defaultDeliveryPincode?: string;
+  extraServiceablePincodes?: string[];
+  blockedPincodes?: string[];
   lang?: AppLanguage;
 }
 
-type FilterPaneTab = 'price' | 'category' | 'rating' | 'availability';
+type FilterPaneTab =
+  | 'price'
+  | 'category'
+  | 'brand'
+  | 'rating'
+  | 'discount'
+  | 'availability'
+  | 'pincode';
 
 export const ShopSortFilterBar: React.FC<Props> = ({
   sortBy,
@@ -156,28 +315,75 @@ export const ShopSortFilterBar: React.FC<Props> = ({
   categories,
   allProducts,
   reviewStats,
+  orderCounts,
   searchQuery = '',
   maxPrice = 0,
   stickyTopClass = 'top-[96px] md:top-[56px]',
   hideCategoryFilter = false,
+  defaultDeliveryPincode = '110039',
+  extraServiceablePincodes = [],
+  blockedPincodes = [],
   lang = 'en',
 }) => {
   const [sortSheetOpen, setSortSheetOpen] = useState(false);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [activeFilterTab, setActiveFilterTab] = useState<FilterPaneTab>('price');
   const [draftFilters, setDraftFilters] = useState<CatalogFilterState>(filters);
+  const [brandSearch, setBrandSearch] = useState('');
+
+  const visibleCatalogProducts = useMemo(
+    () => allProducts.filter((p) => isProductStorefrontVisible(p)),
+    [allProducts]
+  );
 
   const catalogMaxPrice = useMemo(() => {
-    const highest = allProducts.reduce((acc, p) => Math.max(acc, Number(p.price || 0)), 0);
+    const highest = visibleCatalogProducts.reduce((acc, p) => Math.max(acc, Number(p.price || 0)), 0);
     if (highest <= 0) return 10000;
     return Math.max(1000, Math.ceil(highest / 500) * 500);
-  }, [allProducts]);
+  }, [visibleCatalogProducts]);
 
   const sliderStep = catalogMaxPrice > 20000 ? 500 : catalogMaxPrice > 5000 ? 100 : 50;
 
+  const availableBrands = useMemo(
+    () => extractCatalogBrands(visibleCatalogProducts),
+    [visibleCatalogProducts]
+  );
+
+  const filteredBrandOptions = useMemo(() => {
+    const q = brandSearch.trim().toLowerCase();
+    if (!q) return availableBrands;
+    return availableBrands.filter((b) => b.brand.toLowerCase().includes(q));
+  }, [availableBrands, brandSearch]);
+
+  // Separate top-level Admin Firestore categories & subcategories
+  const parentAdminCategories = useMemo(
+    () => categories.filter((c) => !c.parentCategoryId),
+    [categories]
+  );
+
+  const subcategoriesByParentId = useMemo(() => {
+    const map = new Map<number, Category[]>();
+    categories.forEach((c) => {
+      if (c.parentCategoryId != null) {
+        const list = map.get(c.parentCategoryId) || [];
+        list.push(c);
+        map.set(c.parentCategoryId, list);
+      }
+    });
+    return map;
+  }, [categories]);
+
   useEffect(() => {
     if (filterSheetOpen) {
-      setDraftFilters(filters);
+      setDraftFilters({
+        ...EMPTY_CATALOG_FILTERS,
+        ...filters,
+        discoveryCategories: filters.discoveryCategories || [],
+        subcategories: filters.subcategories || [],
+        brands: filters.brands || [],
+        deliveryPincode: filters.deliveryPincode || '',
+      });
+      setBrandSearch('');
       if (hideCategoryFilter && activeFilterTab === 'category') {
         setActiveFilterTab('price');
       }
@@ -185,10 +391,9 @@ export const ShopSortFilterBar: React.FC<Props> = ({
   }, [filterSheetOpen, filters, hideCategoryFilter, activeFilterTab]);
 
   const getSortLabel = (id: CatalogSortOption) => {
-    if (id === 'price_asc') return t(lang, 'priceLowToHigh');
-    if (id === 'price_desc') return t(lang, 'priceHighToLow');
-    if (id === 'top_rated') return t(lang, 'topRated');
-    return t(lang, 'relevance');
+    const found = SORT_OPTIONS.find((opt) => opt.id === id);
+    if (!found) return t(lang, 'relevance');
+    return lang === 'hi' ? found.hiLabel : found.label;
   };
 
   const getPriceBucketLabel = (id: PriceRangeBucket) => {
@@ -203,14 +408,51 @@ export const ShopSortFilterBar: React.FC<Props> = ({
   const draftMatchCount = useMemo(
     () =>
       applyCatalogFiltersAndSort({
-        products: allProducts,
+        products: visibleCatalogProducts,
         categories,
         searchQuery,
         filters: draftFilters,
         sortBy,
         reviewStats,
+        orderCounts,
+        extraServiceablePincodes,
+        blockedPincodes,
       }).length,
-    [allProducts, categories, searchQuery, draftFilters, sortBy, reviewStats]
+    [
+      visibleCatalogProducts,
+      categories,
+      searchQuery,
+      draftFilters,
+      sortBy,
+      reviewStats,
+      orderCounts,
+      extraServiceablePincodes,
+      blockedPincodes,
+    ]
+  );
+
+  const draftPinClean = (draftFilters.deliveryPincode || '').replace(/\D/g, '').slice(0, 6);
+  const draftPinStatus = useMemo(
+    () =>
+      draftPinClean.length === 6
+        ? checkPincodeServiceability(draftPinClean, {
+            extraServiceablePincodes,
+            blockedPincodes,
+          })
+        : null,
+    [draftPinClean, extraServiceablePincodes, blockedPincodes]
+  );
+
+  const appliedPinClean = (filters.deliveryPincode || '').replace(/\D/g, '').slice(0, 6);
+  const appliedPinStatus = useMemo(
+    () =>
+      appliedPinClean.length === 6
+        ? checkPincodeServiceability(appliedPinClean, {
+            extraServiceablePincodes,
+            blockedPincodes,
+          })
+        : null,
+    [appliedPinClean, extraServiceablePincodes, blockedPincodes]
   );
 
   const toggleDraftPriceRange = (bucket: PriceRangeBucket) => {
@@ -231,6 +473,43 @@ export const ShopSortFilterBar: React.FC<Props> = ({
     }));
   };
 
+  const toggleDraftDiscoveryCategory = (key: string) => {
+    setDraftFilters((prev) => {
+      const current = prev.discoveryCategories || [];
+      return {
+        ...prev,
+        discoveryCategories: current.includes(key)
+          ? current.filter((k) => k !== key)
+          : [...current, key],
+      };
+    });
+  };
+
+  const toggleDraftSubcategory = (subLabel: string) => {
+    setDraftFilters((prev) => {
+      const current = prev.subcategories || [];
+      return {
+        ...prev,
+        subcategories: current.includes(subLabel)
+          ? current.filter((s) => s !== subLabel)
+          : [...current, subLabel],
+      };
+    });
+  };
+
+  const toggleDraftBrand = (brand: string) => {
+    setDraftFilters((prev) => {
+      const current = prev.brands || [];
+      const exists = current.some((b) => b.toLowerCase() === brand.toLowerCase());
+      return {
+        ...prev,
+        brands: exists
+          ? current.filter((b) => b.toLowerCase() !== brand.toLowerCase())
+          : [...current, brand],
+      };
+    });
+  };
+
   const draftMinPriceVal = draftFilters.minPrice ?? 0;
   const draftMaxPriceVal =
     draftFilters.maxPrice && draftFilters.maxPrice > 0
@@ -247,15 +526,17 @@ export const ShopSortFilterBar: React.FC<Props> = ({
     (typeof filters.maxPrice === 'number' && filters.maxPrice > 0);
 
   const handleApplyDraft = () => {
-    const cleanedMax =
-      draftFilters.maxPrice && draftFilters.maxPrice >= catalogMaxPrice
-        ? 0
-        : draftFilters.maxPrice || 0;
-    const cleanedMin = draftFilters.minPrice && draftFilters.minPrice > 0 ? draftFilters.minPrice : 0;
+    const rawMin = Math.max(0, Math.floor(Number(draftFilters.minPrice || 0)));
+    const rawMax = Math.max(0, Math.floor(Number(draftFilters.maxPrice || 0)));
+    const cleanedMax = rawMax > 0 && rawMax < catalogMaxPrice ? rawMax : 0;
+    const cleanedMin = cleanedMax > 0 && rawMin > cleanedMax ? cleanedMax : rawMin;
+    const cleanedPin = (draftFilters.deliveryPincode || '').replace(/\D/g, '').slice(0, 6);
+
     onApplyFilters({
       ...draftFilters,
       minPrice: cleanedMin,
       maxPrice: cleanedMax,
+      deliveryPincode: /^[1-9][0-9]{5}$/.test(cleanedPin) ? cleanedPin : '',
     });
     setFilterSheetOpen(false);
   };
@@ -264,9 +545,16 @@ export const ShopSortFilterBar: React.FC<Props> = ({
     setDraftFilters(EMPTY_CATALOG_FILTERS);
   };
 
+  const openFilterAtTab = (tab: FilterPaneTab) => {
+    setActiveFilterTab(tab);
+    setFilterSheetOpen(true);
+  };
+
+  const quickPinCode = /^\d{6}$/.test(defaultDeliveryPincode) ? defaultDeliveryPincode : '110039';
+
   return (
     <>
-      {/* Clean Sticky Split Bar: 50% Sort | 50% Filter */}
+      {/* Clean Sticky Split Bar: 50% Sort | 50% Filter + Quick One-Tap Filter Controls */}
       <div
         className={`sticky ${stickyTopClass} z-30 bg-white border-b border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.04)]`}
       >
@@ -277,10 +565,10 @@ export const ShopSortFilterBar: React.FC<Props> = ({
             aria-label="Sort products"
             className="h-full px-3 flex items-center justify-center gap-2 text-xs sm:text-sm font-bold text-slate-800 hover:bg-slate-50 active:bg-slate-100 transition whitespace-nowrap"
           >
-            <i className="fa-solid fa-arrow-down-up-across-line text-[13px] text-slate-700"></i>
+            <i className="fa-solid fa-arrow-down-up-across-line text-[13px] text-[#2874F0]"></i>
             <span>{t(lang, 'sort')}</span>
             {sortBy !== 'relevance' && (
-              <span className="hidden sm:inline text-[11px] font-semibold text-[#2874F0] truncate max-w-[140px]">
+              <span className="hidden sm:inline text-[11px] font-semibold text-[#2874F0] truncate max-w-[160px]">
                 · {activeSortLabel}
               </span>
             )}
@@ -295,7 +583,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
             aria-label="Filter products"
             className="h-full px-3 flex items-center justify-center gap-2 text-xs sm:text-sm font-bold text-slate-800 hover:bg-slate-50 active:bg-slate-100 transition whitespace-nowrap"
           >
-            <i className="fa-solid fa-sliders text-[13px] text-slate-700"></i>
+            <i className="fa-solid fa-sliders text-[13px] text-[#2874F0]"></i>
             <span>{t(lang, 'filter')}</span>
             {activeFilterCount > 0 && (
               <span className="min-w-[18px] h-[18px] px-1 rounded-sm bg-[#2874F0] text-white text-[10px] font-extrabold inline-flex items-center justify-center tabular-nums">
@@ -305,9 +593,135 @@ export const ShopSortFilterBar: React.FC<Props> = ({
           </button>
         </div>
 
+        {/* One-Tap Interactive Discovery Quick Filters (Single-Line, Scrollable) */}
+        <div className="max-w-7xl mx-auto px-2.5 sm:px-4 py-1.5 border-t border-slate-100 bg-slate-50/70 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          <button
+            type="button"
+            onClick={() =>
+              onApplyFilters({
+                ...filters,
+                inStockOnly: !filters.inStockOnly,
+              })
+            }
+            className={`h-7 px-2.5 rounded-md text-[11px] font-bold border transition whitespace-nowrap shrink-0 ${
+              filters.inStockOnly
+                ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+            }`}
+          >
+            {lang === 'hi' ? 'स्टॉक में' : 'In Stock'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onApplyFilters({
+                ...filters,
+                minRating: (filters.minRating || 0) === 4 ? 0 : 4,
+              })
+            }
+            className={`h-7 px-2.5 rounded-md text-[11px] font-bold border transition whitespace-nowrap shrink-0 ${
+              (filters.minRating || 0) >= 4
+                ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+            }`}
+          >
+            4★ &amp; {lang === 'hi' ? 'अधिक' : 'Up'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onApplyFilters({
+                ...filters,
+                minDiscount: (filters.minDiscount || 0) >= 20 ? 0 : 20,
+              })
+            }
+            className={`h-7 px-2.5 rounded-md text-[11px] font-bold border transition whitespace-nowrap shrink-0 ${
+              (filters.minDiscount || 0) >= 20
+                ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+            }`}
+          >
+            {lang === 'hi' ? '20%+ छूट' : '20%+ Off'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openFilterAtTab('pincode')}
+            className={`h-7 px-2.5 rounded-md text-[11px] font-bold border inline-flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
+              appliedPinClean.length === 6
+                ? appliedPinStatus?.serviceable
+                  ? 'bg-emerald-50 text-[#2E7D32] border-emerald-300'
+                  : 'bg-rose-50 text-rose-700 border-rose-300'
+                : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+            }`}
+          >
+            <i className="fa-solid fa-location-dot text-[10px]"></i>
+            <span>
+              {appliedPinClean.length === 6
+                ? `PIN ${appliedPinClean}`
+                : lang === 'hi'
+                ? `पिन चेक (${quickPinCode})`
+                : `Delivery PIN (${quickPinCode})`}
+            </span>
+          </button>
+
+          {availableBrands.length > 0 && (
+            <button
+              type="button"
+              onClick={() => openFilterAtTab('brand')}
+              className={`h-7 px-2.5 rounded-md text-[11px] font-bold border transition whitespace-nowrap shrink-0 ${
+                (filters.brands?.length || 0) > 0
+                  ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                  : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+              }`}
+            >
+              {lang === 'hi' ? 'ब्रांड' : 'Brand'}
+              {(filters.brands?.length || 0) > 0 ? ` (${filters.brands!.length})` : ''}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onSortChange(sortBy === 'popularity' ? 'relevance' : 'popularity')}
+            className={`hidden md:inline-flex items-center h-7 px-2.5 rounded-md text-[11px] font-bold border transition whitespace-nowrap shrink-0 ${
+              sortBy === 'popularity'
+                ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+            }`}
+          >
+            {lang === 'hi' ? 'लोकप्रिय' : 'Popularity'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSortChange(sortBy === 'best_discount' ? 'relevance' : 'best_discount')}
+            className={`hidden md:inline-flex items-center h-7 px-2.5 rounded-md text-[11px] font-bold border transition whitespace-nowrap shrink-0 ${
+              sortBy === 'best_discount'
+                ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+            }`}
+          >
+            {lang === 'hi' ? 'बेस्ट डिस्काउंट' : 'Best Discounts'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSortChange(sortBy === 'newest' ? 'relevance' : 'newest')}
+            className={`hidden md:inline-flex items-center h-7 px-2.5 rounded-md text-[11px] font-bold border transition whitespace-nowrap shrink-0 ${
+              sortBy === 'newest'
+                ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                : 'bg-white text-slate-700 border-slate-200 hover:border-[#2874F0] hover:text-[#2874F0]'
+            }`}
+          >
+            {lang === 'hi' ? 'नए उत्पाद' : 'New Arrivals'}
+          </button>
+        </div>
+
         {/* Quiet Active Filter Summary Bar */}
         {activeFilterCount > 0 && (
-          <div className="max-w-7xl mx-auto px-3 sm:px-4 py-1.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px]">
+          <div className="max-w-7xl mx-auto px-3 sm:px-4 py-1.5 bg-white border-t border-slate-100 flex items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-2 overflow-x-auto no-scrollbar text-slate-600 font-medium whitespace-nowrap">
               {hasAppliedSliderRange && (
                 <span className="inline-flex items-center gap-1 text-slate-800 font-semibold tabular-nums">
@@ -350,6 +764,29 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                   </button>
                 </span>
               ))}
+              {(filters.discoveryCategories || []).map((key) => {
+                const grp = DISCOVERY_CATEGORY_GROUPS.find((g) => g.key === key);
+                if (!grp) return null;
+                return (
+                  <span key={key} className="inline-flex items-center gap-1 text-slate-800 font-semibold">
+                    <span className="text-slate-300">·</span>
+                    {getLocalizedCategoryName(grp.label, lang)}
+                    <button
+                      type="button"
+                      aria-label={`Remove ${grp.label} filter`}
+                      onClick={() =>
+                        onApplyFilters({
+                          ...filters,
+                          discoveryCategories: (filters.discoveryCategories || []).filter((x) => x !== key),
+                        })
+                      }
+                      className="text-slate-400 hover:text-slate-800 ml-0.5"
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
               {filters.categoryIds.map((cid) => {
                 const rawName = categories.find((c) => c.id === cid)?.name;
                 if (!rawName) return null;
@@ -374,14 +811,66 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                   </span>
                 );
               })}
+              {(filters.subcategories || []).map((sub) => (
+                <span key={sub} className="inline-flex items-center gap-1 text-slate-800 font-semibold">
+                  <span className="text-slate-300">·</span>
+                  {sub}
+                  <button
+                    type="button"
+                    aria-label={`Remove ${sub} subcategory`}
+                    onClick={() =>
+                      onApplyFilters({
+                        ...filters,
+                        subcategories: (filters.subcategories || []).filter((x) => x !== sub),
+                      })
+                    }
+                    className="text-slate-400 hover:text-slate-800 ml-0.5"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {(filters.brands || []).map((brand) => (
+                <span key={brand} className="inline-flex items-center gap-1 text-[#2874F0] font-semibold">
+                  <span className="text-slate-300">·</span>
+                  {brand}
+                  <button
+                    type="button"
+                    aria-label={`Remove ${brand} filter`}
+                    onClick={() =>
+                      onApplyFilters({
+                        ...filters,
+                        brands: (filters.brands || []).filter((x) => x !== brand),
+                      })
+                    }
+                    className="text-slate-400 hover:text-slate-800 ml-0.5"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
               {typeof filters.minRating === 'number' && filters.minRating > 0 && (
                 <span className="inline-flex items-center gap-1 text-amber-700 font-semibold tabular-nums">
                   <span className="text-slate-300">·</span>
-                  {filters.minRating}★ & {lang === 'hi' ? 'अधिक' : 'above'}
+                  {filters.minRating}★ &amp; {lang === 'hi' ? 'अधिक' : 'above'}
                   <button
                     type="button"
                     aria-label="Remove rating filter"
                     onClick={() => onApplyFilters({ ...filters, minRating: 0 })}
+                    className="text-slate-400 hover:text-slate-800 ml-0.5"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {typeof filters.minDiscount === 'number' && filters.minDiscount > 0 && (
+                <span className="inline-flex items-center gap-1 text-[#2E7D32] font-semibold tabular-nums">
+                  <span className="text-slate-300">·</span>
+                  {filters.minDiscount}%+ Off
+                  <button
+                    type="button"
+                    aria-label="Remove discount filter"
+                    onClick={() => onApplyFilters({ ...filters, minDiscount: 0 })}
                     className="text-slate-400 hover:text-slate-800 ml-0.5"
                   >
                     ×
@@ -396,6 +885,25 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                     type="button"
                     aria-label="Remove availability filter"
                     onClick={() => onApplyFilters({ ...filters, inStockOnly: false })}
+                    className="text-slate-400 hover:text-slate-800 ml-0.5"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {appliedPinClean.length === 6 && (
+                <span
+                  className={`inline-flex items-center gap-1 font-semibold tabular-nums ${
+                    appliedPinStatus?.serviceable ? 'text-[#2E7D32]' : 'text-rose-600'
+                  }`}
+                >
+                  <span className="text-slate-300">·</span>
+                  PIN {appliedPinClean}
+                  {appliedPinStatus?.serviceable ? ' (Deliverable)' : ' (Unserviceable)'}
+                  <button
+                    type="button"
+                    aria-label="Remove PIN filter"
+                    onClick={() => onApplyFilters({ ...filters, deliveryPincode: '' })}
                     className="text-slate-400 hover:text-slate-800 ml-0.5"
                   >
                     ×
@@ -449,7 +957,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
               </button>
             </div>
 
-            <div className="divide-y divide-slate-100 py-1">
+            <div className="divide-y divide-slate-100 py-1 max-h-[70vh] overflow-y-auto">
               {SORT_OPTIONS.map((opt) => {
                 const selected = sortBy === opt.id;
                 return (
@@ -462,15 +970,20 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                     }}
                     className="w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-slate-50 transition"
                   >
+                    <div className="min-w-0 pr-3">
+                      <span
+                        className={`block text-sm ${
+                          selected ? 'font-bold text-[#2874F0]' : 'font-medium text-slate-800'
+                        }`}
+                      >
+                        {getSortLabel(opt.id)}
+                      </span>
+                      {opt.hint && (
+                        <span className="block text-[11px] text-slate-400 mt-0.5">{opt.hint}</span>
+                      )}
+                    </div>
                     <span
-                      className={`text-sm ${
-                        selected ? 'font-bold text-[#2874F0]' : 'font-medium text-slate-800'
-                      }`}
-                    >
-                      {getSortLabel(opt.id)}
-                    </span>
-                    <span
-                      className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition ${
+                      className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition ${
                         selected ? 'border-[#2874F0]' : 'border-slate-300'
                       }`}
                     >
@@ -495,7 +1008,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
             aria-modal="true"
             aria-label="Filter products"
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-xl h-[82vh] sm:h-[560px] bg-white rounded-t-xl sm:rounded-xl shadow-2xl border-t sm:border border-slate-200 flex flex-col overflow-hidden"
+            className="w-full sm:max-w-2xl h-[86vh] sm:h-[600px] bg-white rounded-t-xl sm:rounded-xl shadow-2xl border-t sm:border border-slate-200 flex flex-col overflow-hidden"
           >
             {/* Filter Header */}
             <div className="px-4 h-13 border-b border-slate-200 flex items-center justify-between shrink-0">
@@ -522,7 +1035,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
             {/* Split-Pane Body: Left Tabs + Right Controls */}
             <div className="flex-1 flex min-h-0 overflow-hidden">
               {/* Left Vertical Tab Rail */}
-              <div className="w-[36%] sm:w-[190px] shrink-0 bg-[#F1F3F6] border-r border-slate-200 overflow-y-auto">
+              <div className="w-[36%] sm:w-[196px] shrink-0 bg-[#F1F3F6] border-r border-slate-200 overflow-y-auto">
                 {(
                   [
                     {
@@ -534,20 +1047,38 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                       ? [
                           {
                             id: 'category' as const,
-                            label: t(lang, 'category'),
-                            count: draftFilters.categoryIds.length,
+                            label: lang === 'hi' ? 'कैटेगरी' : 'Category & Sub',
+                            count:
+                              draftFilters.categoryIds.length +
+                              (draftFilters.discoveryCategories?.length || 0) +
+                              (draftFilters.subcategories?.length || 0),
                           },
                         ]
                       : []),
+                    {
+                      id: 'brand' as const,
+                      label: lang === 'hi' ? 'ब्रांड' : 'Brand',
+                      count: draftFilters.brands?.length || 0,
+                    },
                     {
                       id: 'rating' as const,
                       label: t(lang, 'customerRating'),
                       count: draftFilters.minRating && draftFilters.minRating > 0 ? 1 : 0,
                     },
                     {
+                      id: 'discount' as const,
+                      label: lang === 'hi' ? 'छूट (%)' : 'Discount',
+                      count: draftFilters.minDiscount && draftFilters.minDiscount > 0 ? 1 : 0,
+                    },
+                    {
                       id: 'availability' as const,
                       label: t(lang, 'availability'),
                       count: draftFilters.inStockOnly ? 1 : 0,
+                    },
+                    {
+                      id: 'pincode' as const,
+                      label: lang === 'hi' ? 'डिलीवरी पिन' : 'Delivery PIN',
+                      count: /^[1-9][0-9]{5}$/.test(draftPinClean) ? 1 : 0,
                     },
                   ]
                 ).map((tab) => {
@@ -557,7 +1088,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                       key={tab.id}
                       type="button"
                       onClick={() => setActiveFilterTab(tab.id)}
-                      className={`w-full px-3.5 py-4 text-left text-xs sm:text-sm flex items-center justify-between gap-2 border-b border-slate-200/70 transition ${
+                      className={`w-full px-3.5 py-3.5 text-left text-xs sm:text-sm flex items-center justify-between gap-2 border-b border-slate-200/70 transition ${
                         isActive
                           ? 'bg-white font-bold text-[#2874F0]'
                           : 'bg-[#F1F3F6] font-medium text-slate-700 hover:bg-slate-200/60'
@@ -575,14 +1106,14 @@ export const ShopSortFilterBar: React.FC<Props> = ({
               </div>
 
               {/* Right Filter Controls Pane */}
-              <div className="flex-1 bg-white overflow-y-auto p-4 space-y-2">
+              <div className="flex-1 bg-white overflow-y-auto p-4 space-y-2.5">
+                {/* PRICE TAB */}
                 {activeFilterTab === 'price' && (
                   <>
-                    {/* Interactive Price Range Slider */}
                     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3 mb-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                          {lang === 'hi' ? 'कस्टम कीमत स्लाइडर' : 'Custom Price Slider'}
+                          {lang === 'hi' ? 'न्यूनतम / अधिकतम कीमत' : 'Min & Max Price'}
                         </span>
                         {hasDraftSliderRange && (
                           <button
@@ -597,20 +1128,49 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                         )}
                       </div>
 
-                      <div className="flex items-center justify-between text-xs font-extrabold text-slate-900 font-mono tabular-nums">
-                        <span className="px-2 py-1 rounded bg-white border border-slate-200">
-                          ₹{draftMinPriceVal.toLocaleString('en-IN')}
-                        </span>
-                        <span className="text-slate-400 font-sans font-normal">—</span>
-                        <span className="px-2 py-1 rounded bg-white border border-slate-200">
-                          ₹{draftMaxPriceVal.toLocaleString('en-IN')}
-                        </span>
+                      {/* Numeric Min / Max Inputs */}
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                            {lang === 'hi' ? 'न्यूनतम (₹)' : 'Min (₹)'}
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={catalogMaxPrice}
+                            value={draftFilters.minPrice || ''}
+                            placeholder="0"
+                            onChange={(e) => {
+                              const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value));
+                              setDraftFilters((prev) => ({ ...prev, minPrice: Number.isFinite(val) ? val : 0 }));
+                            }}
+                            className="w-full h-9 px-2.5 rounded-md border border-slate-300 bg-white text-xs font-mono font-bold text-slate-900 focus:outline-none focus:border-[#2874F0]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                            {lang === 'hi' ? 'अधिकतम (₹)' : 'Max (₹)'}
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={catalogMaxPrice}
+                            value={draftFilters.maxPrice && draftFilters.maxPrice > 0 ? draftFilters.maxPrice : ''}
+                            placeholder={String(catalogMaxPrice)}
+                            onChange={(e) => {
+                              const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value));
+                              setDraftFilters((prev) => ({ ...prev, maxPrice: Number.isFinite(val) ? val : 0 }));
+                            }}
+                            className="w-full h-9 px-2.5 rounded-md border border-slate-300 bg-white text-xs font-mono font-bold text-slate-900 focus:outline-none focus:border-[#2874F0]"
+                          />
+                        </div>
                       </div>
 
-                      <div className="space-y-2">
+                      {/* Range Sliders */}
+                      <div className="space-y-2 pt-1">
                         <div>
                           <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
-                            <span>{lang === 'hi' ? 'न्यूनतम कीमत' : 'Min Price'}</span>
+                            <span>{lang === 'hi' ? 'न्यूनतम स्लाइडर' : 'Min Slider'}</span>
                             <span className="font-mono tabular-nums">
                               ₹{draftMinPriceVal.toLocaleString('en-IN')}
                             </span>
@@ -620,7 +1180,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                             min={0}
                             max={Math.max(sliderStep, draftMaxPriceVal - sliderStep)}
                             step={sliderStep}
-                            value={draftMinPriceVal}
+                            value={Math.min(draftMinPriceVal, Math.max(0, draftMaxPriceVal - sliderStep))}
                             aria-label="Minimum price"
                             onChange={(e) => {
                               const nextMin = Number(e.target.value);
@@ -635,7 +1195,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
 
                         <div>
                           <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
-                            <span>{lang === 'hi' ? 'अधिकतम कीमत' : 'Max Price'}</span>
+                            <span>{lang === 'hi' ? 'अधिकतम स्लाइडर' : 'Max Slider'}</span>
                             <span className="font-mono tabular-nums">
                               ₹{draftMaxPriceVal.toLocaleString('en-IN')}
                             </span>
@@ -668,7 +1228,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                       return (
                         <label
                           key={opt.id}
-                          className="flex items-center gap-3 py-2.5 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition"
+                          className="flex items-center gap-3 py-2 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition"
                         >
                           <input
                             type="checkbox"
@@ -685,33 +1245,187 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                   </>
                 )}
 
+                {/* CATEGORY & SUBCATEGORY TAB */}
                 {activeFilterTab === 'category' && (
-                  <>
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
-                      {t(lang, 'selectCategories')}
-                    </p>
-                    {categories.map((cat) => {
-                      const checked = draftFilters.categoryIds.includes(cat.id);
-                      return (
-                        <label
-                          key={cat.id}
-                          className="flex items-center gap-3 py-3 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleDraftCategory(cat.id)}
-                            className="w-4 h-4 rounded accent-[#2874F0] cursor-pointer"
-                          />
-                          <span className={`text-sm ${checked ? 'font-bold text-slate-900' : 'text-slate-700'}`}>
-                            {getLocalizedCategoryName(cat.name, lang)}
-                          </span>
-                        </label>
-                      );
-                    })}
-                  </>
+                  <div className="space-y-4">
+                    {/* Marketplace Categories & Subcategories */}
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
+                        {lang === 'hi' ? 'स्मार्ट बास्केट कैटेगरी और सबकैटेगरी' : 'Shop Categories & Subcategories'}
+                      </p>
+                      <div className="space-y-1.5">
+                        {DISCOVERY_CATEGORY_GROUPS.map((grp) => {
+                          const checked = (draftFilters.discoveryCategories || []).includes(grp.key);
+                          return (
+                            <div key={grp.key} className="rounded-lg border border-slate-100 bg-slate-50/40">
+                              <label className="flex items-center gap-3 py-2.5 px-2.5 cursor-pointer hover:bg-slate-50 rounded-lg transition">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleDraftDiscoveryCategory(grp.key)}
+                                  className="w-4 h-4 rounded accent-[#2874F0] cursor-pointer"
+                                />
+                                <i className={`fa-solid ${grp.icon} text-xs text-[#2874F0] w-4 text-center`}></i>
+                                <span
+                                  className={`text-sm flex-1 ${
+                                    checked ? 'font-bold text-slate-900' : 'text-slate-700'
+                                  }`}
+                                >
+                                  {getLocalizedCategoryName(grp.label, lang)}
+                                </span>
+                              </label>
+                              {checked && grp.subcategories.length > 0 && (
+                                <div className="px-3 pb-2.5 pt-0.5 flex flex-wrap gap-1.5">
+                                  {grp.subcategories.map((sub) => {
+                                    const subSelected = (draftFilters.subcategories || []).includes(sub);
+                                    return (
+                                      <button
+                                        key={sub}
+                                        type="button"
+                                        onClick={() => toggleDraftSubcategory(sub)}
+                                        className={`px-2 py-1 rounded text-[11px] font-semibold border transition ${
+                                          subSelected
+                                            ? 'bg-[#2874F0] text-white border-[#2874F0]'
+                                            : 'bg-white text-slate-600 border-slate-200 hover:border-[#2874F0]'
+                                        }`}
+                                      >
+                                        {sub}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Store Admin Firestore Categories (including custom Admin categories & Admin subcategories) */}
+                    {parentAdminCategories.length > 0 && (
+                      <div className="pt-2 border-t border-slate-200">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
+                          {lang === 'hi' ? 'स्टोर / एडमिन कैटेगरी' : 'Store & Admin Categories'}
+                        </p>
+                        <div className="space-y-1">
+                          {parentAdminCategories.map((cat) => {
+                            const checked = draftFilters.categoryIds.includes(cat.id);
+                            const childSubs = subcategoriesByParentId.get(cat.id) || [];
+                            return (
+                              <div key={cat.id}>
+                                <label className="flex items-center gap-3 py-2 cursor-pointer hover:bg-slate-50 px-2 rounded-lg transition">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleDraftCategory(cat.id)}
+                                    className="w-4 h-4 rounded accent-[#2874F0] cursor-pointer"
+                                  />
+                                  <span
+                                    className={`text-sm ${
+                                      checked ? 'font-bold text-slate-900' : 'text-slate-700'
+                                    }`}
+                                  >
+                                    {getLocalizedCategoryName(cat.name, lang)}
+                                  </span>
+                                </label>
+                                {childSubs.length > 0 && (
+                                  <div className="pl-7 space-y-0.5 pb-1">
+                                    {childSubs.map((subCat) => {
+                                      const subChecked = draftFilters.categoryIds.includes(subCat.id);
+                                      return (
+                                        <label
+                                          key={subCat.id}
+                                          className="flex items-center gap-2.5 py-1.5 cursor-pointer hover:bg-slate-50 px-2 rounded-md transition"
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={subChecked}
+                                            onChange={() => toggleDraftCategory(subCat.id)}
+                                            className="w-3.5 h-3.5 rounded accent-[#2874F0] cursor-pointer"
+                                          />
+                                          <span
+                                            className={`text-xs ${
+                                              subChecked ? 'font-bold text-[#2874F0]' : 'text-slate-600'
+                                            }`}
+                                          >
+                                            {getLocalizedCategoryName(subCat.name, lang)}
+                                          </span>
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
 
+                {/* BRAND TAB */}
+                {activeFilterTab === 'brand' && (
+                  <div className="space-y-2.5">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      {lang === 'hi' ? 'ब्रांड / सेलर चुनें' : 'Select Brand / Seller'}
+                    </p>
+                    {availableBrands.length > 5 && (
+                      <div className="relative">
+                        <i className="fa-solid fa-magnifying-glass text-xs text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
+                        <input
+                          type="text"
+                          value={brandSearch}
+                          onChange={(e) => setBrandSearch(e.target.value)}
+                          placeholder={lang === 'hi' ? 'ब्रांड खोजें...' : 'Search brands...'}
+                          className="w-full h-9 pl-8 pr-3 rounded-lg border border-slate-200 text-xs text-slate-900 focus:outline-none focus:border-[#2874F0]"
+                        />
+                      </div>
+                    )}
+                    {filteredBrandOptions.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-6 text-center">
+                        {lang === 'hi'
+                          ? 'इस कैटलॉग में कोई मिलान ब्रांड नहीं मिला।'
+                          : 'No matching brands found in current catalog.'}
+                      </p>
+                    ) : (
+                      <div className="space-y-1">
+                        {filteredBrandOptions.map((item) => {
+                          const checked = (draftFilters.brands || []).some(
+                            (b) => b.toLowerCase() === item.brand.toLowerCase()
+                          );
+                          return (
+                            <label
+                              key={item.brand}
+                              className="flex items-center justify-between gap-3 py-2.5 px-2 rounded-lg cursor-pointer hover:bg-slate-50 transition"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleDraftBrand(item.brand)}
+                                  className="w-4 h-4 rounded accent-[#2874F0] cursor-pointer shrink-0"
+                                />
+                                <span
+                                  className={`text-sm truncate ${
+                                    checked ? 'font-bold text-slate-900' : 'text-slate-700'
+                                  }`}
+                                >
+                                  {item.brand}
+                                </span>
+                              </div>
+                              <span className="text-xs text-slate-400 font-mono tabular-nums shrink-0">
+                                ({item.count})
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* RATING TAB */}
                 {activeFilterTab === 'rating' && (
                   <>
                     <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
@@ -766,6 +1480,55 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                   </>
                 )}
 
+                {/* MINIMUM DISCOUNT TAB */}
+                {activeFilterTab === 'discount' && (
+                  <>
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
+                      {lang === 'hi' ? 'न्यूनतम छूट चुनें' : 'Minimum Discount'}
+                    </p>
+                    {DISCOUNT_FILTER_OPTIONS.map((opt) => {
+                      const selected = (draftFilters.minDiscount || 0) === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() =>
+                            setDraftFilters((prev) => ({ ...prev, minDiscount: opt.value }))
+                          }
+                          className={`w-full flex items-center justify-between gap-3 py-3 px-2.5 rounded-lg border transition text-left ${
+                            selected
+                              ? 'border-[#2874F0] bg-blue-50/50'
+                              : 'border-transparent hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <span
+                              className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                selected ? 'border-[#2874F0]' : 'border-slate-300'
+                              }`}
+                            >
+                              {selected && <span className="w-2 h-2 rounded-full bg-[#2874F0]" />}
+                            </span>
+                            <span
+                              className={`text-sm ${
+                                selected ? 'font-bold text-slate-900' : 'font-medium text-slate-700'
+                              }`}
+                            >
+                              {lang === 'hi' ? opt.hiLabel : opt.label}
+                            </span>
+                          </div>
+                          {opt.value > 0 && (
+                            <span className="text-xs font-bold text-[#2E7D32] tabular-nums">
+                              {opt.value}%+
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                {/* AVAILABILITY TAB */}
                 {activeFilterTab === 'availability' && (
                   <>
                     <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 pb-2">
@@ -803,6 +1566,103 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                       </button>
                     </div>
                   </>
+                )}
+
+                {/* DELIVERY PIN CODE SERVICEABILITY TAB */}
+                {activeFilterTab === 'pincode' && (
+                  <div className="space-y-3">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      {lang === 'hi' ? 'डिलीवरी पिनकोड सेवा जांच' : 'Delivery PIN Code Serviceability'}
+                    </p>
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={draftFilters.deliveryPincode || ''}
+                          onChange={(e) => {
+                            const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+                            setDraftFilters((prev) => ({ ...prev, deliveryPincode: digits }));
+                          }}
+                          placeholder="e.g. 110039"
+                          className="flex-1 h-10 px-3 rounded-lg border border-slate-300 text-sm font-mono font-bold text-slate-900 focus:outline-none focus:border-[#2874F0]"
+                        />
+                        {draftPinClean && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraftFilters((prev) => ({ ...prev, deliveryPincode: '' }))
+                            }
+                            className="h-10 px-3 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                          >
+                            {lang === 'hi' ? 'हटाएं' : 'Clear'}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftFilters((prev) => ({ ...prev, deliveryPincode: '110039' }))
+                          }
+                          className="px-2.5 py-1.5 rounded-md bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100 transition"
+                        >
+                          Use 110039 (Bawana, Delhi)
+                        </button>
+                        {quickPinCode !== '110039' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraftFilters((prev) => ({ ...prev, deliveryPincode: quickPinCode }))
+                            }
+                            className="px-2.5 py-1.5 rounded-md bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200 transition"
+                          >
+                            Use {quickPinCode}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {draftPinStatus && (
+                      <div
+                        className={`p-3 rounded-lg border text-xs space-y-1 ${
+                          draftPinStatus.serviceable
+                            ? 'bg-emerald-50 border-emerald-200 text-[#1B5E20]'
+                            : 'bg-rose-50 border-rose-200 text-rose-800'
+                        }`}
+                      >
+                        <p className="font-bold flex items-center gap-1.5">
+                          <i
+                            className={`fa-solid ${
+                              draftPinStatus.serviceable ? 'fa-circle-check' : 'fa-circle-exclamation'
+                            }`}
+                          ></i>
+                          <span>
+                            {draftPinStatus.serviceable
+                              ? `Deliverable to ${draftPinStatus.pincode}`
+                              : `Not serviceable at ${draftPinStatus.pincode}`}
+                          </span>
+                        </p>
+                        {draftPinStatus.serviceable ? (
+                          <p className="text-[11px] opacity-90">
+                            {draftPinStatus.zoneLabel} · {draftPinStatus.estimatedDelivery}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] leading-relaxed opacity-90">
+                            {draftPinStatus.warning}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      {lang === 'hi'
+                        ? 'अपना 6-अंकीय पिनकोड दर्ज करें (जैसे बवाना, दिल्ली के लिए 110039) ताकि केवल डिलीवर होने योग्य उत्पाद दिखाई दें।'
+                        : 'Enter a 6-digit Indian PIN code (e.g. 110039 for Bawana, Delhi) to verify delivery serviceability and filter deliverable items.'}
+                    </p>
+                  </div>
                 )}
               </div>
             </div>
