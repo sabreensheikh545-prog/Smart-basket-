@@ -196,7 +196,7 @@ jobs:
           name: smart-basket-release-aab
           path: android/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
-       - name: Upload Signed Release APK
+      - name: Upload Signed Release APK
         if: steps.release_aab.outputs.built == 'true'
         uses: actions/upload-artifact@v4
         with:
