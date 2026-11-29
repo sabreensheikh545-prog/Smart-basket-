@@ -111,7 +111,6 @@ import {
   requestNotificationPermission,
 } from './services/notificationService';
 import {
-  DEFAULT_DEMO_PRODUCTS,
   addRecentSearchLocal,
   clearRecentSearchesLocal,
   clearRecentlyViewedLocal,
@@ -1360,30 +1359,8 @@ export default function App() {
     [categories]
   );
 
-  // Storefront visibility rule: show Admin/platform products + ONLY approved products from Approved sellers in Active categories.
-  // When no real database items exist yet, fall back cleanly to 6 realistic default demo products across Grocery, Mobiles, Electronics, and Fashion.
+  // Storefront visibility rule: show Admin/platform products + ONLY approved products from Approved sellers in Active categories
   const publicProducts = useMemo(() => {
-    if (products.length === 0) {
-      const resolveDemoCategoryId = (defaultCatId: number): number => {
-        if (activeCategories.some((c) => c.id === defaultCatId)) return defaultCatId;
-        const keywordMap: Record<number, string[]> = {
-          1: ['mobile', 'phone', 'smartphone'],
-          2: ['fashion', 'cloth', 'apparel', 'shoe', 'footwear'],
-          3: ['electronic', 'audio', 'watch', 'earbud', 'tech'],
-          6: ['grocery', 'staple', 'food', 'rice'],
-        };
-        const keywords = keywordMap[defaultCatId] || [];
-        const matched = activeCategories.find((c) =>
-          keywords.some((kw) => c.name.toLowerCase().includes(kw))
-        );
-        return matched ? matched.id : defaultCatId;
-      };
-      return DEFAULT_DEMO_PRODUCTS.map((demo) => ({
-        ...demo,
-        cat_id: resolveDemoCategoryId(demo.cat_id),
-      }));
-    }
-
     return products.filter((prod) => {
       if (!isProductStorefrontVisible(prod)) return false;
       const matchedCat = categories.find((c) => c.id === prod.cat_id);
@@ -1409,7 +1386,7 @@ export default function App() {
       }
       return true;
     });
-  }, [products, publicSellers, categories, activeCategories]);
+  }, [products, publicSellers, categories]);
 
   // Home Screen category filtering (strictly real Firestore products)
   const homeActiveCategoryLabel = useMemo(() => {
@@ -1468,7 +1445,7 @@ export default function App() {
     );
   }, [homeFilteredProducts]);
 
-  // Real verified product rating stats computed strictly from Firestore reviews (with fallback display stats only for default demo products when DB is empty)
+  // Real verified product rating stats computed strictly from Firestore reviews (zero fake ratings)
   const productReviewStats = useMemo(() => {
     const map = new Map<number, { avg: number; count: number; items: ProductReview[] }>();
     allReviews.forEach((rev) => {
@@ -1484,21 +1461,8 @@ export default function App() {
       const sum = entry.items.reduce((acc, r) => acc + r.rating, 0);
       entry.avg = entry.count > 0 ? Math.round((sum / entry.count) * 10) / 10 : 0;
     });
-    if (products.length === 0) {
-      publicProducts.forEach((demoProd) => {
-        const demoRating = demoProd.rating ?? 0;
-        const demoReviews = demoProd.reviews ?? 0;
-        if (!map.has(demoProd.id) && demoRating > 0) {
-          map.set(demoProd.id, {
-            avg: demoRating,
-            count: demoReviews > 0 ? demoReviews : 1,
-            items: [],
-          });
-        }
-      });
-    }
     return map;
-  }, [allReviews, products.length, publicProducts]);
+  }, [allReviews]);
 
   const activePromoCodes = useMemo(
     () => promoCodes.filter((p) => p.active && !isPromoExpired(p)),
@@ -1507,10 +1471,7 @@ export default function App() {
 
   // Normalize cart entries against live catalog so price, mrp, variant, and quantity math are always exact
   const normalizedCart = useMemo<CartEntry[]>(() => {
-    const productById = new Map<number, Product>([
-      ...publicProducts.map((p): [number, Product] => [p.id, p]),
-      ...products.map((p): [number, Product] => [p.id, p]),
-    ]);
+    const productById = new Map(products.map((p) => [p.id, p]));
     return cart
       .map((entry) => {
         const liveProd = productById.get(entry.product.id) || entry.product;
