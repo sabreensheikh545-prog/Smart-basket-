@@ -117,8 +117,11 @@ import {
   LOW_STOCK_THRESHOLD,
   Order,
   OrderActivityEntry,
+  OrderAddressSnapshot,
   OrderItem,
   OrderStatus,
+  OrderSuborder,
+  SellerDeliveryBreakdownItem,
   STRUCTURED_DELIVERY_FAILURE_STATUSES,
   PaymentAuditLog,
   PaymentLedgerRecord,
@@ -503,6 +506,7 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
   return {
     id: orderNumericId,
     docId: id,
+    orderNumber: typeof data.orderNumber === 'string' && data.orderNumber.trim() ? data.orderNumber.trim() : `SB-${orderNumericId}`,
     user_id: typeof data.user_id === 'number' ? data.user_id : stableNumericId(String(stringUserId || '1')),
     raw_user_id: rawUserIdField,
     userId: stringUserId,
@@ -511,10 +515,38 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     email: rawEmail,
     customerEmail: rawCustomerEmail || rawEmail,
     address: String(data.address || ''),
+    addressSnapshot:
+      data.addressSnapshot && typeof data.addressSnapshot === 'object'
+        ? (data.addressSnapshot as OrderAddressSnapshot)
+        : undefined,
     total_amount: totalAmount,
     total: totalAmount,
     subtotal: data.subtotal !== undefined ? Number(data.subtotal) : undefined,
+    mrpTotal: data.mrpTotal !== undefined ? Number(data.mrpTotal) : undefined,
+    productDiscount: data.productDiscount !== undefined ? Number(data.productDiscount) : undefined,
+    taxAmount: data.taxAmount !== undefined ? Number(data.taxAmount) : undefined,
+    taxRatePercent: data.taxRatePercent !== undefined ? Number(data.taxRatePercent) : undefined,
+    taxInclusive: typeof data.taxInclusive === 'boolean' ? data.taxInclusive : undefined,
     deliveryFee: data.deliveryFee !== undefined ? Number(data.deliveryFee) : undefined,
+    deliveryMethodId: typeof data.deliveryMethodId === 'string' ? data.deliveryMethodId : undefined,
+    deliveryMethodLabel:
+      typeof data.deliveryMethodLabel === 'string'
+        ? data.deliveryMethodLabel
+        : typeof data.deliveryMethodName === 'string'
+        ? data.deliveryMethodName
+        : undefined,
+    estimatedDeliveryWindow:
+      typeof data.estimatedDeliveryWindow === 'string'
+        ? data.estimatedDeliveryWindow
+        : typeof data.deliveryEstimatedWindow === 'string'
+        ? data.deliveryEstimatedWindow
+        : undefined,
+    sellerDeliveryBreakdown: Array.isArray(data.sellerDeliveryBreakdown)
+      ? (data.sellerDeliveryBreakdown as SellerDeliveryBreakdownItem[])
+      : undefined,
+    suborderIds: Array.isArray(data.suborderIds)
+      ? data.suborderIds.filter((v): v is string => typeof v === 'string')
+      : undefined,
     platformFee: data.platformFee !== undefined ? Number(data.platformFee) : undefined,
     couponCode: typeof data.couponCode === 'string' ? data.couponCode : undefined,
     couponDiscount: data.couponDiscount !== undefined ? Number(data.couponDiscount) : undefined,
@@ -530,6 +562,7 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     paymentStatus:
       data.paymentStatus === 'PAID' ||
       data.paymentStatus === 'PENDING' ||
+      data.paymentStatus === 'PENDING_PAYMENT' ||
       data.paymentStatus === 'COD' ||
       data.paymentStatus === 'FAILED' ||
       data.paymentStatus === 'REFUNDED'
@@ -2559,6 +2592,14 @@ export async function placeOrderFirestore(payload: {
   verificationMode?: 'server_hmac' | 'direct_live_spark' | 'cod';
   deliveryFee?: number;
   platformFee?: number;
+  taxAmount?: number;
+  taxRatePercent?: number;
+  taxInclusive?: boolean;
+  deliveryMethodId?: string;
+  deliveryMethodLabel?: string;
+  estimatedDeliveryWindow?: string;
+  addressSnapshot?: OrderAddressSnapshot;
+  sellerDeliveryBreakdown?: SellerDeliveryBreakdownItem[];
   couponCode?: string;
   couponDiscount?: number;
   smartCoinsUsed?: number;
@@ -2718,10 +2759,13 @@ export async function placeOrderFirestore(payload: {
     const nowIso = new Date().toISOString();
     let subtotal = 0;
 
+    let mrpTotal = 0;
     const orderItems: OrderItem[] = payload.items.map((entry, idx) => {
       const qty = Math.max(1, Math.floor(Number(entry.quantity) || 1));
       const unitPrice = Math.max(0, Number(entry.product.price) || 0);
+      const unitMrp = Math.max(unitPrice, Number(entry.product.mrp || unitPrice));
       subtotal += unitPrice * qty;
+      mrpTotal += unitMrp * qty;
       const item: OrderItem = {
         id: idx + 1,
         order_id: orderNumber,
@@ -2741,6 +2785,7 @@ export async function placeOrderFirestore(payload: {
       return item;
     });
 
+    const productDiscount = Math.max(0, mrpTotal - subtotal);
     const deliveryFee = Math.max(0, rawDeliveryFee);
     const platformFee = Math.max(0, rawPlatformFee);
     const couponDiscount = Math.max(0, Math.min(subtotal, rawCouponDiscount));
@@ -2750,9 +2795,13 @@ export async function placeOrderFirestore(payload: {
       Math.min(remainingAfterCoupon, Math.floor(rawCoinsDiscount))
     );
     const smartCoinsUsed = smartCoinsDiscount;
+    const taxRatePercent = Math.min(28, Math.max(0, Number(payload.taxRatePercent ?? 0) || 0));
+    const taxInclusive = payload.taxInclusive !== false;
+    const taxAmount = Math.max(0, Math.round(Number(payload.taxAmount ?? 0) || 0));
+    const exclusiveTaxAdd = !taxInclusive ? taxAmount : 0;
     const total = Math.max(
       0,
-      subtotal - couponDiscount - smartCoinsDiscount + deliveryFee + platformFee
+      subtotal - couponDiscount - smartCoinsDiscount + exclusiveTaxAdd + deliveryFee + platformFee
     );
 
     const sellerIds = Array.from(
@@ -2769,6 +2818,7 @@ export async function placeOrderFirestore(payload: {
       ? 'PAID'
       : 'PENDING';
     const orderDocRef = doc(collection(db, 'orders'));
+    const formattedOrderNumber = `SB-${orderNumber}`;
     const deliveryOtp = generateDeliveryOtp();
     const pincode = extractedPincode;
 
@@ -2780,8 +2830,97 @@ export async function placeOrderFirestore(payload: {
       DEFAULT_WAREHOUSES[0];
 
     const resolvedUid = signedInUid || payload.userId;
+    const addressSnapshot: OrderAddressSnapshot = payload.addressSnapshot || {
+      name: cleanName,
+      phone: cleanPhoneDigits,
+      fullAddress: cleanAddress,
+      pincode,
+    };
+
+    // Group items by seller for multi-seller suborders (1 suborder per seller)
+    const sellerGroupsMap = new Map<
+      string,
+      { sellerId: string; sellerName: string; sellerEmail?: string; items: OrderItem[]; subtotal: number }
+    >();
+    orderItems.forEach((it) => {
+      const sKey = (it.sellerId || 'smart-basket-store').trim();
+      const existingGroup = sellerGroupsMap.get(sKey);
+      const lineTotal = it.price * it.quantity;
+      if (existingGroup) {
+        existingGroup.items.push(it);
+        existingGroup.subtotal += lineTotal;
+      } else {
+        sellerGroupsMap.set(sKey, {
+          sellerId: sKey,
+          sellerName: it.sellerName || 'Smart Basket Store',
+          sellerEmail: it.sellerEmail,
+          items: [it],
+          subtotal: lineTotal,
+        });
+      }
+    });
+
+    const sellerDeliveryMap = new Map<string, number>();
+    if (Array.isArray(payload.sellerDeliveryBreakdown)) {
+      payload.sellerDeliveryBreakdown.forEach((b) => {
+        sellerDeliveryMap.set(b.sellerId, Math.max(0, Number(b.deliveryCharge || 0)));
+      });
+    }
+
+    const totalDiscountPool = couponDiscount + smartCoinsDiscount;
+    const sellerGroups = Array.from(sellerGroupsMap.values());
+    const subordersToCreate: OrderSuborder[] = sellerGroups.map((grp, grpIdx) => {
+      const shareRatio = subtotal > 0 ? grp.subtotal / subtotal : 1 / Math.max(1, sellerGroups.length);
+      const sellerDiscountShare = Math.round(totalDiscountPool * shareRatio);
+      const sellerTaxShare = Math.round(taxAmount * shareRatio);
+      const sellerDeliveryCharge = sellerDeliveryMap.has(grp.sellerId)
+        ? sellerDeliveryMap.get(grp.sellerId)!
+        : grpIdx === 0
+        ? deliveryFee
+        : 0;
+      const sellerTotal = Math.max(
+        0,
+        grp.subtotal - sellerDiscountShare + (!taxInclusive ? sellerTaxShare : 0) + sellerDeliveryCharge
+      );
+      const subId = `sub_${orderDocRef.id}_${grpIdx + 1}`;
+      return {
+        id: subId,
+        docId: subId,
+        parentOrderDocId: orderDocRef.id,
+        parentOrderId: orderNumber,
+        parentOrderNumber: formattedOrderNumber,
+        userId: resolvedUid,
+        sellerId: grp.sellerId,
+        sellerName: grp.sellerName,
+        ...(grp.sellerEmail ? { sellerEmail: grp.sellerEmail } : {}),
+        items: grp.items,
+        subtotal: grp.subtotal,
+        discountAmount: sellerDiscountShare,
+        taxAmount: sellerTaxShare,
+        deliveryCharge: sellerDeliveryCharge,
+        totalAmount: sellerTotal,
+        ...(payload.deliveryMethodId ? { deliveryMethodId: payload.deliveryMethodId } : {}),
+        ...(payload.deliveryMethodLabel ? { deliveryMethodLabel: payload.deliveryMethodLabel } : {}),
+        ...(payload.estimatedDeliveryWindow ? { estimatedDeliveryWindow: payload.estimatedDeliveryWindow } : {}),
+        deliveryAddressSnapshot: {
+          name: addressSnapshot.name,
+          phone: addressSnapshot.phone,
+          address: addressSnapshot.fullAddress,
+          pincode: addressSnapshot.pincode,
+          ...(addressSnapshot.label ? { label: addressSnapshot.label } : {}),
+        },
+        paymentMethod,
+        paymentStatus: resolvedPaymentStatus,
+        status: 'Confirmed' as const,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+    });
+    const suborderIds = subordersToCreate.map((s) => s.id);
+
     const orderPayload = {
       id: orderNumber,
+      orderNumber: formattedOrderNumber,
       userId: resolvedUid,
       user_id: payload.numericUserId,
       name: cleanName,
@@ -2790,14 +2929,27 @@ export async function placeOrderFirestore(payload: {
       email: payload.email.trim().toLowerCase(),
       customerEmail: payload.email.trim().toLowerCase(),
       address: cleanAddress,
+      addressSnapshot,
       pincode,
       fulfilledWarehouseId: matchedHub.id,
       fulfilledWarehouseName: matchedHub.name,
       items: orderItems,
       sellerIds,
       sellerEmails,
+      suborderIds,
+      mrpTotal,
+      productDiscount,
       subtotal,
+      taxAmount,
+      taxRatePercent,
+      taxInclusive,
       deliveryFee,
+      ...(payload.deliveryMethodId ? { deliveryMethodId: payload.deliveryMethodId } : {}),
+      ...(payload.deliveryMethodLabel ? { deliveryMethodLabel: payload.deliveryMethodLabel } : {}),
+      ...(payload.estimatedDeliveryWindow ? { estimatedDeliveryWindow: payload.estimatedDeliveryWindow } : {}),
+      ...(Array.isArray(payload.sellerDeliveryBreakdown) && payload.sellerDeliveryBreakdown.length > 0
+        ? { sellerDeliveryBreakdown: payload.sellerDeliveryBreakdown }
+        : {}),
       platformFee,
       couponCode: (payload.couponCode || '').trim().toUpperCase(),
       couponDiscount,
@@ -2967,7 +3119,17 @@ export async function placeOrderFirestore(payload: {
       });
 
       tx.set(orderDocRef, orderPayload);
+      subordersToCreate.forEach((suborder) => {
+        tx.set(doc(db, 'suborders', suborder.id), suborder);
+      });
     });
+
+    // Clear both canonical carts/{uid} and legacy user_carts/{uid}
+    if (resolvedUid) {
+      const clearCartPayload = { items: [], abandoned: false, updatedAt: nowIso };
+      setDoc(doc(db, 'carts', resolvedUid), clearCartPayload, { merge: true }).catch(() => {});
+      setDoc(doc(db, 'user_carts', resolvedUid), clearCartPayload, { merge: true }).catch(() => {});
+    }
 
     // Send automatic Low Stock Alert notifications to sellers whose items dropped below 5 units
     if (lowStockNotificationsToSend.length > 0) {
@@ -9063,6 +9225,55 @@ function serializeCartEntriesForFirestore(entries: CartEntry[]): Record<string, 
   }));
 }
 
+const GUEST_CART_DIRTY_KEY = 'sb_guest_cart_dirty_v1';
+
+function readGuestCartDirty(): boolean {
+  try {
+    return window.localStorage.getItem(GUEST_CART_DIRTY_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setGuestCartDirty(dirty: boolean): void {
+  try {
+    if (dirty) {
+      window.localStorage.setItem(GUEST_CART_DIRTY_KEY, '1');
+    } else {
+      window.localStorage.removeItem(GUEST_CART_DIRTY_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function mergeCartEntriesList(base: CartEntry[], incoming: CartEntry[]): CartEntry[] {
+  const byKey = new Map<string, CartEntry>();
+  const upsert = (entry: CartEntry) => {
+    const cleanVariant = (entry.selectedVariant || '').trim();
+    const key = cleanVariant ? `${entry.product.id}__${cleanVariant}` : String(entry.product.id);
+    const maxStock = Math.max(1, Math.floor(Number(entry.product.stock) || 99));
+    const existing = byKey.get(key);
+    if (existing) {
+      const combined = Math.min(maxStock, existing.quantity + Math.max(1, Math.floor(Number(entry.quantity) || 1)));
+      byKey.set(key, {
+        ...existing,
+        product: entry.product,
+        quantity: combined,
+      });
+    } else {
+      byKey.set(key, {
+        product: entry.product,
+        quantity: Math.min(maxStock, Math.max(1, Math.floor(Number(entry.quantity) || 1))),
+        ...(cleanVariant ? { selectedVariant: cleanVariant } : {}),
+      });
+    }
+  };
+  base.forEach(upsert);
+  incoming.forEach(upsert);
+  return Array.from(byKey.values());
+}
+
 export function subscribeUserCartFirestore(
   uid: string | undefined,
   onData: (payload: { cart: CartEntry[]; savedForLater: CartEntry[]; updatedAt?: string }) => void
@@ -9071,27 +9282,62 @@ export function subscribeUserCartFirestore(
     onData({ cart: getCartLocal(), savedForLater: getSavedForLaterLocal() });
     return () => {};
   }
-  const ref = doc(db, 'user_carts', uid);
+  const canonicalRef = doc(db, 'carts', uid);
+  const legacyRef = doc(db, 'user_carts', uid);
+  let migratedOrMergedOnce = false;
+
   return onSnapshot(
-    ref,
-    (snap) => {
+    canonicalRef,
+    async (snap) => {
+      let cloudCart: CartEntry[] = [];
+      let cloudSaved: CartEntry[] = [];
+      let updatedAt: string | undefined;
+
       if (snap.exists()) {
         const data = snap.data() as Record<string, unknown>;
-        const cart = sanitizeCartEntries(data.items);
-        const savedForLater = sanitizeCartEntries(data.savedForLater);
-        const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined;
-        saveCart(cart);
-        saveSavedForLaterLocal(savedForLater);
-        onData({ cart, savedForLater, updatedAt });
-      } else {
-        // Hydrate new cloud cart doc from offline cache if guest added items before sign-in
-        const offlineCart = getCartLocal();
-        const offlineSaved = getSavedForLaterLocal();
-        if (offlineCart.length > 0 || offlineSaved.length > 0) {
-          void saveUserCartFirestore(uid, offlineCart, offlineSaved);
+        cloudCart = sanitizeCartEntries(data.items);
+        cloudSaved = sanitizeCartEntries(data.savedForLater);
+        updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined;
+      } else if (!migratedOrMergedOnce) {
+        // Migrate existing user_carts/{uid} if present so no existing customer loses cart items
+        try {
+          const legacySnap = await getDoc(legacyRef);
+          if (legacySnap.exists()) {
+            const legacyData = legacySnap.data() as Record<string, unknown>;
+            cloudCart = sanitizeCartEntries(legacyData.items);
+            cloudSaved = sanitizeCartEntries(legacyData.savedForLater);
+            updatedAt = typeof legacyData.updatedAt === 'string' ? legacyData.updatedAt : undefined;
+          }
+        } catch {
+          // ignore legacy read errors
         }
-        onData({ cart: offlineCart, savedForLater: offlineSaved });
       }
+
+      // Seamlessly merge Guest Cart into Firestore Cart upon login (respecting available stock)
+      if (!migratedOrMergedOnce) {
+        migratedOrMergedOnce = true;
+        const guestDirty = readGuestCartDirty();
+        const localGuestCart = getCartLocal();
+        const localGuestSaved = getSavedForLaterLocal();
+        if (guestDirty && (localGuestCart.length > 0 || localGuestSaved.length > 0)) {
+          const mergedCart = mergeCartEntriesList(cloudCart, localGuestCart);
+          const mergedSaved = mergeCartEntriesList(cloudSaved, localGuestSaved);
+          setGuestCartDirty(false);
+          saveCart(mergedCart);
+          saveSavedForLaterLocal(mergedSaved);
+          void saveUserCartFirestore(uid, mergedCart, mergedSaved);
+          onData({ cart: mergedCart, savedForLater: mergedSaved, updatedAt: new Date().toISOString() });
+          return;
+        }
+        if (!snap.exists() && (cloudCart.length > 0 || cloudSaved.length > 0)) {
+          void saveUserCartFirestore(uid, cloudCart, cloudSaved);
+        }
+        setGuestCartDirty(false);
+      }
+
+      saveCart(cloudCart);
+      saveSavedForLaterLocal(cloudSaved);
+      onData({ cart: cloudCart, savedForLater: cloudSaved, updatedAt });
     },
     () => {
       onData({ cart: getCartLocal(), savedForLater: getSavedForLaterLocal() });
@@ -9108,7 +9354,12 @@ export async function saveUserCartFirestore(
   if (savedForLater !== undefined) {
     saveSavedForLaterLocal(savedForLater);
   }
-  if (!uid) return;
+  if (!uid) {
+    // Mark guest cart as having local additions so it merges cleanly upon login
+    setGuestCartDirty(cart.length > 0 || (savedForLater ? savedForLater.length > 0 : false));
+    return;
+  }
+  setGuestCartDirty(false);
   try {
     const payload: Record<string, unknown> = {
       userId: uid,
@@ -9119,7 +9370,10 @@ export async function saveUserCartFirestore(
     if (savedForLater !== undefined) {
       payload.savedForLater = serializeCartEntriesForFirestore(savedForLater);
     }
-    await setDoc(doc(db, 'user_carts', uid), payload, { merge: true });
+    await Promise.allSettled([
+      setDoc(doc(db, 'carts', uid), payload, { merge: true }),
+      setDoc(doc(db, 'user_carts', uid), payload, { merge: true }),
+    ]);
   } catch {
     // Offline fallback already saved in localStorage
   }

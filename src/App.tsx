@@ -105,6 +105,12 @@ import {
   callVerifyRazorpayPaymentCloudFunction,
 } from './services/razorpayFunctionsService';
 import {
+  callCreateCheckoutOrder,
+  callValidateCheckoutCoupon,
+  logFailedCheckoutFirestore,
+  subscribeCheckoutAdminSettingsFirestore,
+} from './services/checkoutService';
+import {
   notifyOrderPlacedAndSeedStatus,
   processCustomerOrderStatusNotifications,
   registerNotificationTapHandler,
@@ -147,6 +153,8 @@ import {
   CatalogFilterState,
   CatalogSortOption,
   Category,
+  CheckoutAdminSettings,
+  DEFAULT_CHECKOUT_ADMIN_SETTINGS,
   DEFAULT_DELIVERY_SETTINGS,
   DEFAULT_SECURITY_SETTINGS,
   DEFAULT_STORE_SETTINGS,
@@ -154,6 +162,7 @@ import {
   DeliverySettings,
   EMPTY_CATALOG_FILTERS,
   Order,
+  OrderAddressSnapshot,
   PaymentLedgerRecord,
   PaymentStatus,
   PriceDropAlert,
@@ -164,6 +173,7 @@ import {
   SMART_BASKET_PLUS_REQUIRED_ORDERS,
   SavedAddress,
   SecuritySettings,
+  SellerDeliveryBreakdownItem,
   SellerProfile,
   StoreBannerSettings,
   StoreSettings,
@@ -569,6 +579,12 @@ export default function App() {
   const [deliverySettings, setDeliverySettings] = useState<DeliverySettings>(() =>
     getDeliverySettingsLocal() || DEFAULT_DELIVERY_SETTINGS
   );
+  const [checkoutAdminSettings, setCheckoutAdminSettings] = useState<CheckoutAdminSettings>(
+    DEFAULT_CHECKOUT_ADMIN_SETTINGS
+  );
+  const [selectedDeliveryMethodId, setSelectedDeliveryMethodId] = useState<string>(
+    DEFAULT_CHECKOUT_ADMIN_SETTINGS.deliveryMethods[0]?.id || 'standard'
+  );
   const [promoCodes, setPromoCodes] = useState<PromoCode[]>(() => getPromoCodesLocal());
   const [allReviews, setAllReviews] = useState<ProductReview[]>(() => getReviewsLocal());
   const [productQuestions, setProductQuestions] = useState<ProductQuestion[]>(() =>
@@ -821,6 +837,9 @@ export default function App() {
     const unsubDelivery = subscribeDeliverySettingsFirestore((settings) => {
       setDeliverySettings(settings);
     });
+    const unsubCheckoutAdmin = subscribeCheckoutAdminSettingsFirestore((settings) => {
+      setCheckoutAdminSettings(settings);
+    });
     const unsubBanner = subscribeStoreBannerFirestore((banner) => {
       setStoreBanner(banner);
       setFailedBannerIds({});
@@ -847,6 +866,7 @@ export default function App() {
       unsubCategories();
       unsubSellers();
       unsubDelivery();
+      unsubCheckoutAdmin();
       unsubBanner();
       unsubStoreSettings();
       unsubPromos();
@@ -1570,16 +1590,151 @@ export default function App() {
 
   const couponDiscountAmount = cartPromoEval.eligible ? cartPromoEval.discount : 0;
 
-  // Free Delivery Nudge & Delivery Charge synced live from Firestore settings/delivery
-  const freeDeliveryThreshold = Math.max(0, Number(deliverySettings.freeDeliveryThreshold ?? 499));
-  const baseDeliveryCharge = Math.max(0, Number(deliverySettings.deliveryCharge ?? 40));
+  // Active delivery methods from Firestore adminSettings/checkout (synced with settings/delivery)
+  const activeDeliveryMethods = useMemo(() => {
+    const active = (checkoutAdminSettings.deliveryMethods || []).filter((m) => m.active);
+    if (active.length > 0) return active;
+    return [
+      {
+        id: 'standard',
+        label: 'Standard Delivery',
+        description: 'Regular Bawana Hub dispatch',
+        charge: Math.max(0, Number(deliverySettings.deliveryCharge ?? 40)),
+        freeAbove: Math.max(0, Number(deliverySettings.freeDeliveryThreshold ?? 499)),
+        estimatedWindow: '2-4 business days',
+        active: true,
+      },
+    ];
+  }, [checkoutAdminSettings.deliveryMethods, deliverySettings.deliveryCharge, deliverySettings.freeDeliveryThreshold]);
+
+  const activeDeliveryMethod = useMemo(
+    () =>
+      activeDeliveryMethods.find((m) => m.id === selectedDeliveryMethodId) ||
+      activeDeliveryMethods[0],
+    [activeDeliveryMethods, selectedDeliveryMethodId]
+  );
+
+  // Keep selectedDeliveryMethodId synced with active options
+  useEffect(() => {
+    if (activeDeliveryMethod && activeDeliveryMethod.id !== selectedDeliveryMethodId) {
+      setSelectedDeliveryMethodId(activeDeliveryMethod.id);
+    }
+  }, [activeDeliveryMethod, selectedDeliveryMethodId]);
+
+  const freeDeliveryThreshold = Math.max(
+    0,
+    Number(activeDeliveryMethod?.freeAbove ?? deliverySettings.freeDeliveryThreshold ?? 499)
+  );
+  const baseDeliveryCharge = Math.max(
+    0,
+    Number(activeDeliveryMethod?.charge ?? deliverySettings.deliveryCharge ?? 40)
+  );
   const configuredPlatformFee = Math.max(0, Number(deliverySettings.platformFee ?? 10));
 
-  const cartDeliveryFee = useMemo(() => {
-    if (displayedCartEntries.length === 0) return 0;
-    if (freeDeliveryThreshold === 0 || displayedCartSubtotal >= freeDeliveryThreshold) return 0;
-    return baseDeliveryCharge;
-  }, [displayedCartEntries.length, displayedCartSubtotal, freeDeliveryThreshold, baseDeliveryCharge]);
+  // Multi-seller grouping helper (distinct seller sections + per-seller dispatch charges)
+  const buildSellerGroups = useCallback(
+    (entries: CartEntry[], methodCharge: number, methodFreeAbove: number, perSeller: boolean) => {
+      const grouped = new Map<
+        string,
+        { sellerId: string; sellerName: string; entries: CartEntry[]; itemCount: number; subtotal: number }
+      >();
+      entries.forEach((entry) => {
+        const sid = (entry.product.sellerId || 'smart-basket-store').trim() || 'smart-basket-store';
+        const sname =
+          (entry.product.sellerName || '').trim() ||
+          (sid === 'smart-basket-store' ? 'Smart Basket Official' : 'Verified Seller');
+        const existing = grouped.get(sid);
+        const lineTotal = Number(entry.product.price) * Number(entry.quantity);
+        if (existing) {
+          existing.entries.push(entry);
+          existing.itemCount += Number(entry.quantity);
+          existing.subtotal += lineTotal;
+        } else {
+          grouped.set(sid, {
+            sellerId: sid,
+            sellerName: sname,
+            entries: [entry],
+            itemCount: Number(entry.quantity),
+            subtotal: lineTotal,
+          });
+        }
+      });
+      const list = Array.from(grouped.values());
+      const combinedSubtotal = list.reduce((sum, g) => sum + g.subtotal, 0);
+      const combinedCharge =
+        list.length === 0
+          ? 0
+          : methodFreeAbove > 0 && combinedSubtotal >= methodFreeAbove
+          ? 0
+          : methodCharge;
+
+      return list.map((g, idx) => {
+        let deliveryCharge = 0;
+        if (perSeller) {
+          deliveryCharge =
+            methodFreeAbove > 0 && g.subtotal >= methodFreeAbove ? 0 : methodCharge;
+        } else {
+          deliveryCharge = idx === 0 ? combinedCharge : 0;
+        }
+        return {
+          ...g,
+          deliveryCharge,
+        };
+      });
+    },
+    []
+  );
+
+  const cartSellerGroups = useMemo(
+    () =>
+      buildSellerGroups(
+        displayedCartEntries,
+        baseDeliveryCharge,
+        freeDeliveryThreshold,
+        checkoutAdminSettings.perSellerDeliveryEnabled
+      ),
+    [
+      buildSellerGroups,
+      displayedCartEntries,
+      baseDeliveryCharge,
+      freeDeliveryThreshold,
+      checkoutAdminSettings.perSellerDeliveryEnabled,
+    ]
+  );
+
+  const checkoutSellerGroups = useMemo(
+    () =>
+      buildSellerGroups(
+        normalizedCart,
+        baseDeliveryCharge,
+        freeDeliveryThreshold,
+        checkoutAdminSettings.perSellerDeliveryEnabled
+      ),
+    [
+      buildSellerGroups,
+      normalizedCart,
+      baseDeliveryCharge,
+      freeDeliveryThreshold,
+      checkoutAdminSettings.perSellerDeliveryEnabled,
+    ]
+  );
+
+  const checkoutSellerDeliveryBreakdown = useMemo<SellerDeliveryBreakdownItem[]>(
+    () =>
+      checkoutSellerGroups.map((g) => ({
+        sellerId: g.sellerId,
+        sellerName: g.sellerName,
+        itemCount: g.itemCount,
+        subtotal: g.subtotal,
+        deliveryCharge: g.deliveryCharge,
+      })),
+    [checkoutSellerGroups]
+  );
+
+  const cartDeliveryFee = useMemo(
+    () => cartSellerGroups.reduce((sum, g) => sum + g.deliveryCharge, 0),
+    [cartSellerGroups]
+  );
 
   const amountForFreeDelivery = useMemo(() => {
     if (freeDeliveryThreshold <= 0) return 0;
@@ -1591,16 +1746,48 @@ export default function App() {
     return Math.min(100, Math.round((displayedCartSubtotal / freeDeliveryThreshold) * 100));
   }, [freeDeliveryThreshold, displayedCartSubtotal]);
 
+  const taxRatePercent = Math.min(28, Math.max(0, Number(checkoutAdminSettings.taxRatePercent || 0)));
+  const taxInclusive = checkoutAdminSettings.taxInclusive !== false;
+
+  const cartTaxableBase = Math.max(0, displayedCartSubtotal - couponDiscountAmount);
+  const cartTaxAmount = useMemo(() => {
+    if (displayedCartEntries.length === 0 || taxRatePercent <= 0) return 0;
+    return taxInclusive
+      ? Math.round((cartTaxableBase * taxRatePercent) / (100 + taxRatePercent))
+      : Math.round((cartTaxableBase * taxRatePercent) / 100);
+  }, [displayedCartEntries.length, cartTaxableBase, taxRatePercent, taxInclusive]);
+
   const activePlatformFee = displayedCartEntries.length > 0 ? configuredPlatformFee : 0;
   const finalCartPayable = useMemo(
     () =>
       displayedCartEntries.length > 0
-        ? Math.max(0, displayedCartSubtotal - couponDiscountAmount + cartDeliveryFee + activePlatformFee)
+        ? Math.max(
+            0,
+            displayedCartSubtotal -
+              couponDiscountAmount +
+              (taxInclusive ? 0 : cartTaxAmount) +
+              cartDeliveryFee +
+              activePlatformFee
+          )
         : 0,
-    [displayedCartEntries.length, displayedCartSubtotal, couponDiscountAmount, cartDeliveryFee, activePlatformFee]
+    [
+      displayedCartEntries.length,
+      displayedCartSubtotal,
+      couponDiscountAmount,
+      taxInclusive,
+      cartTaxAmount,
+      cartDeliveryFee,
+      activePlatformFee,
+    ]
   );
   const totalCartSavings = useMemo(
-    () => Math.max(0, mrpDiscountAmount + couponDiscountAmount + (cartDeliveryFee === 0 && displayedCartEntries.length > 0 ? baseDeliveryCharge : 0)),
+    () =>
+      Math.max(
+        0,
+        mrpDiscountAmount +
+          couponDiscountAmount +
+          (cartDeliveryFee === 0 && displayedCartEntries.length > 0 ? baseDeliveryCharge : 0)
+      ),
     [mrpDiscountAmount, couponDiscountAmount, cartDeliveryFee, displayedCartEntries.length, baseDeliveryCharge]
   );
 
@@ -1627,11 +1814,18 @@ export default function App() {
     () => (useSmartCoins && normalizedCart.length > 0 ? maxRedeemableSmartCoins : 0),
     [useSmartCoins, normalizedCart.length, maxRedeemableSmartCoins]
   );
-  const checkoutDeliveryFee = useMemo(() => {
-    if (normalizedCart.length === 0) return 0;
-    if (freeDeliveryThreshold === 0 || cartTotal >= freeDeliveryThreshold) return 0;
-    return baseDeliveryCharge;
-  }, [normalizedCart.length, cartTotal, freeDeliveryThreshold, baseDeliveryCharge]);
+  const checkoutDeliveryFee = useMemo(
+    () => checkoutSellerGroups.reduce((sum, g) => sum + g.deliveryCharge, 0),
+    [checkoutSellerGroups]
+  );
+  const checkoutTaxableBase = Math.max(0, cartTotal - checkoutCouponDiscount - checkoutSmartCoinsDiscount);
+  const checkoutTaxAmount = useMemo(() => {
+    if (normalizedCart.length === 0 || taxRatePercent <= 0) return 0;
+    return taxInclusive
+      ? Math.round((checkoutTaxableBase * taxRatePercent) / (100 + taxRatePercent))
+      : Math.round((checkoutTaxableBase * taxRatePercent) / 100);
+  }, [normalizedCart.length, checkoutTaxableBase, taxRatePercent, taxInclusive]);
+
   const checkoutPlatformFee = normalizedCart.length > 0 ? configuredPlatformFee : 0;
   const checkoutPayableTotal = useMemo(
     () =>
@@ -1641,6 +1835,7 @@ export default function App() {
             cartTotal -
               checkoutCouponDiscount -
               checkoutSmartCoinsDiscount +
+              (taxInclusive ? 0 : checkoutTaxAmount) +
               checkoutDeliveryFee +
               checkoutPlatformFee
           )
@@ -1650,10 +1845,56 @@ export default function App() {
       cartTotal,
       checkoutCouponDiscount,
       checkoutSmartCoinsDiscount,
+      taxInclusive,
+      checkoutTaxAmount,
       checkoutDeliveryFee,
       checkoutPlatformFee,
     ]
   );
+
+  // Live stock & admin checkout order constraint guards
+  const cartStockIssues = useMemo(
+    () =>
+      normalizedCart.filter(
+        (c) => Number(c.product.stock) <= 0 || Number(c.quantity) > Number(c.product.stock)
+      ),
+    [normalizedCart]
+  );
+  const checkoutExceedsMaxItems = cartCount > checkoutAdminSettings.maxItemsPerOrder;
+  const checkoutBelowMinOrder =
+    normalizedCart.length > 0 &&
+    checkoutAdminSettings.minOrderValue > 0 &&
+    cartTotal < checkoutAdminSettings.minOrderValue;
+  const checkoutExceedsMaxOrder =
+    normalizedCart.length > 0 &&
+    checkoutAdminSettings.maxOrderValue > 0 &&
+    checkoutPayableTotal > checkoutAdminSettings.maxOrderValue;
+  const checkoutExceedsCodLimit =
+    checkoutAdminSettings.maxCodOrderValue > 0 &&
+    checkoutPayableTotal > checkoutAdminSettings.maxCodOrderValue;
+  const isCodAvailableForOrder = checkoutAdminSettings.codEnabled && !checkoutExceedsCodLimit;
+
+  // Automatically switch selected payment method if Admin disabled it or COD cap is exceeded
+  useEffect(() => {
+    const isCurrentAllowed =
+      (paymentMethod === 'UPI' && checkoutAdminSettings.upiEnabled) ||
+      (paymentMethod === 'Card / NetBanking' && checkoutAdminSettings.cardNetbankingEnabled) ||
+      (paymentMethod === 'Cash on Delivery' && isCodAvailableForOrder);
+    if (!isCurrentAllowed) {
+      if (checkoutAdminSettings.upiEnabled) {
+        setPaymentMethod('UPI');
+      } else if (checkoutAdminSettings.cardNetbankingEnabled) {
+        setPaymentMethod('Card / NetBanking');
+      } else if (isCodAvailableForOrder) {
+        setPaymentMethod('Cash on Delivery');
+      }
+    }
+  }, [
+    paymentMethod,
+    checkoutAdminSettings.upiEnabled,
+    checkoutAdminSettings.cardNetbankingEnabled,
+    isCodAvailableForOrder,
+  ]);
 
   const displayAddressSummary = useMemo(() => {
     if (savedAddress && (savedAddress.houseStreet || savedAddress.area || savedAddress.city)) {
@@ -1838,15 +2079,66 @@ export default function App() {
     [activeCustomerUid, applySelectedSavedAddress]
   );
 
-  const handleApplyCouponCode = (rawCode: string, targetSubtotal?: number) => {
+  const handleApplyCouponCode = async (rawCode: string, targetSubtotal?: number) => {
     const code = rawCode.trim().toUpperCase();
     const checkEntries = normalizedCart.length > 0 ? normalizedCart : displayedCartEntries;
-    const checkSubtotal = targetSubtotal !== undefined ? targetSubtotal : Math.max(displayedCartSubtotal, cartTotal);
+    const checkSubtotal =
+      targetSubtotal !== undefined ? targetSubtotal : Math.max(displayedCartSubtotal, cartTotal);
     setCouponError('');
     if (!code) {
       setCouponError('Please enter a promo code.');
       return;
     }
+
+    const uid = activeCustomerUid || auth.currentUser?.uid || currentUser?.uid || '';
+    const email = auth.currentUser?.email || currentUser?.email || '';
+
+    // 1. Prefer server-side validation via Cloud Function `validateCheckoutCoupon` when authenticated
+    if (auth.currentUser && checkEntries.length > 0) {
+      showLoader('Validating promo code...');
+      const serverRes = await callValidateCheckoutCoupon({
+        couponCode: code,
+        items: checkEntries.map((c) => ({
+          product_doc_id: c.product.docId,
+          product_id: c.product.id,
+          quantity: c.quantity,
+          selectedVariant: c.selectedVariant,
+        })),
+      });
+      hideLoader();
+
+      if (serverRes.status === 'ok') {
+        setAppliedCouponCode(serverRes.data.code);
+        setCouponDraft('');
+        setCouponModalOpen(false);
+        showModal({
+          title: 'Promo Code Verified & Applied',
+          message: `${serverRes.data.code} applied! You save ${formatINR(serverRes.data.discount)} on this order.`,
+          type: 'success',
+        });
+        return;
+      }
+
+      if (serverRes.status === 'rejected') {
+        setCouponError(serverRes.message);
+        if (uid) {
+          void logFailedCheckoutFirestore({
+            userId: uid,
+            userEmail: email,
+            customerName: currentUser?.name,
+            stage: 'coupon',
+            paymentMethod,
+            reason: `Coupon ${code}: ${serverRes.message}`,
+            amount: checkSubtotal,
+            pincode: savedAddress?.pincode || deliveryPincode,
+            itemCount: checkEntries.reduce((s, it) => s + it.quantity, 0),
+          });
+        }
+        return;
+      }
+    }
+
+    // 2. Spark-plan / offline fallback using live Firestore `promo_codes`
     const foundAny = promoCodes.find((c) => c.code.toUpperCase() === code);
     if (!foundAny || !foundAny.active) {
       setCouponError('Invalid or inactive promo code.');
@@ -1857,11 +2149,25 @@ export default function App() {
       cartEntries: checkEntries,
       subtotal: checkSubtotal,
       categories,
-      userId: activeCustomerUid || auth.currentUser?.uid || currentUser?.uid,
+      userId: uid,
       userOrders: orders,
     });
     if (!evaluation.eligible) {
-      setCouponError(evaluation.reason || `Promo code ${foundAny.code} is not eligible for this cart.`);
+      const reason = evaluation.reason || `Promo code ${foundAny.code} is not eligible for this cart.`;
+      setCouponError(reason);
+      if (uid) {
+        void logFailedCheckoutFirestore({
+          userId: uid,
+          userEmail: email,
+          customerName: currentUser?.name,
+          stage: 'coupon',
+          paymentMethod,
+          reason: `Coupon ${foundAny.code}: ${reason}`,
+          amount: checkSubtotal,
+          pincode: savedAddress?.pincode || deliveryPincode,
+          itemCount: checkEntries.reduce((s, it) => s + it.quantity, 0),
+        });
+      }
       return;
     }
     setAppliedCouponCode(foundAny.code);
@@ -2990,15 +3296,49 @@ export default function App() {
       });
       return;
     }
-    if (!isValidIndianPincodeFormat(checkoutPincode)) {
-      showModal({
-        title: 'Valid 6-Digit Pincode Required',
-        message:
-          'Please include a valid 6-digit Indian pincode in your delivery address (for example, 110039 for Bawana, Delhi).',
-        type: 'error',
+    const buyerUid = auth.currentUser?.uid || currentUser.uid || String(currentUser.id);
+    const buyerEmail = auth.currentUser?.email || currentUser.email || '';
+
+    const logCheckoutFailure = (
+      stage: 'validation' | 'stock' | 'coupon' | 'payment' | 'gateway' | 'transaction',
+      reason: string,
+      extra?: { idempotencyKey?: string; razorpayOrderId?: string; razorpayPaymentId?: string }
+    ) => {
+      void logFailedCheckoutFirestore({
+        userId: buyerUid,
+        userEmail: buyerEmail,
+        customerName: cleanCheckoutName,
+        stage,
+        paymentMethod,
+        reason,
+        amount: checkoutPayableTotal,
+        pincode: checkoutPincode,
+        itemCount: cartCount,
+        ...extra,
       });
+    };
+
+    if (!isValidIndianPincodeFormat(checkoutPincode)) {
+      const msg =
+        'Please include a valid 6-digit Indian pincode in your delivery address (for example, 110039 for Bawana, Delhi).';
+      logCheckoutFailure('validation', msg);
+      showModal({ title: 'Valid 6-Digit Pincode Required', message: msg, type: 'error' });
       return;
     }
+
+    const livePinCheck = checkPincodeServiceability(checkoutPincode, {
+      extraServiceablePincodes,
+      blockedPincodes: securitySettings.blockedPincodes,
+    });
+    if (!livePinCheck.serviceable) {
+      const msg =
+        livePinCheck.warning ||
+        `Delivery is currently not available for PIN code ${checkoutPincode}. Please select a serviceable address.`;
+      logCheckoutFailure('validation', msg);
+      showModal({ title: 'Unserviceable PIN Code', message: msg, type: 'error' });
+      return;
+    }
+
     if (normalizedCart.length === 0) {
       showModal({
         title: 'Cart Empty',
@@ -3007,6 +3347,40 @@ export default function App() {
       });
       return;
     }
+
+    if (checkoutExceedsMaxItems) {
+      const msg = `Maximum ${checkoutAdminSettings.maxItemsPerOrder} items allowed per order. Please reduce cart quantity.`;
+      logCheckoutFailure('validation', msg);
+      showModal({ title: 'Item Limit Exceeded', message: msg, type: 'error' });
+      return;
+    }
+    if (checkoutBelowMinOrder) {
+      const msg = `Minimum order subtotal is ${formatINR(checkoutAdminSettings.minOrderValue)}. Please add more items to proceed.`;
+      logCheckoutFailure('validation', msg);
+      showModal({ title: 'Minimum Order Not Met', message: msg, type: 'error' });
+      return;
+    }
+    if (checkoutExceedsMaxOrder) {
+      const msg = `Maximum single order value is ${formatINR(checkoutAdminSettings.maxOrderValue)}. Please split your order.`;
+      logCheckoutFailure('validation', msg);
+      showModal({ title: 'Order Value Limit Exceeded', message: msg, type: 'error' });
+      return;
+    }
+
+    if (
+      (paymentMethod === 'UPI' && !checkoutAdminSettings.upiEnabled) ||
+      (paymentMethod === 'Card / NetBanking' && !checkoutAdminSettings.cardNetbankingEnabled) ||
+      (paymentMethod === 'Cash on Delivery' && !isCodAvailableForOrder)
+    ) {
+      const msg =
+        paymentMethod === 'Cash on Delivery' && checkoutExceedsCodLimit
+          ? `Cash on Delivery is limited to orders up to ${formatINR(checkoutAdminSettings.maxCodOrderValue)}. Please select UPI or Card/NetBanking.`
+          : `${paymentMethod} is currently disabled by store administration. Please choose another payment method.`;
+      logCheckoutFailure('validation', msg);
+      showModal({ title: 'Payment Method Unavailable', message: msg, type: 'error' });
+      return;
+    }
+
     const invalidCartEntry = normalizedCart.find(
       (c) =>
         !Number.isFinite(Number(c.quantity)) ||
@@ -3016,11 +3390,9 @@ export default function App() {
         Number(c.product.price) < 0
     );
     if (invalidCartEntry || !Number.isFinite(checkoutPayableTotal) || checkoutPayableTotal < 0) {
-      showModal({
-        title: 'Invalid Cart Values',
-        message: 'Every cart item must have a quantity greater than 0 and a valid non-negative price.',
-        type: 'error',
-      });
+      const msg = 'Every cart item must have a quantity greater than 0 and a valid non-negative price.';
+      logCheckoutFailure('validation', msg);
+      showModal({ title: 'Invalid Cart Values', message: msg, type: 'error' });
       return;
     }
 
@@ -3028,14 +3400,12 @@ export default function App() {
       (c) => c.product.stock <= 0 || c.quantity > c.product.stock
     );
     if (outOfStockItem) {
-      showModal({
-        title: 'Insufficient Stock',
-        message:
-          outOfStockItem.product.stock <= 0
-            ? `${outOfStockItem.product.name} is currently Out of Stock. Please remove it from your cart to continue.`
-            : `Only ${outOfStockItem.product.stock} unit(s) of ${outOfStockItem.product.name} left in stock.`,
-        type: 'error',
-      });
+      const msg =
+        outOfStockItem.product.stock <= 0
+          ? `${outOfStockItem.product.name} is currently Out of Stock. Please remove it from your cart to continue.`
+          : `Only ${outOfStockItem.product.stock} unit(s) of ${outOfStockItem.product.name} left in stock.`;
+      logCheckoutFailure('stock', msg);
+      showModal({ title: 'Insufficient Stock', message: msg, type: 'error' });
       return;
     }
 
@@ -3044,8 +3414,13 @@ export default function App() {
       quantity: Math.max(1, Math.floor(Number(c.quantity) || 1)),
     }));
 
-    const buyerUid = auth.currentUser?.uid || currentUser.uid || String(currentUser.id);
-    const buyerEmail = auth.currentUser?.email || currentUser.email || '';
+    const addressSnapshot: OrderAddressSnapshot = {
+      label: savedAddress?.label || 'Home',
+      name: cleanCheckoutName,
+      phone: cleanCheckoutPhone,
+      fullAddress: cleanCheckoutAddress,
+      pincode: checkoutPincode,
+    };
 
     // Re-validate applied coupon right before checkout (expiry, category scope, min order, per-user limit)
     if (appliedCouponCode.trim()) {
@@ -3061,12 +3436,14 @@ export default function App() {
         userOrders: orders,
       });
       if (!liveEval.eligible) {
+        const msg =
+          liveEval.reason ||
+          `Promo code ${appliedCouponCode} is no longer valid for this order and has been removed. Please review your total and confirm again.`;
+        logCheckoutFailure('coupon', msg);
         setAppliedCouponCode('');
         showModal({
           title: 'Coupon No Longer Eligible',
-          message:
-            liveEval.reason ||
-            `Promo code ${appliedCouponCode} is no longer valid for this order and has been removed. Please review your total and confirm again.`,
+          message: msg,
           type: 'error',
         });
         return;
@@ -3170,22 +3547,31 @@ export default function App() {
       void notifyOrderPlacedAndSeedStatus(placedUserKey, placedOrder);
     };
 
-    // Completes UI sync for an order already created (`PENDING`) & verified (`PAID`) by Firebase Cloud Functions.
+    // Completes UI sync for an order already created (`PENDING`) & verified (`PAID`) or confirmed (`COD`) by Firebase Cloud Functions.
     // NEVER calls `placeOrderFirestore` so duplicate Firestore orders can never occur.
     const completeCloudVerifiedOrder = async (params: {
       orderDocId: string;
       orderNumericId: number;
+      orderNumber?: string;
       razorpayPaymentId?: string;
-      razorpayOrderId: string;
+      razorpayOrderId?: string;
       methodLabel: string;
+      paymentStatus?: PaymentStatus;
+      paymentVerified?: boolean;
       amountInr: number;
       verifiedAt?: string;
     }) => {
       try {
         const fetchedOrder = await fetchOrderByDocIdFirestore(params.orderDocId);
         const nowIso = params.verifiedAt || new Date().toISOString();
+        const resolvedPaymentStatus: PaymentStatus = params.paymentStatus || 'PAID';
+        const resolvedVerified =
+          params.paymentVerified !== undefined
+            ? params.paymentVerified
+            : resolvedPaymentStatus === 'PAID';
         const confirmedOrderObj: Order = fetchedOrder || {
           id: params.orderNumericId,
+          orderNumber: params.orderNumber || `SB-${params.orderNumericId}`,
           docId: params.orderDocId,
           user_id: currentUser.id,
           userId: buyerUid,
@@ -3195,20 +3581,28 @@ export default function App() {
           customerEmail: buyerEmail,
           address: cleanCheckoutAddress,
           pincode: checkoutPincode,
+          addressSnapshot,
           total_amount: params.amountInr,
           total: params.amountInr,
+          taxAmount: checkoutTaxAmount,
+          taxRatePercent,
+          taxInclusive,
           deliveryFee: checkoutDeliveryFee,
+          deliveryMethodId: activeDeliveryMethod?.id,
+          deliveryMethodLabel: activeDeliveryMethod?.label,
+          estimatedDeliveryWindow: activeDeliveryMethod?.estimatedWindow,
+          sellerDeliveryBreakdown: checkoutSellerDeliveryBreakdown,
           platformFee: checkoutPlatformFee,
           couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : undefined,
           couponDiscount: checkoutCouponDiscount,
           smartCoinsUsed: checkoutSmartCoinsDiscount,
           smartCoinsDiscount: checkoutSmartCoinsDiscount,
           paymentMethod: params.methodLabel,
-          paymentStatus: 'PAID',
-          paymentVerified: true,
+          paymentStatus: resolvedPaymentStatus,
+          paymentVerified: resolvedVerified,
           razorpayPaymentId: params.razorpayPaymentId,
           razorpayOrderId: params.razorpayOrderId,
-          paymentVerifiedAt: nowIso,
+          paymentVerifiedAt: resolvedVerified ? nowIso : undefined,
           status: 'Confirmed',
           stockDeducted: true,
           created_at: nowIso,
@@ -3267,6 +3661,14 @@ export default function App() {
           idempotencyKey,
           deliveryFee: checkoutDeliveryFee,
           platformFee: checkoutPlatformFee,
+          taxAmount: checkoutTaxAmount,
+          taxRatePercent,
+          taxInclusive,
+          deliveryMethodId: activeDeliveryMethod?.id,
+          deliveryMethodLabel: activeDeliveryMethod?.label,
+          estimatedDeliveryWindow: activeDeliveryMethod?.estimatedWindow,
+          addressSnapshot,
+          sellerDeliveryBreakdown: checkoutSellerDeliveryBreakdown,
           couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : '',
           couponDiscount: checkoutCouponDiscount,
           smartCoinsUsed: checkoutSmartCoinsDiscount,
@@ -3319,6 +3721,11 @@ export default function App() {
             showModal({ title: 'Order Confirmed', message: res.message, type: 'success' });
           }
         } else {
+          logCheckoutFailure('transaction', res.message, {
+            idempotencyKey,
+            razorpayOrderId: paymentMeta.razorpayOrderId,
+            razorpayPaymentId: paymentMeta.razorpayPaymentId,
+          });
           setCheckoutPaymentBanner({
             type: 'failed',
             title: 'Order Recording Failed',
@@ -3333,8 +3740,63 @@ export default function App() {
       }
     };
 
-    // Cash on Delivery (COD) stays 100% independent of Razorpay & Cloud Functions
+    // Cash on Delivery (COD): prefer server-validated `createCheckoutOrder` Cloud Function, with seamless Spark-plan atomic transaction fallback
     if (paymentMethod === 'Cash on Delivery') {
+      if (auth.currentUser) {
+        showLoader('Confirming Cash on Delivery order...');
+        const cfCodRes = await callCreateCheckoutOrder({
+          idempotencyKey,
+          paymentMethodType: 'COD',
+          deliveryMethodId: activeDeliveryMethod?.id,
+          name: cleanCheckoutName,
+          phone: cleanCheckoutPhone,
+          address: cleanCheckoutAddress,
+          addressLabel: savedAddress?.label || 'Home',
+          pincode: checkoutPincode,
+          couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : undefined,
+          smartCoinsUsed: checkoutSmartCoinsDiscount,
+          items: normalizedCart.map((c) => ({
+            product_doc_id: c.product.docId,
+            product_id: c.product.id,
+            product_name: c.product.name,
+            quantity: c.quantity,
+            selectedVariant: c.selectedVariant,
+          })),
+        });
+        if (cfCodRes.status === 'ok') {
+          await completeCloudVerifiedOrder({
+            orderDocId: cfCodRes.data.orderDocId,
+            orderNumericId: cfCodRes.data.orderId,
+            orderNumber: cfCodRes.data.orderNumber,
+            methodLabel: 'Cash on Delivery',
+            paymentStatus: 'COD',
+            paymentVerified: false,
+            amountInr: Number(cfCodRes.data.amountInr || checkoutPayableTotal),
+          });
+          return;
+        }
+        if (cfCodRes.status === 'business_error') {
+          hideLoader();
+          releaseCheckoutLock();
+          logCheckoutFailure(
+            cfCodRes.message.toLowerCase().includes('stock') ? 'stock' : 'validation',
+            cfCodRes.message,
+            { idempotencyKey }
+          );
+          setCheckoutPaymentBanner({
+            type: 'failed',
+            title: 'Unable to Confirm COD Order',
+            message: cfCodRes.message,
+          });
+          showModal({
+            title: 'Checkout Validation',
+            message: cfCodRes.message,
+            type: 'error',
+          });
+          return;
+        }
+      }
+
       await finalizeOrder({
         methodLabel: 'Cash on Delivery',
         paymentStatus: 'COD',
@@ -3350,21 +3812,24 @@ export default function App() {
     if (!RazorpayConstructor) {
       hideLoader();
       releaseCheckoutLock();
+      const msg =
+        'Razorpay Checkout SDK could not load. Please check your internet connection and retry, or select Cash on Delivery.';
+      logCheckoutFailure('gateway', msg, { idempotencyKey });
       setCheckoutPaymentBanner({
         type: 'failed',
         title: 'Payment Gateway Unavailable',
-        message: 'Razorpay Checkout SDK could not load. Please check your internet connection and retry, or select Cash on Delivery.',
+        message: msg,
       });
       return;
     }
 
-    // Step 1A: Prefer Firebase Cloud Function `createRazorpayOrder` (asia-south1)
-    // Validates cart/stock/pincode on server, creates Razorpay Order ID securely, and saves idempotent PENDING order.
+    // Step 1A: Prefer unified Firebase Cloud Function `createCheckoutOrder` (with fallback to legacy `createRazorpayOrder`)
     type ServerCreatedRazorpayOrder = {
       source: 'cloud_function' | 'express_api';
       orderId: string;
       orderDocId?: string;
       orderNumericId?: number;
+      orderNumber?: string;
       amount: number;
       amountInr: number;
       currency: string;
@@ -3375,11 +3840,15 @@ export default function App() {
 
     if (auth.currentUser) {
       showLoader('Preparing secure Razorpay order...');
-      const cfCreateResult = await callCreateRazorpayOrderCloudFunction({
+      const onlineMethodType = paymentMethod === 'UPI' ? 'UPI' : 'CARD_NETBANKING';
+      const unifiedRes = await callCreateCheckoutOrder({
         idempotencyKey,
+        paymentMethodType: onlineMethodType,
+        deliveryMethodId: activeDeliveryMethod?.id,
         name: cleanCheckoutName,
         phone: cleanCheckoutPhone,
         address: cleanCheckoutAddress,
+        addressLabel: savedAddress?.label || 'Home',
         pincode: checkoutPincode,
         couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : undefined,
         smartCoinsUsed: checkoutSmartCoinsDiscount,
@@ -3392,30 +3861,34 @@ export default function App() {
         })),
       });
 
-      if (cfCreateResult.status === 'business_error') {
+      if (unifiedRes.status === 'business_error') {
         hideLoader();
         releaseCheckoutLock();
+        logCheckoutFailure(
+          unifiedRes.message.toLowerCase().includes('stock') ? 'stock' : 'validation',
+          unifiedRes.message,
+          { idempotencyKey }
+        );
         setCheckoutPaymentBanner({
           type: 'failed',
           title: 'Unable to Create Order',
-          message: cfCreateResult.message,
+          message: unifiedRes.message,
         });
         showModal({
           title: 'Checkout Validation',
-          message: cfCreateResult.message,
+          message: unifiedRes.message,
           type: 'error',
         });
         return;
       }
 
-      if (cfCreateResult.status === 'ok') {
-        const cfData = cfCreateResult.data;
-        // Idempotent replay guard: if this checkout attempt was already paid (e.g., via webhook),
-        // immediately display the confirmed order and never reopen Razorpay Checkout.
+      if (unifiedRes.status === 'ok' && unifiedRes.data.razorpayOrderId) {
+        const cfData = unifiedRes.data;
         if (cfData.paymentStatus === 'PAID') {
           await completeCloudVerifiedOrder({
             orderDocId: cfData.orderDocId,
             orderNumericId: cfData.orderId,
+            orderNumber: cfData.orderNumber,
             razorpayOrderId: cfData.razorpayOrderId,
             methodLabel:
               paymentMethod === 'UPI'
@@ -3425,17 +3898,81 @@ export default function App() {
           });
           return;
         }
-
         serverOrder = {
           source: 'cloud_function',
-          orderId: cfData.razorpayOrderId,
+          orderId: cfData.razorpayOrderId || '',
           orderDocId: cfData.orderDocId,
           orderNumericId: cfData.orderId,
+          orderNumber: cfData.orderNumber,
           amount: Number(cfData.amount || Math.round(checkoutPayableTotal * 100)),
           amountInr: Number(cfData.amountInr || checkoutPayableTotal),
           currency: cfData.currency || 'INR',
           keyId: cfData.keyId || RAZORPAY_KEY_ID,
         };
+      }
+
+      if (!serverOrder) {
+        const cfCreateResult = await callCreateRazorpayOrderCloudFunction({
+          idempotencyKey,
+          name: cleanCheckoutName,
+          phone: cleanCheckoutPhone,
+          address: cleanCheckoutAddress,
+          pincode: checkoutPincode,
+          couponCode: checkoutCouponDiscount > 0 ? appliedCouponCode : undefined,
+          smartCoinsUsed: checkoutSmartCoinsDiscount,
+          items: normalizedCart.map((c) => ({
+            product_doc_id: c.product.docId,
+            product_id: c.product.id,
+            product_name: c.product.name,
+            quantity: c.quantity,
+            selectedVariant: c.selectedVariant,
+          })),
+        });
+
+        if (cfCreateResult.status === 'business_error') {
+          hideLoader();
+          releaseCheckoutLock();
+          logCheckoutFailure('validation', cfCreateResult.message, { idempotencyKey });
+          setCheckoutPaymentBanner({
+            type: 'failed',
+            title: 'Unable to Create Order',
+            message: cfCreateResult.message,
+          });
+          showModal({
+            title: 'Checkout Validation',
+            message: cfCreateResult.message,
+            type: 'error',
+          });
+          return;
+        }
+
+        if (cfCreateResult.status === 'ok') {
+          const cfData = cfCreateResult.data;
+          if (cfData.paymentStatus === 'PAID') {
+            await completeCloudVerifiedOrder({
+              orderDocId: cfData.orderDocId,
+              orderNumericId: cfData.orderId,
+              razorpayOrderId: cfData.razorpayOrderId,
+              methodLabel:
+                paymentMethod === 'UPI'
+                  ? 'Online Paid — UPI (Razorpay)'
+                  : 'Online Paid — Card/NetBanking (Razorpay)',
+              amountInr: Number(cfData.amountInr || checkoutPayableTotal),
+            });
+            return;
+          }
+
+          serverOrder = {
+            source: 'cloud_function',
+            orderId: cfData.razorpayOrderId,
+            orderDocId: cfData.orderDocId,
+            orderNumericId: cfData.orderId,
+            amount: Number(cfData.amount || Math.round(checkoutPayableTotal * 100)),
+            amountInr: Number(cfData.amountInr || checkoutPayableTotal),
+            currency: cfData.currency || 'INR',
+            keyId: cfData.keyId || RAZORPAY_KEY_ID,
+          };
+        }
       }
     }
 
@@ -3813,6 +4350,12 @@ export default function App() {
             razorpayOrderId: failedOrdId,
             verificationStatus: 'FAILED',
             verificationMessage: desc,
+          });
+
+          logCheckoutFailure('payment', desc, {
+            idempotencyKey,
+            razorpayOrderId: failedOrdId,
+            razorpayPaymentId: failedPayId,
           });
 
           setCheckoutPaymentBanner({
@@ -6463,164 +7006,249 @@ export default function App() {
                   </div>
                 ) : (
                   <>
-                    {/* Cart Items List */}
-                    <div className="space-y-3">
-                      {displayedCartEntries.map((entry) => {
-                        const entryMrp = getEffectiveMrp(entry.product.price, entry.product.mrp);
-                        const entryDiscount = getDiscountPercent(entry.product.price, entryMrp);
-                        const catName = categories.find((c) => c.id === entry.product.cat_id)?.name || 'Smart Basket';
-                        const entryKey = getCartEntryKey(entry.product.id, entry.selectedVariant);
-                        return (
-                          <div
-                            key={entryKey}
-                            className="bg-white rounded-xl border border-slate-200/80 p-3.5 sm:p-4 shadow-2xs"
-                          >
-                            <div className="flex items-start gap-3.5">
-                              <button
-                                type="button"
-                                onClick={() => openProductDetail(entry.product)}
-                                className="w-20 h-20 sm:w-24 sm:h-24 rounded-lg bg-slate-50 border border-slate-100 p-1 overflow-hidden shrink-0"
-                              >
-                                <img
-                                  src={entry.product.image}
-                                  alt={entry.product.name}
-                                  referrerPolicy="no-referrer"
-                                  className="w-full h-full rounded-md object-cover"
-                                />
-                              </button>
+                    {/* Stock & Admin Order Constraint Banner */}
+                    {(cartStockIssues.length > 0 || checkoutExceedsMaxItems || checkoutBelowMinOrder) && (
+                      <div className="rounded-xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs text-rose-800 flex items-start gap-2.5">
+                        <i className="fa-solid fa-triangle-exclamation text-rose-600 mt-0.5 shrink-0"></i>
+                        <div className="space-y-0.5">
+                          <p className="font-extrabold">Action required before checkout</p>
+                          {cartStockIssues.length > 0 && (
+                            <p>
+                              {cartStockIssues.length} item{cartStockIssues.length === 1 ? '' : 's'} in your cart{' '}
+                              {cartStockIssues.length === 1 ? 'exceeds' : 'exceed'} available live stock. Please adjust quantity or remove out-of-stock items.
+                            </p>
+                          )}
+                          {checkoutExceedsMaxItems && (
+                            <p>
+                              Maximum {checkoutAdminSettings.maxItemsPerOrder} items allowed per order (currently {cartCount}).
+                            </p>
+                          )}
+                          {checkoutBelowMinOrder && (
+                            <p>
+                              Minimum order subtotal is {formatINR(checkoutAdminSettings.minOrderValue)} (add{' '}
+                              {formatINR(checkoutAdminSettings.minOrderValue - cartTotal)} more).
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
-                              <div className="flex-1 min-w-0">
-                                <button
-                                  type="button"
-                                  onClick={() => openProductDetail(entry.product)}
-                                  className="text-left text-xs sm:text-sm font-bold text-slate-900 line-clamp-2 leading-snug hover:text-[#2874F0]"
-                                >
-                                  {entry.product.name}
-                                </button>
-                                {entry.selectedVariant && (
-                                  <p className="mt-0.5 text-[11px] font-bold text-[#2874F0] truncate">
-                                    {entry.selectedVariant}
-                                  </p>
-                                )}
-                                <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                                  {getLocalizedCategoryName(catName, lang)} · {entry.product.sellerName || t(lang, 'smartBasketAssured')}
+                    {/* Multi-Seller Grouped Cart Items List */}
+                    <div className="space-y-3.5">
+                      {cartSellerGroups.map((group) => (
+                        <div
+                          key={group.sellerId}
+                          className="rounded-xl border border-slate-200/90 bg-white shadow-2xs overflow-hidden"
+                        >
+                          <div className="px-3.5 sm:px-4 py-2.5 bg-slate-50/90 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="w-6 h-6 rounded-md bg-blue-50 text-[#2874F0] flex items-center justify-center shrink-0">
+                                <i className="fa-solid fa-store text-[11px]"></i>
+                              </span>
+                              <div className="min-w-0">
+                                <p className="font-extrabold text-slate-900 truncate">
+                                  {group.sellerName}
                                 </p>
-
-                                {(() => {
-                                  const cartItemStats = productReviewStats.get(entry.product.id);
-                                  if (!cartItemStats || cartItemStats.count === 0) return null;
-                                  return (
-                                    <div className="mt-1.5 flex items-center gap-1.5">
-                                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-[10px] font-bold leading-none tabular-nums">
-                                        {cartItemStats.avg.toFixed(1)}
-                                        <i className="fa-solid fa-star text-[8px]"></i>
-                                      </span>
-                                      <span className="text-[11px] text-slate-400 tabular-nums">
-                                        ({cartItemStats.count.toLocaleString('en-IN')})
-                                      </span>
-                                    </div>
-                                  );
-                                })()}
-
-                                <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                  {entryDiscount > 0 && (
-                                    <span className="text-xs font-extrabold text-[#2E7D32] tabular-nums">
-                                      ↓ {entryDiscount}%
-                                    </span>
-                                  )}
-                                  <span className="text-xs text-slate-400 line-through font-mono tabular-nums">
-                                    {formatINR(entryMrp * entry.quantity)}
+                                <p className="text-[10px] text-slate-500">
+                                  {group.itemCount} {group.itemCount === 1 ? 'item' : 'items'} · Subtotal{' '}
+                                  <span className="font-mono font-bold text-slate-700">
+                                    {formatINR(group.subtotal)}
                                   </span>
-                                  <span className="text-sm sm:text-base font-extrabold text-slate-900 font-mono tabular-nums">
-                                    {formatINR(entry.product.price * entry.quantity)}
-                                  </span>
-                                  {entry.quantity > 1 && (
-                                    <span className="text-[11px] font-medium text-slate-500 font-mono tabular-nums">
-                                      ({formatINR(entry.product.price)} × {entry.quantity})
-                                    </span>
-                                  )}
-                                </div>
-                                {entry.product.stock <= 0 ? (
-                                  <span className="mt-1.5 inline-block px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-extrabold uppercase">
-                                    {lang === 'hi' ? 'स्टॉक समाप्त — चेकआउट के लिए हटाएं' : 'Out of Stock — Remove to Checkout'}
-                                  </span>
-                                ) : entry.product.stock <= 5 ? (
-                                  <span className="mt-1.5 inline-block text-[11px] font-extrabold text-rose-600">
-                                    {lang === 'hi' ? `केवल ${entry.product.stock} स्टॉक में शेष!` : `Only ${entry.product.stock} left in stock!`}
-                                  </span>
-                                ) : null}
+                                </p>
                               </div>
                             </div>
-
-                            <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50">
-                                <button
-                                  type="button"
-                                  aria-label="Decrease quantity"
-                                  onClick={() =>
-                                    updateCartQty(
-                                      entry.product.id,
-                                      entry.quantity - 1,
-                                      entry.selectedVariant
-                                    )
-                                  }
-                                  className="w-9 h-8 flex items-center justify-center text-slate-700 hover:bg-slate-200/70 rounded-l-lg transition"
-                                >
-                                  <i className="fa-solid fa-minus text-[10px]"></i>
-                                </button>
-                                <span className="w-9 text-center text-xs font-extrabold text-slate-900 tabular-nums">
-                                  {entry.quantity}
-                                </span>
-                                <button
-                                  type="button"
-                                  aria-label="Increase quantity"
-                                  disabled={entry.product.stock <= 0 || entry.quantity >= entry.product.stock}
-                                  onClick={() =>
-                                    updateCartQty(
-                                      entry.product.id,
-                                      entry.quantity + 1,
-                                      entry.selectedVariant
-                                    )
-                                  }
-                                  className="w-9 h-8 flex items-center justify-center text-slate-700 hover:bg-slate-200/70 disabled:text-slate-300 disabled:cursor-not-allowed rounded-r-lg transition"
-                                >
-                                  <i className="fa-solid fa-plus text-[10px]"></i>
-                                </button>
-                              </div>
-
-                              <div className="flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => handleSaveForLater(entry)}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 hover:text-[#2874F0] hover:border-blue-200 hover:bg-blue-50 transition"
-                                >
-                                  <i className="fa-regular fa-bookmark text-[11px]"></i>
-                                  <span>{t(lang, 'saveForLater')}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    showModal({
-                                      title: lang === 'hi' ? 'आइटम हटाएं' : 'Remove Item',
-                                      message:
-                                        lang === 'hi'
-                                          ? `क्या आप ${entry.product.name} को कार्ट से हटाना चाहते हैं?`
-                                          : `Remove ${entry.product.name} from cart?`,
-                                      confirmText: t(lang, 'remove'),
-                                      onConfirm: () =>
-                                        updateCartQty(entry.product.id, 0, entry.selectedVariant),
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50 transition"
-                                >
-                                  <i className="fa-solid fa-trash-can text-[11px]"></i>
-                                  <span>{t(lang, 'remove')}</span>
-                                </button>
-                              </div>
-                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-extrabold font-mono ${
+                                group.deliveryCharge === 0
+                                  ? 'bg-emerald-50 text-[#2E7D32] border border-emerald-200'
+                                  : 'bg-blue-50 text-[#2874F0] border border-blue-200'
+                              }`}
+                            >
+                              {group.deliveryCharge === 0
+                                ? 'FREE Dispatch'
+                                : `Delivery ${formatINR(group.deliveryCharge)}`}
+                            </span>
                           </div>
-                        );
-                      })}
+
+                          <div className="divide-y divide-slate-100">
+                            {group.entries.map((entry) => {
+                              const entryMrp = getEffectiveMrp(entry.product.price, entry.product.mrp);
+                              const entryDiscount = getDiscountPercent(entry.product.price, entryMrp);
+                              const catName =
+                                categories.find((c) => c.id === entry.product.cat_id)?.name || 'Smart Basket';
+                              const entryKey = getCartEntryKey(entry.product.id, entry.selectedVariant);
+                              const isOverStock =
+                                entry.product.stock <= 0 || entry.quantity > entry.product.stock;
+                              return (
+                                <div
+                                  key={entryKey}
+                                  className={`p-3.5 sm:p-4 ${isOverStock ? 'bg-rose-50/40' : ''}`}
+                                >
+                                  <div className="flex items-start gap-3.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => openProductDetail(entry.product)}
+                                      className="w-20 h-20 sm:w-24 sm:h-24 rounded-lg bg-slate-50 border border-slate-100 p-1 overflow-hidden shrink-0"
+                                    >
+                                      <img
+                                        src={entry.product.image}
+                                        alt={entry.product.name}
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full rounded-md object-cover"
+                                      />
+                                    </button>
+
+                                    <div className="flex-1 min-w-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => openProductDetail(entry.product)}
+                                        className="text-left text-xs sm:text-sm font-bold text-slate-900 line-clamp-2 leading-snug hover:text-[#2874F0]"
+                                      >
+                                        {entry.product.name}
+                                      </button>
+                                      {entry.selectedVariant && (
+                                        <p className="mt-0.5 text-[11px] font-bold text-[#2874F0] truncate">
+                                          {entry.selectedVariant}
+                                        </p>
+                                      )}
+                                      <p className="mt-0.5 text-[11px] text-slate-500 truncate">
+                                        {getLocalizedCategoryName(catName, lang)} ·{' '}
+                                        {entry.product.sellerName || t(lang, 'smartBasketAssured')}
+                                      </p>
+
+                                      {(() => {
+                                        const cartItemStats = productReviewStats.get(entry.product.id);
+                                        if (!cartItemStats || cartItemStats.count === 0) return null;
+                                        return (
+                                          <div className="mt-1.5 flex items-center gap-1.5">
+                                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-[10px] font-bold leading-none tabular-nums">
+                                              {cartItemStats.avg.toFixed(1)}
+                                              <i className="fa-solid fa-star text-[8px]"></i>
+                                            </span>
+                                            <span className="text-[11px] text-slate-400 tabular-nums">
+                                              ({cartItemStats.count.toLocaleString('en-IN')})
+                                            </span>
+                                          </div>
+                                        );
+                                      })()}
+
+                                      <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                        {entryDiscount > 0 && (
+                                          <span className="text-xs font-extrabold text-[#2E7D32] tabular-nums">
+                                            ↓ {entryDiscount}%
+                                          </span>
+                                        )}
+                                        <span className="text-xs text-slate-400 line-through font-mono tabular-nums">
+                                          {formatINR(entryMrp * entry.quantity)}
+                                        </span>
+                                        <span className="text-sm sm:text-base font-extrabold text-slate-900 font-mono tabular-nums">
+                                          {formatINR(entry.product.price * entry.quantity)}
+                                        </span>
+                                        {entry.quantity > 1 && (
+                                          <span className="text-[11px] font-medium text-slate-500 font-mono tabular-nums">
+                                            ({formatINR(entry.product.price)} × {entry.quantity})
+                                          </span>
+                                        )}
+                                      </div>
+                                      {entry.product.stock <= 0 ? (
+                                        <span className="mt-1.5 inline-block px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-extrabold uppercase">
+                                          {lang === 'hi'
+                                            ? 'स्टॉक समाप्त — चेकआउट के लिए हटाएं'
+                                            : 'Out of Stock — Remove to Checkout'}
+                                        </span>
+                                      ) : entry.quantity > entry.product.stock ? (
+                                        <span className="mt-1.5 inline-block px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-extrabold uppercase">
+                                          Only {entry.product.stock} left in stock — reduce quantity
+                                        </span>
+                                      ) : entry.product.stock <= 5 ? (
+                                        <span className="mt-1.5 inline-block text-[11px] font-extrabold text-rose-600">
+                                          {lang === 'hi'
+                                            ? `केवल ${entry.product.stock} स्टॉक में शेष!`
+                                            : `Only ${entry.product.stock} left in stock!`}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                  </div>
+
+                                  <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50">
+                                      <button
+                                        type="button"
+                                        aria-label="Decrease quantity"
+                                        onClick={() =>
+                                          updateCartQty(
+                                            entry.product.id,
+                                            entry.quantity - 1,
+                                            entry.selectedVariant
+                                          )
+                                        }
+                                        className="w-9 h-8 flex items-center justify-center text-slate-700 hover:bg-slate-200/70 rounded-l-lg transition"
+                                      >
+                                        <i className="fa-solid fa-minus text-[10px]"></i>
+                                      </button>
+                                      <span className="w-9 text-center text-xs font-extrabold text-slate-900 tabular-nums">
+                                        {entry.quantity}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        aria-label="Increase quantity"
+                                        disabled={
+                                          entry.product.stock <= 0 ||
+                                          entry.quantity >= entry.product.stock
+                                        }
+                                        onClick={() =>
+                                          updateCartQty(
+                                            entry.product.id,
+                                            entry.quantity + 1,
+                                            entry.selectedVariant
+                                          )
+                                        }
+                                        className="w-9 h-8 flex items-center justify-center text-slate-700 hover:bg-slate-200/70 disabled:text-slate-300 disabled:cursor-not-allowed rounded-r-lg transition"
+                                      >
+                                        <i className="fa-solid fa-plus text-[10px]"></i>
+                                      </button>
+                                    </div>
+
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSaveForLater(entry)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 hover:text-[#2874F0] hover:border-blue-200 hover:bg-blue-50 transition"
+                                      >
+                                        <i className="fa-regular fa-bookmark text-[11px]"></i>
+                                        <span>{t(lang, 'saveForLater')}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          showModal({
+                                            title: lang === 'hi' ? 'आइटम हटाएं' : 'Remove Item',
+                                            message:
+                                              lang === 'hi'
+                                                ? `क्या आप ${entry.product.name} को कार्ट से हटाना चाहते हैं?`
+                                                : `Remove ${entry.product.name} from cart?`,
+                                            confirmText: t(lang, 'remove'),
+                                            onConfirm: () =>
+                                              updateCartQty(
+                                                entry.product.id,
+                                                0,
+                                                entry.selectedVariant
+                                              ),
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50 transition"
+                                      >
+                                        <i className="fa-solid fa-trash-can text-[11px]"></i>
+                                        <span>{t(lang, 'remove')}</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
                     </div>
 
                     {/* Detailed "Price Details" Rounded White Card */}
@@ -6642,7 +7270,12 @@ export default function App() {
                         </div>
 
                         <div className="flex items-center justify-between text-xs sm:text-sm text-slate-700">
-                          <span>{t(lang, 'deliveryCharge')}</span>
+                          <span>
+                            {t(lang, 'deliveryCharge')}
+                            {cartSellerGroups.length > 1 && checkoutAdminSettings.perSellerDeliveryEnabled
+                              ? ` (${cartSellerGroups.length} sellers)`
+                              : ''}
+                          </span>
                           {cartDeliveryFee === 0 ? (
                             <span className="font-bold text-[#2E7D32] flex items-center gap-1.5">
                               {baseDeliveryCharge > 0 && (
@@ -6658,6 +7291,17 @@ export default function App() {
                             </span>
                           )}
                         </div>
+
+                        {taxRatePercent > 0 && cartTaxAmount > 0 && (
+                          <div className="flex items-center justify-between text-xs sm:text-sm text-slate-700">
+                            <span>
+                              Applicable Tax / GST ({taxRatePercent}%{taxInclusive ? ' · Included' : ''})
+                            </span>
+                            <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                              {taxInclusive ? formatINR(cartTaxAmount) : `+${formatINR(cartTaxAmount)}`}
+                            </span>
+                          </div>
+                        )}
 
                         <div className="flex items-center justify-between text-xs sm:text-sm text-slate-700">
                           <span>{t(lang, 'platformFee')}</span>
@@ -6911,6 +7555,7 @@ export default function App() {
                       </div>
                       <button
                         type="button"
+                        disabled={cartStockIssues.length > 0 || checkoutExceedsMaxItems || checkoutBelowMinOrder}
                         onClick={() => {
                           const oos = normalizedCart.find(
                             (c) => c.product.stock <= 0 || c.quantity > c.product.stock
@@ -6936,9 +7581,11 @@ export default function App() {
                             setPage('checkout');
                           }
                         }}
-                        className="px-6 sm:px-8 h-11 rounded-full bg-[#FFC200] hover:bg-[#f2b800] active:scale-95 text-slate-950 text-xs sm:text-sm font-extrabold shadow-xs transition whitespace-nowrap"
+                        className="px-6 sm:px-8 h-11 rounded-full bg-[#FFC200] hover:bg-[#f2b800] active:scale-95 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-slate-950 text-xs sm:text-sm font-extrabold shadow-xs transition whitespace-nowrap"
                       >
-                        {t(lang, 'proceedToBuy')}
+                        {cartStockIssues.length > 0
+                          ? 'Resolve Stock Issues'
+                          : t(lang, 'proceedToBuy')}
                       </button>
                     </div>
                   </div>
@@ -7218,6 +7865,106 @@ export default function App() {
                 </div>
               )}
 
+              {/* Delivery Method Selector (Firestore adminSettings/checkout) */}
+              {activeDeliveryMethods.length > 0 && (
+                <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                      <i className="fa-solid fa-truck-fast text-[#2874F0]"></i>
+                      <span>Delivery Method</span>
+                    </h2>
+                    {activeDeliveryMethod?.estimatedWindow && (
+                      <span className="text-[11px] font-bold text-[#2E7D32]">
+                        {activeDeliveryMethod.estimatedWindow}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-2.5">
+                    {activeDeliveryMethods.map((method) => {
+                      const selected = activeDeliveryMethod?.id === method.id;
+                      const isFreeForCart =
+                        method.charge === 0 ||
+                        (method.freeAbove !== undefined &&
+                          method.freeAbove > 0 &&
+                          cartTotal >= method.freeAbove);
+                      return (
+                        <button
+                          key={method.id}
+                          type="button"
+                          onClick={() => setSelectedDeliveryMethodId(method.id)}
+                          className={`text-left p-3 rounded-lg border transition flex items-start justify-between gap-2 ${
+                            selected
+                              ? 'border-[#2874F0] bg-blue-50/50 ring-1 ring-[#2874F0]/25'
+                              : 'border-slate-200 hover:border-slate-300'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                              <span>{method.label}</span>
+                              {selected && (
+                                <i className="fa-solid fa-circle-check text-[#2874F0] text-[11px]"></i>
+                              )}
+                            </p>
+                            {method.description && (
+                              <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">
+                                {method.description}
+                              </p>
+                            )}
+                            <p className="text-[10px] font-semibold text-slate-600 mt-1">
+                              Est. window: {method.estimatedWindow}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-xs font-extrabold font-mono shrink-0 ${
+                              isFreeForCart ? 'text-[#2E7D32]' : 'text-slate-900'
+                            }`}
+                          >
+                            {isFreeForCart ? 'FREE' : formatINR(method.charge)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Multi-Seller Fulfillment Summary when cart spans > 1 seller */}
+              {checkoutSellerGroups.length > 1 && (
+                <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                      <i className="fa-solid fa-boxes-packing text-[#2874F0]"></i>
+                      <span>Fulfilled by {checkoutSellerGroups.length} Sellers</span>
+                    </h2>
+                    <span className="text-[10px] font-bold text-slate-500">
+                      Separate suborders created atomically
+                    </span>
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-2">
+                    {checkoutSellerGroups.map((g) => (
+                      <div
+                        key={g.sellerId}
+                        className="rounded-lg bg-slate-50 border border-slate-200/80 px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-900 truncate">{g.sellerName}</p>
+                          <p className="text-[11px] text-slate-500">
+                            {g.itemCount} {g.itemCount === 1 ? 'item' : 'items'} · {formatINR(g.subtotal)}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-[11px] font-extrabold font-mono shrink-0 ${
+                            g.deliveryCharge === 0 ? 'text-[#2E7D32]' : 'text-slate-700'
+                          }`}
+                        >
+                          {g.deliveryCharge === 0 ? 'FREE' : `+${formatINR(g.deliveryCharge)}`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Authentic Flipkart "Price Details" Card */}
               {(() => {
                 const checkoutMrpTotal = normalizedCart.reduce(
@@ -7390,14 +8137,23 @@ export default function App() {
                         </div>
                       )}
 
-                      {!(storeSettings.gstin || '').trim() && (
+                      {taxRatePercent > 0 && checkoutTaxAmount > 0 ? (
+                        <div className="flex items-center justify-between text-slate-700">
+                          <span>
+                            Applicable Tax / GST ({taxRatePercent}%{taxInclusive ? ' · Included' : ''})
+                          </span>
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {taxInclusive ? formatINR(checkoutTaxAmount) : `+${formatINR(checkoutTaxAmount)}`}
+                          </span>
+                        </div>
+                      ) : !(storeSettings.gstin || '').trim() ? (
                         <div className="flex items-center justify-between text-slate-700">
                           <span>{t(lang, 'gstUnregisteredLabel')}</span>
                           <span className="font-mono font-semibold text-[#2E7D32] tabular-nums">
                             ₹0
                           </span>
                         </div>
-                      )}
+                      ) : null}
 
                       <div className="pt-3 border-t border-dashed border-slate-200 flex items-center justify-between font-extrabold text-slate-900 text-sm sm:text-base">
                         <span>{t(lang, 'totalPayableAmount')}</span>
@@ -7522,7 +8278,7 @@ export default function App() {
                   />
                 </div>
 
-                {/* Clean Enterprise Payment Options (UPI, Cards & NetBanking via Razorpay, COD) */}
+                {/* Clean Enterprise Payment Options (Admin-controlled: UPI, Cards & NetBanking via Razorpay, COD) */}
                 <fieldset className="space-y-2.5 pt-1">
                   <legend className="text-xs font-extrabold uppercase tracking-wider text-slate-600 mb-2">
                     {t(lang, 'paymentOptions')}
@@ -7530,10 +8286,12 @@ export default function App() {
 
                   {/* Option 1: UPI (GPay / PhonePe / Paytm via Razorpay) */}
                   <label
-                    className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between gap-3 transition ${
-                      paymentMethod === 'UPI'
-                        ? 'border-[#2874F0] bg-blue-50/50'
-                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    className={`p-4 rounded-xl border-2 flex items-center justify-between gap-3 transition ${
+                      !checkoutAdminSettings.upiEnabled
+                        ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
+                        : paymentMethod === 'UPI'
+                        ? 'border-[#2874F0] bg-blue-50/50 cursor-pointer'
+                        : 'border-slate-200 bg-white hover:border-slate-300 cursor-pointer'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
@@ -7541,6 +8299,7 @@ export default function App() {
                         type="radio"
                         name="checkoutPaymentMethod"
                         value="UPI"
+                        disabled={!checkoutAdminSettings.upiEnabled}
                         checked={paymentMethod === 'UPI'}
                         onChange={() => setPaymentMethod('UPI')}
                         className="w-4 h-4 accent-[#2874F0] shrink-0"
@@ -7553,22 +8312,26 @@ export default function App() {
                           {t(lang, 'upiOptionTitle')}
                         </p>
                         <p className="text-xs text-slate-500">
-                          {t(lang, 'upiOptionDesc')}
+                          {checkoutAdminSettings.upiEnabled
+                            ? t(lang, 'upiOptionDesc')
+                            : 'Temporarily disabled by store admin'}
                         </p>
                       </div>
                     </div>
                     <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-[#2E7D32] text-[10px] font-extrabold shrink-0">
                       <i className="fa-solid fa-shield-halved text-[9px]"></i>
-                      Razorpay
+                      {checkoutAdminSettings.upiEnabled ? 'Razorpay' : 'Disabled'}
                     </span>
                   </label>
 
                   {/* Option 2: Credit / Debit Cards & NetBanking via Razorpay */}
                   <label
-                    className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between gap-3 transition ${
-                      paymentMethod === 'Card / NetBanking'
-                        ? 'border-[#2874F0] bg-blue-50/50'
-                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    className={`p-4 rounded-xl border-2 flex items-center justify-between gap-3 transition ${
+                      !checkoutAdminSettings.cardNetbankingEnabled
+                        ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
+                        : paymentMethod === 'Card / NetBanking'
+                        ? 'border-[#2874F0] bg-blue-50/50 cursor-pointer'
+                        : 'border-slate-200 bg-white hover:border-slate-300 cursor-pointer'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
@@ -7576,6 +8339,7 @@ export default function App() {
                         type="radio"
                         name="checkoutPaymentMethod"
                         value="Card / NetBanking"
+                        disabled={!checkoutAdminSettings.cardNetbankingEnabled}
                         checked={paymentMethod === 'Card / NetBanking'}
                         onChange={() => setPaymentMethod('Card / NetBanking')}
                         className="w-4 h-4 accent-[#2874F0] shrink-0"
@@ -7588,22 +8352,26 @@ export default function App() {
                           {t(lang, 'cardNetbankingTitle')}
                         </p>
                         <p className="text-xs text-slate-500">
-                          {t(lang, 'cardNetbankingDesc')}
+                          {checkoutAdminSettings.cardNetbankingEnabled
+                            ? t(lang, 'cardNetbankingDesc')
+                            : 'Temporarily disabled by store admin'}
                         </p>
                       </div>
                     </div>
                     <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-[#2874F0] text-[10px] font-extrabold shrink-0">
                       <i className="fa-solid fa-lock text-[9px]"></i>
-                      {t(lang, 'verified')}
+                      {checkoutAdminSettings.cardNetbankingEnabled ? t(lang, 'verified') : 'Disabled'}
                     </span>
                   </label>
 
                   {/* Option 3: Cash on Delivery (COD) */}
                   <label
-                    className={`p-4 rounded-xl border-2 cursor-pointer flex items-center justify-between gap-3 transition ${
-                      paymentMethod === 'Cash on Delivery'
-                        ? 'border-[#2874F0] bg-blue-50/50'
-                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    className={`p-4 rounded-xl border-2 flex items-center justify-between gap-3 transition ${
+                      !isCodAvailableForOrder
+                        ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
+                        : paymentMethod === 'Cash on Delivery'
+                        ? 'border-[#2874F0] bg-blue-50/50 cursor-pointer'
+                        : 'border-slate-200 bg-white hover:border-slate-300 cursor-pointer'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
@@ -7611,6 +8379,7 @@ export default function App() {
                         type="radio"
                         name="checkoutPaymentMethod"
                         value="Cash on Delivery"
+                        disabled={!isCodAvailableForOrder}
                         checked={paymentMethod === 'Cash on Delivery'}
                         onChange={() => setPaymentMethod('Cash on Delivery')}
                         className="w-4 h-4 accent-[#2874F0] shrink-0"
@@ -7621,14 +8390,50 @@ export default function App() {
                       <div className="min-w-0">
                         <p className="text-sm font-bold text-slate-900">{t(lang, 'cashOnDelivery')}</p>
                         <p className="text-xs text-slate-500">
-                          {lang === 'hi'
+                          {!checkoutAdminSettings.codEnabled
+                            ? 'Cash on Delivery is currently disabled by store admin'
+                            : checkoutExceedsCodLimit
+                            ? `COD limit is ${formatINR(checkoutAdminSettings.maxCodOrderValue)} — please pay online via UPI or Card`
+                            : lang === 'hi'
                             ? `डिलीवरी के समय नकद या UPI से ${formatINR(checkoutPayableTotal)} का भुगतान करें`
                             : `Pay ${formatINR(checkoutPayableTotal)} in cash or UPI upon doorstep delivery`}
                         </p>
                       </div>
                     </div>
+                    {!isCodAvailableForOrder && (
+                      <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-extrabold shrink-0">
+                        Unavailable
+                      </span>
+                    )}
                   </label>
                 </fieldset>
+
+                {((checkoutPincodeServiceability.validFormat && !checkoutPincodeServiceability.serviceable) ||
+                  cartStockIssues.length > 0 ||
+                  checkoutExceedsMaxItems ||
+                  checkoutBelowMinOrder ||
+                  checkoutExceedsMaxOrder) && (
+                  <div className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700 flex items-start gap-2">
+                    <i className="fa-solid fa-triangle-exclamation mt-0.5 shrink-0"></i>
+                    <div className="space-y-0.5">
+                      {checkoutPincodeServiceability.validFormat && !checkoutPincodeServiceability.serviceable && (
+                        <p>{checkoutPincodeServiceability.warning || 'Selected PIN code is currently unserviceable.'}</p>
+                      )}
+                      {cartStockIssues.length > 0 && (
+                        <p>One or more cart items are out of stock or exceed live inventory. Return to cart to update quantities.</p>
+                      )}
+                      {checkoutExceedsMaxItems && (
+                        <p>Cart exceeds maximum allowed {checkoutAdminSettings.maxItemsPerOrder} items per order.</p>
+                      )}
+                      {checkoutBelowMinOrder && (
+                        <p>Minimum order subtotal is {formatINR(checkoutAdminSettings.minOrderValue)}.</p>
+                      )}
+                      {checkoutExceedsMaxOrder && (
+                        <p>Maximum order total is {formatINR(checkoutAdminSettings.maxOrderValue)}.</p>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {isUserAccountSuspended(currentUser) && (
                   <div className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700 flex items-start gap-2">
@@ -7644,7 +8449,15 @@ export default function App() {
 
                 <button
                   type="submit"
-                  disabled={isUserAccountSuspended(currentUser) || isCheckoutProcessing}
+                  disabled={
+                    isUserAccountSuspended(currentUser) ||
+                    isCheckoutProcessing ||
+                    (checkoutPincodeServiceability.validFormat && !checkoutPincodeServiceability.serviceable) ||
+                    cartStockIssues.length > 0 ||
+                    checkoutExceedsMaxItems ||
+                    checkoutBelowMinOrder ||
+                    checkoutExceedsMaxOrder
+                  }
                   className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e85a12] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center justify-center gap-2 shadow-sm"
                 >
                   <i
@@ -7657,6 +8470,10 @@ export default function App() {
                       ? lang === 'hi'
                         ? 'अकाउंट निलंबित — ऑर्डर बंद हैं'
                         : 'Account Suspended — Ordering Disabled'
+                      : checkoutPincodeServiceability.validFormat && !checkoutPincodeServiceability.serviceable
+                      ? 'Delivery Unavailable for Selected PIN'
+                      : cartStockIssues.length > 0
+                      ? 'Fix Stock Issues in Cart to Order'
                       : isCheckoutProcessing
                       ? lang === 'hi'
                         ? 'पेमेंट प्रोसेस हो रहा है... कृपया प्रतीक्षा करें'

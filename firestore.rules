@@ -209,6 +209,8 @@ service cloud.firestore {
         data.total_amount >= 0 &&
         (!('deliveryFee' in data) || (data.deliveryFee is number && data.deliveryFee >= 0)) &&
         (!('platformFee' in data) || (data.platformFee is number && data.platformFee >= 0)) &&
+        (!('taxAmount' in data) || (data.taxAmount is number && data.taxAmount >= 0)) &&
+        (!('taxRatePercent' in data) || (data.taxRatePercent is number && data.taxRatePercent >= 0 && data.taxRatePercent <= 28)) &&
         (!('couponDiscount' in data) || (data.couponDiscount is number && data.couponDiscount >= 0)) &&
         (!('smartCoinsDiscount' in data) || (data.smartCoinsDiscount is number && data.smartCoinsDiscount >= 0)) &&
         data.status in ['Pending', 'Placed', 'Confirmed'] &&
@@ -443,6 +445,16 @@ service cloud.firestore {
     }
 
     // ==================== USER CARTS, WISHLISTS & ADDRESSES (STRICTLY PRIVATE PII) ====================
+    match /carts/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+      allow list: if isVerifiedAdmin();
+      allow create, update: if isValidId(userId) &&
+        (isOwner(userId) || isVerifiedAdmin()) &&
+        (!('items' in request.resource.data) || (request.resource.data.items is list && request.resource.data.items.size() <= 100)) &&
+        (!('savedForLater' in request.resource.data) || (request.resource.data.savedForLater is list && request.resource.data.savedForLater.size() <= 100));
+      allow delete: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
+    }
+
     match /user_carts/{userId} {
       allow get, write: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
       allow list: if isVerifiedAdmin();
@@ -599,6 +611,72 @@ service cloud.firestore {
         isCustomerOrderRefundRequest()
       );
       allow delete: if isValidId(orderId) && isSuperAdmin();
+    }
+
+    // ==================== MULTI-SELLER SUBORDERS (suborders/{suborderId}) ====================
+    match /suborders/{suborderId} {
+      allow read: if isVerifiedAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid) ||
+        (isApprovedSeller() && resource.data.sellerId == request.auth.uid);
+      allow create: if isValidId(suborderId) &&
+        isSignedIn() &&
+        isNotSuspendedUser() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.parentOrderDocId is string &&
+        request.resource.data.sellerId is string &&
+        request.resource.data.items is list &&
+        request.resource.data.items.size() >= 1 &&
+        request.resource.data.items.size() <= 100 &&
+        request.resource.data.totalAmount is number &&
+        request.resource.data.totalAmount >= 0 &&
+        request.resource.data.status in ['Pending', 'Placed', 'Confirmed'];
+      allow update: if isValidId(suborderId) && (
+        isVerifiedAdmin() || (
+          isApprovedSeller() &&
+          resource.data.sellerId == request.auth.uid &&
+          request.resource.data.sellerId == resource.data.sellerId &&
+          request.resource.data.userId == resource.data.userId &&
+          request.resource.data.paymentStatus == resource.data.paymentStatus &&
+          request.resource.data.totalAmount == resource.data.totalAmount &&
+          request.resource.data.status in ['Confirmed', 'Processing', 'Packed', 'Shipped', 'Cancelled'] &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'courierName', 'trackingId', 'trackingUrl', 'trackingNote', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isValidId(suborderId) && isSuperAdmin();
+    }
+
+    // ==================== FAILED CHECKOUT MONITORING LOGS (failed_checkouts/{logId}) ====================
+    match /failed_checkouts/{logId} {
+      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(logId) &&
+        isSignedIn() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.reason is string &&
+        request.resource.data.reason.size() >= 2 &&
+        request.resource.data.reason.size() <= 450 &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount >= 0;
+      allow update, delete: if false; // Immutable checkout failure audit trail
+    }
+
+    // ==================== ADMIN CHECKOUT CONTROLS (adminSettings/{settingId}) ====================
+    match /adminSettings/{settingId} {
+      allow read: if settingId == 'checkout' || isVerifiedAdmin();
+      allow create, update: if isValidId(settingId) &&
+        isVerifiedAdmin() &&
+        (!('taxRatePercent' in request.resource.data) || (
+          request.resource.data.taxRatePercent is number &&
+          request.resource.data.taxRatePercent >= 0 &&
+          request.resource.data.taxRatePercent <= 28
+        )) &&
+        (!('deliveryMethods' in request.resource.data) || (
+          request.resource.data.deliveryMethods is list &&
+          request.resource.data.deliveryMethods.size() >= 1 &&
+          request.resource.data.deliveryMethods.size() <= 10
+        ));
+      allow delete: if isValidId(settingId) && isSuperAdmin();
     }
 
     // ==================== PAYMENTS LEDGER (payments/{paymentId}) ====================

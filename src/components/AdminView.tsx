@@ -71,6 +71,7 @@ import { AdminAnalyticsPanel } from './AdminAnalyticsPanel';
 import { AdminAuditLogsPanel } from './AdminAuditLogsPanel';
 import { AdminBannersPanel } from './AdminBannersPanel';
 import { AdminBroadcastPanel } from './AdminBroadcastPanel';
+import { AdminCheckoutPanel } from './AdminCheckoutPanel';
 import { AdminDisputeActionType, AdminFinancePanel } from './AdminFinancePanel';
 import { AdminLogisticsPanel } from './AdminLogisticsPanel';
 import { AdminPromosPanel } from './AdminPromosPanel';
@@ -365,7 +366,7 @@ export const AdminView: React.FC<Props> = ({
   const [sellersPage, setSellersPage] = useState<number>(1);
   const [sellersPageSize, setSellersPageSize] = useState<number>(8);
 
-  const [settingsSubTab, setSettingsSubTab] = useState<'store' | 'banners_offers' | 'audit_logs'>('store');
+  const [settingsSubTab, setSettingsSubTab] = useState<'store' | 'checkout' | 'banners_offers' | 'audit_logs'>('store');
   const [blockedPinInput, setBlockedPinInput] = useState<string>('');
   const [savingSecurity, setSavingSecurity] = useState<boolean>(false);
 
@@ -6091,14 +6092,18 @@ export const AdminView: React.FC<Props> = ({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h1 className="text-xl font-extrabold text-slate-900">
-                  {settingsSubTab === 'banners_offers'
+                  {settingsSubTab === 'checkout'
+                    ? 'Checkout, Payments & Failed Attempts'
+                    : settingsSubTab === 'banners_offers'
                     ? 'Banners & Offers'
                     : settingsSubTab === 'audit_logs'
                     ? 'Admin Activity Audit Logs'
                     : 'Store Settings & Security'}
                 </h1>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  {settingsSubTab === 'banners_offers'
+                  {settingsSubTab === 'checkout'
+                    ? 'Configure COD/UPI/Card methods, GST tax rate, order caps, delivery options, and monitor failed checkout logs.'
+                    : settingsSubTab === 'banners_offers'
                     ? 'Manage promotional Home Screen banners and push live broadcast notifications to all Smart Basket customers.'
                     : settingsSubTab === 'audit_logs'
                     ? 'Immutable Firestore admin_logs trail capturing seller approvals, payouts, cancellations/refunds, settings & promo codes.'
@@ -6117,6 +6122,18 @@ export const AdminView: React.FC<Props> = ({
                 >
                   <i className="fa-solid fa-gear text-[11px]"></i>
                   <span>Store &amp; Security</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsSubTab('checkout')}
+                  className={`px-3 py-2 rounded-lg transition inline-flex items-center gap-1.5 ${
+                    settingsSubTab === 'checkout'
+                      ? 'bg-white text-[#2874F0] shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <i className="fa-solid fa-credit-card text-[11px]"></i>
+                  <span>Checkout &amp; Payments</span>
                 </button>
                 <button
                   type="button"
@@ -6145,7 +6162,22 @@ export const AdminView: React.FC<Props> = ({
               </div>
             </div>
 
-            {settingsSubTab === 'banners_offers' ? (
+            {settingsSubTab === 'checkout' ? (
+              <AdminCheckoutPanel
+                adminEmail={firebaseUser?.email || adminUsername || PRIMARY_STORE_OWNER_EMAIL}
+                adminUid={firebaseUser?.uid}
+                onToast={(text, type) =>
+                  showModal({
+                    title:
+                      type === 'error'
+                        ? 'Checkout Settings Error'
+                        : 'Checkout Configuration Saved',
+                    message: text,
+                    type: type || 'success',
+                  })
+                }
+              />
+            ) : settingsSubTab === 'banners_offers' ? (
               <div className="space-y-6">
                 <AdminBannersPanel
                   storeBanner={storeBanner}

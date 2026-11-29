@@ -422,6 +422,136 @@ export const DEFAULT_DELIVERY_SETTINGS: DeliverySettings = {
   platformFee: 10,
 };
 
+export interface DeliveryMethodOption {
+  id: string;
+  label: string;
+  description?: string;
+  charge: number;
+  freeAbove?: number;
+  estimatedWindow: string;
+  active: boolean;
+}
+
+export interface CheckoutAdminSettings {
+  codEnabled: boolean;
+  upiEnabled: boolean;
+  cardNetbankingEnabled: boolean;
+  taxRatePercent: number;
+  taxInclusive: boolean;
+  minOrderValue: number;
+  maxOrderValue: number;
+  maxCodOrderValue: number;
+  maxItemsPerOrder: number;
+  perSellerDeliveryEnabled: boolean;
+  deliveryMethods: DeliveryMethodOption[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export const DEFAULT_CHECKOUT_ADMIN_SETTINGS: CheckoutAdminSettings = {
+  codEnabled: true,
+  upiEnabled: true,
+  cardNetbankingEnabled: true,
+  taxRatePercent: 0,
+  taxInclusive: true,
+  minOrderValue: 0,
+  maxOrderValue: 250000,
+  maxCodOrderValue: 50000,
+  maxItemsPerOrder: 50,
+  perSellerDeliveryEnabled: false,
+  deliveryMethods: [
+    {
+      id: 'standard',
+      label: 'Standard Delivery',
+      description: 'Configured storefront delivery dispatch',
+      charge: 40,
+      freeAbove: 499,
+      estimatedWindow: 'Configured by hub',
+      active: true,
+    },
+  ],
+};
+
+export interface SellerDeliveryBreakdownItem {
+  sellerId: string;
+  sellerName: string;
+  sellerEmail?: string;
+  itemCount: number;
+  subtotal: number;
+  deliveryCharge: number;
+}
+
+export interface OrderAddressSnapshot {
+  label?: AddressLabel;
+  name: string;
+  phone: string;
+  fullAddress: string;
+  pincode: string;
+}
+
+export interface OrderSuborder {
+  id: string;
+  docId?: string;
+  parentOrderDocId: string;
+  parentOrderId: number;
+  parentOrderNumber: string;
+  userId: string;
+  sellerId: string;
+  sellerName: string;
+  sellerEmail?: string;
+  items: OrderItem[];
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  deliveryCharge: number;
+  totalAmount: number;
+  deliveryMethodId?: string;
+  deliveryMethodLabel?: string;
+  estimatedDeliveryWindow?: string;
+  deliveryAddressSnapshot: {
+    name: string;
+    phone: string;
+    address: string;
+    pincode: string;
+    label?: string;
+  };
+  paymentMethod: string;
+  paymentStatus: PaymentStatus;
+  status: OrderStatus;
+  courierName?: string;
+  trackingId?: string;
+  trackingUrl?: string;
+  trackingNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type FailedCheckoutStage =
+  | 'validation'
+  | 'stock'
+  | 'coupon'
+  | 'payment'
+  | 'gateway'
+  | 'transaction';
+
+export interface FailedCheckoutLog {
+  id: string;
+  docId?: string;
+  userId: string;
+  userEmail?: string;
+  customerName?: string;
+  stage: FailedCheckoutStage;
+  paymentMethod: string;
+  reason: string;
+  amount: number;
+  pincode?: string;
+  idempotencyKey?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  itemCount: number;
+  createdAt: string;
+}
+
 export interface PromoBannerItem {
   id: string;
   title: string;
@@ -579,7 +709,8 @@ export type AdminAuditAction =
   | 'support_ticket_updated'
   | 'product_featured_updated'
   | 'product_visibility_updated'
-  | 'brand_updated';
+  | 'brand_updated'
+  | 'checkout_settings_updated';
 
 export interface AdminAuditLog {
   id: string;
@@ -741,7 +872,7 @@ export function isSuperAdminRecord(
   return rec.active !== false && rec.role === 'super_admin';
 }
 
-export type PaymentStatus = 'PAID' | 'PENDING' | 'COD' | 'FAILED' | 'REFUNDED';
+export type PaymentStatus = 'PAID' | 'PENDING' | 'PENDING_PAYMENT' | 'COD' | 'FAILED' | 'REFUNDED';
 
 export type PaymentRefundStatus = 'none' | 'requested' | 'processing' | 'refunded' | 'rejected';
 
@@ -801,7 +932,9 @@ export interface PromoCode {
   maxDiscount?: number;
   minOrderValue: number;
   categoryIds?: number[]; // empty/undefined = valid across all categories
+  sellerIds?: string[]; // empty/undefined = valid across all sellers
   expiresAt?: string; // ISO timestamp (end-of-day or exact expiry)
+  maxTotalUses?: number; // global redemption limit
   maxUsesPerUser?: number; // per-customer redemption limit
   usageByUser?: Record<string, number>; // uid -> redemption count
   description?: string;
@@ -2042,6 +2175,7 @@ export const ORDER_STATUS_OPTIONS: { value: OrderStatus; label: string }[] = [
 export interface Order {
   id: number;
   docId?: string;
+  orderNumber?: string;
   user_id: number;
   raw_user_id?: string | number;
   userId?: string;
@@ -2050,16 +2184,31 @@ export interface Order {
   email?: string;
   customerEmail?: string;
   address: string;
+  addressSnapshot?: OrderAddressSnapshot;
   total_amount: number;
   total?: number;
   subtotal?: number;
+  mrpTotal?: number;
+  productDiscount?: number;
+  taxAmount?: number;
+  taxRatePercent?: number;
+  taxInclusive?: boolean;
+  taxLabel?: string;
   deliveryFee?: number;
+  deliveryMethodId?: string;
+  deliveryMethodLabel?: string;
+  deliveryMethodName?: string;
+  estimatedDeliveryWindow?: string;
+  deliveryEstimatedWindow?: string;
+  sellerDeliveryBreakdown?: SellerDeliveryBreakdownItem[];
   platformFee?: number;
   couponCode?: string;
   couponDiscount?: number;
+  couponValidatedByServer?: boolean;
   smartCoinsUsed?: number;
   smartCoinsDiscount?: number;
   smartCoinsEarned?: number;
+  suborderIds?: string[];
   coinsAwarded?: boolean;
   stockDeducted?: boolean;
   stockRestored?: boolean;
@@ -2331,7 +2480,13 @@ export function isOnlinePaidOrder(
     'paymentMethod' | 'paymentStatus' | 'paymentVerified' | 'razorpayPaymentId' | 'razorpay_payment_id'
   >
 ): boolean {
-  if (order.paymentStatus === 'FAILED' || order.paymentStatus === 'PENDING') return false;
+  if (
+    order.paymentStatus === 'FAILED' ||
+    order.paymentStatus === 'PENDING' ||
+    order.paymentStatus === 'PENDING_PAYMENT'
+  ) {
+    return false;
+  }
   if (order.paymentStatus === 'PAID' || order.paymentVerified === true) return true;
   if ((order.razorpayPaymentId || order.razorpay_payment_id) && order.paymentVerified !== false) return true;
   const pm = (order.paymentMethod || '').trim().toLowerCase();

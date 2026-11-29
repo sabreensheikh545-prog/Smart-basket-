@@ -55,6 +55,11 @@ const ACTION_META: Record<
     icon: 'fa-sliders',
     badgeClass: 'bg-blue-50 text-[#2874F0] border-blue-200',
   },
+  checkout_settings_updated: {
+    label: 'Checkout Settings Updated',
+    icon: 'fa-credit-card',
+    badgeClass: 'bg-blue-50 text-[#2874F0] border-blue-200',
+  },
   promo_code_created: {
     label: 'Promo Code Created',
     icon: 'fa-ticket',

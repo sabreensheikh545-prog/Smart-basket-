@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Order,
+  OrderSuborder,
   Product,
   ProductReview,
   User,
@@ -13,6 +14,7 @@ import {
   getReturnWindowInfo,
   isOrderCancellable,
 } from '../types';
+import { subscribeOrderSubordersFirestore } from '../services/checkoutService';
 
 interface Props {
   order: Order;
@@ -58,6 +60,15 @@ export const OrderDetailsView: React.FC<Props> = ({
 }) => {
   const [copiedAwb, setCopiedAwb] = useState(false);
   const [copiedOtp, setCopiedOtp] = useState(false);
+  const [suborders, setSuborders] = useState<OrderSuborder[]>([]);
+
+  useEffect(() => {
+    if (!order.docId) {
+      setSuborders([]);
+      return;
+    }
+    return subscribeOrderSubordersFirestore(order.docId, (list) => setSuborders(list));
+  }, [order.docId]);
 
   const stepIdx = getOrderStepIndex(order.status);
   const isCancelled = order.status === 'Cancelled';
@@ -77,6 +88,8 @@ export const OrderDetailsView: React.FC<Props> = ({
       ? order.subtotal
       : order.items.reduce((sum, it) => sum + Number(it.price) * Number(it.quantity), 0);
   const couponDiscount = Math.max(0, Number(order.couponDiscount || 0));
+  const smartCoinsDiscount = Math.max(0, Number(order.smartCoinsDiscount || 0));
+  const taxAmount = Math.max(0, Number(order.taxAmount || 0));
   const deliveryFee = Math.max(0, Number(order.deliveryFee || 0));
   const platformFee = Math.max(0, Number(order.platformFee || 0));
   const grandTotal = Number(order.total_amount ?? order.total ?? 0);
@@ -425,10 +438,12 @@ export const OrderDetailsView: React.FC<Props> = ({
           </button>
           <div className="min-w-0">
             <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 font-mono truncate">
-              Order #{order.id}
+              {order.orderNumber ? `Order ${order.orderNumber}` : `Order #${order.id}`}
             </h1>
             <p className="text-[11px] sm:text-xs text-slate-500">
               Placed on {formatDateTime(order.created_at)}
+              {order.deliveryMethodLabel ? ` · ${order.deliveryMethodLabel}` : ''}
+              {order.estimatedDeliveryWindow ? ` (${order.estimatedDeliveryWindow})` : ''}
             </p>
           </div>
         </div>
@@ -964,18 +979,95 @@ export const OrderDetailsView: React.FC<Props> = ({
         </div>
       </section>
 
+      {/* Multi-Seller Suborder Fulfillment Breakdown */}
+      {(suborders.length > 1 || (order.sellerDeliveryBreakdown && order.sellerDeliveryBreakdown.length > 1)) && (
+        <section className="bg-white rounded-xl border border-slate-200/80 p-4 sm:p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+              <i className="fa-solid fa-boxes-packing text-[#2874F0]"></i>
+              <span>Multi-Seller Shipments ({suborders.length || order.sellerDeliveryBreakdown?.length || 0})</span>
+            </h2>
+          </div>
+          <div className="grid sm:grid-cols-2 gap-2.5">
+            {suborders.length > 0
+              ? suborders.map((sub) => (
+                  <div
+                    key={sub.id}
+                    className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-1 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold text-slate-900 truncate">{sub.sellerName}</span>
+                      <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-[#2874F0] text-[10px] font-extrabold">
+                        {sub.status}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600">
+                      {sub.items.reduce((s, it) => s + Number(it.quantity || 1), 0)} items · Subtotal{' '}
+                      <span className="font-mono font-bold text-slate-900">{formatINR(sub.subtotal)}</span>
+                    </p>
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>
+                        Delivery:{' '}
+                        <strong className={sub.deliveryCharge === 0 ? 'text-[#2E7D32]' : 'text-slate-800'}>
+                          {sub.deliveryCharge === 0 ? 'FREE' : formatINR(sub.deliveryCharge)}
+                        </strong>
+                      </span>
+                      {sub.trackingId && <span className="font-mono">AWB: {sub.trackingId}</span>}
+                    </div>
+                  </div>
+                ))
+              : (order.sellerDeliveryBreakdown || []).map((sb) => (
+                  <div
+                    key={sb.sellerId}
+                    className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-slate-900 truncate">{sb.sellerName}</p>
+                      <p className="text-[11px] text-slate-600">
+                        {sb.itemCount} {sb.itemCount === 1 ? 'item' : 'items'} · {formatINR(sb.subtotal)}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-[11px] font-extrabold font-mono ${
+                        sb.deliveryCharge === 0 ? 'text-[#2E7D32]' : 'text-slate-800'
+                      }`}
+                    >
+                      {sb.deliveryCharge === 0 ? 'FREE' : formatINR(sb.deliveryCharge)}
+                    </span>
+                  </div>
+                ))}
+          </div>
+        </section>
+      )}
+
       {/* Shipping Address & Price Breakdown */}
       <div className="grid sm:grid-cols-2 gap-4">
         <section className="bg-white rounded-xl border border-slate-200/80 p-4 sm:p-5 space-y-1.5 text-xs">
           <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 mb-2">
             Shipping Details
           </h2>
-          <p className="text-sm font-extrabold text-slate-900">{order.name}</p>
+          <p className="text-sm font-extrabold text-slate-900">
+            {order.name}
+            {order.addressSnapshot?.label && (
+              <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700 uppercase">
+                {order.addressSnapshot.label}
+              </span>
+            )}
+          </p>
           <p className="text-slate-600 leading-relaxed">{order.address}</p>
           <p className="text-slate-700 font-semibold pt-1">
             <i className="fa-solid fa-phone text-[#2874F0] mr-1.5"></i>
             +91 {order.phone}
           </p>
+          {order.deliveryMethodLabel && (
+            <p className="text-slate-600 flex items-center gap-1.5">
+              <i className="fa-solid fa-truck-fast text-[#2874F0]"></i>
+              <span>
+                {order.deliveryMethodLabel}
+                {order.estimatedDeliveryWindow ? ` · ${order.estimatedDeliveryWindow}` : ''}
+              </span>
+            </p>
+          )}
           <p className="text-slate-600 flex items-center gap-1.5 flex-wrap">
             <i className="fa-solid fa-wallet text-[#2E7D32]"></i>
             <span>{order.paymentMethod || 'Cash on Delivery'}</span>
@@ -1004,6 +1096,20 @@ export const OrderDetailsView: React.FC<Props> = ({
             <div className="flex justify-between text-emerald-700 font-semibold">
               <span>Promo ({order.couponCode || 'DISCOUNT'})</span>
               <span className="font-mono">-{formatINR(couponDiscount)}</span>
+            </div>
+          )}
+          {smartCoinsDiscount > 0 && (
+            <div className="flex justify-between text-emerald-700 font-semibold">
+              <span>Smart Coins Redeemed</span>
+              <span className="font-mono">-{formatINR(smartCoinsDiscount)}</span>
+            </div>
+          )}
+          {taxAmount > 0 && (
+            <div className="flex justify-between text-slate-600">
+              <span>
+                Applicable GST ({order.taxRatePercent || 0}%{order.taxInclusive ? ' · Incl.' : ''})
+              </span>
+              <span className="font-mono font-semibold text-slate-900">{formatINR(taxAmount)}</span>
             </div>
           )}
           <div className="flex justify-between text-slate-600">
