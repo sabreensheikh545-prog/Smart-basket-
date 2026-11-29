@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -186,7 +189,6 @@ jobs:
             chmod +x gradlew
             ./gradlew bundleRelease
             ./gradlew assembleRelease
-            
           )
 
           if [ ! -f android/app/build/outputs/bundle/release/app-release.aab ]; then
@@ -203,6 +205,7 @@ jobs:
           name: smart-basket-release-aab
           path: android/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
+
       - name: Upload Signed Release APK
         if: steps.release_aab.outputs.built == 'true'
         uses: actions/upload-artifact@v4
@@ -210,4 +213,14 @@ jobs:
           name: smart-basket-release-apk
           path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
-          
+
+      - name: Publish Direct APK & AAB to GitHub Release
+        if: steps.release_aab.outputs.built == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-release
+          name: Smart Basket Latest Release
+          files: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/bundle/release/app-release.aab
+            
