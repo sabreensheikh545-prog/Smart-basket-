@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   ConfirmationResult,
   EmailAuthProvider,
@@ -109,6 +111,7 @@ import {
   requestNotificationPermission,
 } from './services/notificationService';
 import {
+  DEFAULT_DEMO_PRODUCTS,
   addRecentSearchLocal,
   clearRecentSearchesLocal,
   clearRecentlyViewedLocal,
@@ -1340,6 +1343,13 @@ export default function App() {
   }, [activeSearchUserScope]);
 
   useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    StatusBar.setOverlaysWebView({ overlay: false }).catch(() => {});
+    StatusBar.setBackgroundColor({ color: '#2874F0' }).catch(() => {});
+    StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (currentUser?.uid) {
       ensureUserReferralCodeFirestore(currentUser).catch(() => {});
     }
@@ -1350,8 +1360,30 @@ export default function App() {
     [categories]
   );
 
-  // Storefront visibility rule: show Admin/platform products + ONLY approved products from Approved sellers in Active categories
+  // Storefront visibility rule: show Admin/platform products + ONLY approved products from Approved sellers in Active categories.
+  // When no real database items exist yet, fall back cleanly to 6 realistic default demo products across Grocery, Mobiles, Electronics, and Fashion.
   const publicProducts = useMemo(() => {
+    if (products.length === 0) {
+      const resolveDemoCategoryId = (defaultCatId: number): number => {
+        if (activeCategories.some((c) => c.id === defaultCatId)) return defaultCatId;
+        const keywordMap: Record<number, string[]> = {
+          1: ['mobile', 'phone', 'smartphone'],
+          2: ['fashion', 'cloth', 'apparel', 'shoe', 'footwear'],
+          3: ['electronic', 'audio', 'watch', 'earbud', 'tech'],
+          6: ['grocery', 'staple', 'food', 'rice'],
+        };
+        const keywords = keywordMap[defaultCatId] || [];
+        const matched = activeCategories.find((c) =>
+          keywords.some((kw) => c.name.toLowerCase().includes(kw))
+        );
+        return matched ? matched.id : defaultCatId;
+      };
+      return DEFAULT_DEMO_PRODUCTS.map((demo) => ({
+        ...demo,
+        cat_id: resolveDemoCategoryId(demo.cat_id),
+      }));
+    }
+
     return products.filter((prod) => {
       if (!isProductStorefrontVisible(prod)) return false;
       const matchedCat = categories.find((c) => c.id === prod.cat_id);
@@ -1377,7 +1409,7 @@ export default function App() {
       }
       return true;
     });
-  }, [products, publicSellers, categories]);
+  }, [products, publicSellers, categories, activeCategories]);
 
   // Home Screen category filtering (strictly real Firestore products)
   const homeActiveCategoryLabel = useMemo(() => {
@@ -1436,7 +1468,7 @@ export default function App() {
     );
   }, [homeFilteredProducts]);
 
-  // Real verified product rating stats computed strictly from Firestore reviews (zero fake ratings)
+  // Real verified product rating stats computed strictly from Firestore reviews (with fallback display stats only for default demo products when DB is empty)
   const productReviewStats = useMemo(() => {
     const map = new Map<number, { avg: number; count: number; items: ProductReview[] }>();
     allReviews.forEach((rev) => {
@@ -1452,8 +1484,21 @@ export default function App() {
       const sum = entry.items.reduce((acc, r) => acc + r.rating, 0);
       entry.avg = entry.count > 0 ? Math.round((sum / entry.count) * 10) / 10 : 0;
     });
+    if (products.length === 0) {
+      publicProducts.forEach((demoProd) => {
+        const demoRating = demoProd.rating ?? 0;
+        const demoReviews = demoProd.reviews ?? 0;
+        if (!map.has(demoProd.id) && demoRating > 0) {
+          map.set(demoProd.id, {
+            avg: demoRating,
+            count: demoReviews > 0 ? demoReviews : 1,
+            items: [],
+          });
+        }
+      });
+    }
     return map;
-  }, [allReviews]);
+  }, [allReviews, products.length, publicProducts]);
 
   const activePromoCodes = useMemo(
     () => promoCodes.filter((p) => p.active && !isPromoExpired(p)),
@@ -1462,7 +1507,10 @@ export default function App() {
 
   // Normalize cart entries against live catalog so price, mrp, variant, and quantity math are always exact
   const normalizedCart = useMemo<CartEntry[]>(() => {
-    const productById = new Map(products.map((p) => [p.id, p]));
+    const productById = new Map<number, Product>([
+      ...publicProducts.map((p): [number, Product] => [p.id, p]),
+      ...products.map((p): [number, Product] => [p.id, p]),
+    ]);
     return cart
       .map((entry) => {
         const liveProd = productById.get(entry.product.id) || entry.product;
@@ -4970,7 +5018,7 @@ export default function App() {
         >
           {/* Flipkart Royal Blue Header (#2874F0) — hidden on Split-Screen All Categories & Flipkart-style Cart which render their own clean white sticky headers */}
           {page !== 'categories' && page !== 'cart' && (
-          <header className="sticky top-0 z-40 bg-[#2874F0] text-white shadow-sm">
+          <header className="sticky top-0 z-40 bg-[#2874F0] text-white shadow-sm pt-[max(env(safe-area-inset-top),34px)] md:pt-0">
             <div className="max-w-7xl mx-auto px-3 sm:px-4 h-12 sm:h-14 flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
                 <button
@@ -6263,7 +6311,7 @@ export default function App() {
           {page === 'cart' && (
             <div className="min-h-screen bg-[#F1F3F6]">
               {/* Top White Sticky Pill Tabs Header */}
-              <header className="sticky top-0 z-30 bg-white border-b border-slate-200/90 shadow-2xs">
+              <header className="sticky top-0 z-30 bg-white border-b border-slate-200/90 shadow-2xs pt-[max(env(safe-area-inset-top),34px)] md:pt-0">
                 <div className="max-w-4xl mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <button
@@ -9183,7 +9231,7 @@ export default function App() {
           {/* Persistent Smart Basket Legal & Storefront Footer */}
           {page !== 'checkout' && page !== 'login' && page !== 'detail' && (
             <footer className="mt-6 bg-white border-t border-slate-200/90 text-slate-600">
-              <div className="max-w-7xl mx-auto px-4 py-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+              <div className="max-w-7xl mx-auto px-4 pt-6 pb-16 pr-16 md:py-6 md:pr-4 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-extrabold tracking-tight text-slate-900">
@@ -9229,7 +9277,7 @@ export default function App() {
               onClick={() => setHelpSheetOpen(true)}
               aria-label={t(lang, 'helpSheetTitle')}
               title={t(lang, 'helpSheetTitle')}
-              className="fixed bottom-20 right-4 md:bottom-6 md:right-5 z-40 w-11 h-11 rounded-full bg-[#2874F0] hover:bg-[#1e60d5] active:scale-95 text-white shadow-md hover:shadow-lg ring-2 ring-white/90 flex items-center justify-center transition"
+              className="fixed bottom-[calc(76px+env(safe-area-inset-bottom))] right-4 md:bottom-6 md:right-5 z-40 w-11 h-11 rounded-full bg-[#2874F0] hover:bg-[#1e60d5] active:scale-95 text-white shadow-md hover:shadow-lg ring-2 ring-white/90 flex items-center justify-center transition"
             >
               <i className="fa-solid fa-headset text-base"></i>
               <span

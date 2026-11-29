@@ -25,8 +25,8 @@ const TRANSLATIONS: Record<string, { en: string; hi: string }> = {
   allCategories: { en: 'All Categories', hi: 'सभी कैटेगरी' },
   allProducts: { en: 'All Products', hi: 'सभी प्रोडक्ट्स' },
   searchPlaceholder: {
-    en: 'Search for products, brands and more',
-    hi: 'प्रोडक्ट्स, ब्रांड्स और कैटेगरी खोजें...',
+    en: 'Search products & brands...',
+    hi: 'प्रोडक्ट्स व ब्रांड्स खोजें...',
   },
 
   // Deliver To & Home Screen

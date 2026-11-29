@@ -36,7 +36,14 @@ jobs:
           {
             "appId": "com.smartbasket.bawana",
             "appName": "Smart Basket",
-            "webDir": "dist"
+            "webDir": "dist",
+            "plugins": {
+              "StatusBar": {
+                "overlaysWebView": false,
+                "backgroundColor": "#2874F0",
+                "style": "DARK"
+              }
+            }
           }
           EOF
 

@@ -247,7 +247,7 @@ export const CategoriesView: React.FC<Props> = ({
   return (
     <div className="min-h-[calc(100vh-56px)] bg-white flex flex-col">
       {/* Sticky Top Header (Flipkart Categories Style) */}
-      <div className="sticky top-0 z-30 bg-[#2874F0] text-white border-b border-blue-600/40 shadow-xs">
+      <div className="sticky top-0 z-30 bg-[#2874F0] text-white border-b border-blue-600/40 shadow-xs pt-[max(env(safe-area-inset-top),34px)] md:pt-0">
         <div className="max-w-7xl mx-auto px-3 sm:px-4 h-13 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <button

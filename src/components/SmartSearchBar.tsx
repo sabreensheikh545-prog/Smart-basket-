@@ -573,7 +573,7 @@ export const SmartSearchBar: React.FC<Props> = ({
               : t(lang, 'searchPlaceholder')
           }
           className={`w-full h-10 rounded-md bg-white text-sm text-slate-900 placeholder-slate-400 focus:outline-none shadow-xs ${
-            isMobile ? 'pl-9 pr-[80px]' : 'pl-4 pr-[88px]'
+            isMobile ? (value ? 'pl-9 pr-[72px]' : 'pl-9 pr-11') : 'pl-4 pr-[88px]'
           } ${isListening || isRequestingPermission ? 'ring-2 ring-[#FFE500]' : ''}`}
         />
 
