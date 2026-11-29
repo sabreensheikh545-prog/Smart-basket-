@@ -17,12 +17,12 @@ def hasReleaseSigning = releaseKeystoreFile.exists() &&
 
 android {
     namespace "com.smartbasket.bawana"
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.smartbasket.bawana"
         minSdkVersion rootProject.ext.has('minSdkVersion') ? rootProject.ext.minSdkVersion : 24
-        targetSdkVersion 35
+        targetSdkVersion 36
         versionCode 1
         versionName "1.0.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"

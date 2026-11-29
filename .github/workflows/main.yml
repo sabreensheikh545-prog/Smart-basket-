@@ -57,14 +57,14 @@ jobs:
             cp /tmp/smartbasket-app-build.gradle android/app/build.gradle
           fi
 
-          # Ensure Android SDK variables target API 35 (Play Store requirement)
+          # Ensure Android SDK variables compile against API 36 (required by androidx.core:core:1.17.0)
           if [ -f android/variables.gradle ]; then
             node -e '
               const fs = require("fs");
               const varsPath = "android/variables.gradle";
               let content = fs.readFileSync(varsPath, "utf8");
-              content = content.replace(/compileSdkVersion\s*=\s*\d+/g, "compileSdkVersion = 35");
-              content = content.replace(/targetSdkVersion\s*=\s*\d+/g, "targetSdkVersion = 35");
+              content = content.replace(/compileSdkVersion\s*=\s*\d+/g, "compileSdkVersion = 36");
+              content = content.replace(/targetSdkVersion\s*=\s*\d+/g, "targetSdkVersion = 36");
               fs.writeFileSync(varsPath, content, "utf8");
             '
           fi
