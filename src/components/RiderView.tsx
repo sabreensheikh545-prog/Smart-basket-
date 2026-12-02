@@ -28,6 +28,7 @@ import {
   Power,
   QrCode,
   RefreshCw,
+  RotateCcw,
   ScanLine,
   ShieldCheck,
   Smartphone,
@@ -37,6 +38,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { RiderReversePickupsPanel } from './RiderReversePickupsPanel';
 import { signInWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
 import { auth, getFirebaseAuthErrorMessage, googleProvider } from '../firebase';
 import {
@@ -201,7 +203,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
   // Authenticated Rider dashboard state
   const [liveRiderProfile, setLiveRiderProfile] = useState<DeliveryBoy | null>(rider);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [activeTab, setActiveTab] = useState<'active' | 'history' | 'earnings'>('active');
+  const [activeTab, setActiveTab] = useState<'active' | 'pickups' | 'history' | 'earnings'>('active');
+  const [openReversePickupsCount, setOpenReversePickupsCount] = useState<number>(0);
   const [togglingDuty, setTogglingDuty] = useState(false);
   const [busyOrderId, setBusyOrderId] = useState<number | null>(null);
   const [gpsBusyOrderId, setGpsBusyOrderId] = useState<number | null>(null);
@@ -1551,8 +1554,8 @@ export const RiderView: React.FC<RiderViewProps> = ({
           </div>
         </div>
 
-        {/* 3-Tab Navigation: Active Deliveries | Delivery History | Earnings Dashboard */}
-        <div className="bg-white rounded-xl p-1.5 border border-gray-200/80 shadow-xs grid grid-cols-3 gap-1.5">
+        {/* 4-Tab Navigation: Active Deliveries | Reverse Pickups | Delivery History | Earnings Dashboard */}
+        <div className="bg-white rounded-xl p-1.5 border border-gray-200/80 shadow-xs grid grid-cols-2 sm:grid-cols-4 gap-1.5">
           <button
             type="button"
             onClick={() => setActiveTab('active')}
@@ -1564,6 +1567,18 @@ export const RiderView: React.FC<RiderViewProps> = ({
           >
             <Truck className="w-4 h-4 shrink-0" />
             <span>Active ({activeDeliveries.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('pickups')}
+            className={`py-2.5 px-2 rounded-lg text-[11px] sm:text-sm font-bold transition flex items-center justify-center gap-1.5 whitespace-nowrap ${
+              activeTab === 'pickups'
+                ? 'bg-[#FFE500] text-slate-950 shadow-xs'
+                : 'text-gray-600 hover:bg-gray-50'
+            }`}
+          >
+            <RotateCcw className="w-4 h-4 shrink-0" />
+            <span>Pickups ({openReversePickupsCount})</span>
           </button>
           <button
             type="button"
@@ -1591,8 +1606,21 @@ export const RiderView: React.FC<RiderViewProps> = ({
           </button>
         </div>
 
-        {/* EARNINGS DASHBOARD TAB */}
-        {activeTab === 'earnings' ? (
+        {/* REVERSE PICKUPS TAB */}
+        {activeTab === 'pickups' ? (
+          <RiderReversePickupsPanel
+            riderProfile={{
+              id: liveRiderProfile?.id || rider?.id || '',
+              name: liveRiderProfile?.name || rider?.name || 'Delivery Partner',
+              phone: liveRiderProfile?.phone || rider?.phone,
+              email: liveRiderProfile?.email || rider?.email,
+            }}
+            onShowModal={(type, title, message) =>
+              showToast?.(`${title}: ${message}`, type === 'error' ? 'error' : type === 'success' ? 'success' : 'info')
+            }
+            onOpenCountChange={setOpenReversePickupsCount}
+          />
+        ) : activeTab === 'earnings' ? (
           <div className="space-y-4">
             {/* Earnings Hero Breakdown */}
             <div className="bg-white rounded-2xl border border-gray-200/90 shadow-xs overflow-hidden">

@@ -1120,33 +1120,7 @@ export function saveAddressesLocal(addresses: SavedAddress[]): void {
   }
 }
 
-export const DEFAULT_PROMO_CODES: PromoCode[] = [
-  {
-    id: 'SMART50',
-    docId: 'SMART50',
-    code: 'SMART50',
-    discountType: 'flat',
-    discountValue: 50,
-    minOrderValue: 299,
-    description: 'Flat ₹50 off on orders of ₹299 & above',
-    active: true,
-    usedCount: 0,
-    created_at: '2026-11-01T10:00:00Z',
-  },
-  {
-    id: 'SAVE10',
-    docId: 'SAVE10',
-    code: 'SAVE10',
-    discountType: 'percent',
-    discountValue: 10,
-    maxDiscount: 500,
-    minOrderValue: 499,
-    description: '10% instant discount up to ₹500 on orders ₹499+',
-    active: true,
-    usedCount: 0,
-    created_at: '2026-11-01T10:05:00Z',
-  },
-];
+export const DEFAULT_PROMO_CODES: PromoCode[] = [];
 
 export function getDeliverySettingsLocal(): DeliverySettings {
   const stored = readJSON<Partial<DeliverySettings> | null>(KEYS.deliverySettings, null);
@@ -1204,7 +1178,7 @@ export function saveStoreBannerLocal(banner: StoreBannerSettings | null): void {
 
 export function getPromoCodesLocal(): PromoCode[] {
   const stored = readJSON<PromoCode[] | null>(KEYS.promoCodes, null);
-  if (!Array.isArray(stored)) return DEFAULT_PROMO_CODES;
+  if (!Array.isArray(stored)) return [];
   return stored;
 }
 

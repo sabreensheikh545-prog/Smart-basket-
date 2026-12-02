@@ -48,6 +48,7 @@ import {
   PayoutRequest,
   Product,
   ProductReview,
+  ReturnPolicyType,
   SELLER_REJECT_ORDER_REASONS,
   SellerProfile,
   StoreSettings,
@@ -74,6 +75,7 @@ import {
   IndianPincodeField,
   MobileAvailabilityState,
 } from './IndianVerificationFields';
+import { RETURN_POLICY_OPTIONS } from '../services/returnPolicyService';
 import { NotificationBell } from './NotificationBell';
 import { TaxInvoiceModal } from './TaxInvoiceModal';
 import { TwoFactorModal } from './TwoFactorModal';
@@ -91,6 +93,7 @@ import {
   getSellerOrderTabBucket,
   maskCustomerPhoneForSeller,
 } from './SellerOrdersPanel';
+import { SellerReturnsPanel } from './SellerReturnsPanel';
 import {
   PincodeLookupResult,
   isValidIndianMobile,
@@ -98,7 +101,7 @@ import {
 } from '../utils/indianKycValidation';
 import { exportOrdersToCsv } from '../utils/csvExport';
 
-type SellerTab = 'dashboard' | 'products' | 'orders' | 'earnings' | 'order_detail' | 'profile';
+type SellerTab = 'dashboard' | 'products' | 'orders' | 'returns' | 'earnings' | 'order_detail' | 'profile';
 
 const SELLER_FULFILLMENT_STATUS_OPTIONS: { value: OrderStatus; label: string }[] = [
   { value: 'Confirmed', label: 'Accepted' },
@@ -219,6 +222,7 @@ export const SellerView: React.FC<Props> = ({
   const [showApprovedWelcomeTracker, setShowApprovedWelcomeTracker] = useState(false);
   const prevSellerStatusRef = useRef<string | null>(null);
   const [sellerTab, setSellerTab] = useState<SellerTab>('dashboard');
+  const [pendingReturnsCount, setPendingReturnsCount] = useState<number>(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sellerOrders, setSellerOrders] = useState<Order[]>([]);
   const [fallbackReviews, setFallbackReviews] = useState<ProductReview[]>([]);
@@ -285,6 +289,8 @@ export const SellerView: React.FC<Props> = ({
   const [prodPrice, setProdPrice] = useState('');
   const [prodMrp, setProdMrp] = useState('');
   const [prodStock, setProdStock] = useState('15');
+  const [prodReturnPolicyType, setProdReturnPolicyType] = useState<ReturnPolicyType | ''>('');
+  const [prodReturnWindowDays, setProdReturnWindowDays] = useState('');
   const [prodImages, setProdImages] = useState<string[]>([ASSETS.smartphone]);
   const [prodImageUrlInput, setProdImageUrlInput] = useState('');
   const [imageCompressing, setImageCompressing] = useState(false);
@@ -888,6 +894,10 @@ export const SellerView: React.FC<Props> = ({
     setProdPrice(prod ? String(prod.price) : '');
     setProdMrp(prod ? String(getEffectiveMrp(prod.price, prod.mrp)) : '');
     setProdStock(prod ? String(prod.stock) : '15');
+    setProdReturnPolicyType(prod?.returnPolicyType || '');
+    setProdReturnWindowDays(
+      prod?.returnWindowDays !== undefined ? String(prod.returnWindowDays) : ''
+    );
     const initialGallery = prod
       ? Array.from(
           new Set(
@@ -1023,6 +1033,13 @@ export const SellerView: React.FC<Props> = ({
       images: cleanGallery,
       variants: parsedVariants.length > 0 ? parsedVariants : undefined,
       highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
+      returnPolicyType: prodReturnPolicyType,
+      returnWindowDays:
+        prodReturnPolicyType === 'NON_RETURNABLE'
+          ? 0
+          : prodReturnWindowDays.trim() !== ''
+          ? Math.max(0, Math.min(30, Math.floor(Number(prodReturnWindowDays) || 0)))
+          : null,
       created_at: editingProd?.created_at,
       sellerId,
       sellerEmail,
@@ -1810,6 +1827,7 @@ export const SellerView: React.FC<Props> = ({
                 { id: 'dashboard', label: 'Dashboard' },
                 { id: 'products', label: 'My Products' },
                 { id: 'orders', label: 'My Orders' },
+                { id: 'returns', label: 'Returns' },
                 { id: 'earnings', label: 'Earnings / Finance' },
                 { id: 'profile', label: 'Store Profile' },
               ] as { id: SellerTab; label: string }[]
@@ -1824,6 +1842,11 @@ export const SellerView: React.FC<Props> = ({
                 {t.id === 'products' && lowStockProducts.length > 0 && (
                   <span className="ml-1.5 px-1.5 py-0.2 rounded-full bg-[#FFE500] text-[#0F172A] text-[10px] font-extrabold tabular-nums">
                     {lowStockProducts.length}
+                  </span>
+                )}
+                {t.id === 'returns' && pendingReturnsCount > 0 && (
+                  <span className="ml-1.5 px-1.5 py-0.2 rounded-full bg-[#FFE500] text-[#0F172A] text-[10px] font-extrabold tabular-nums">
+                    {pendingReturnsCount}
                   </span>
                 )}
               </button>
@@ -1914,6 +1937,7 @@ export const SellerView: React.FC<Props> = ({
               { id: 'dashboard', label: 'Seller Dashboard', icon: 'fa-chart-line' },
               { id: 'products', label: 'My Products', icon: 'fa-boxes-stacked' },
               { id: 'orders', label: 'My Orders', icon: 'fa-bag-shopping' },
+              { id: 'returns', label: 'Returns & Replacements', icon: 'fa-rotate-left' },
               { id: 'earnings', label: 'Earnings & Finance', icon: 'fa-indian-rupee-sign' },
               { id: 'profile', label: 'Store Profile', icon: 'fa-store' },
             ] as { id: SellerTab; label: string; icon: string }[]
@@ -1936,6 +1960,11 @@ export const SellerView: React.FC<Props> = ({
               {item.id === 'products' && lowStockProducts.length > 0 && (
                 <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-extrabold tabular-nums">
                   {lowStockProducts.length} low
+                </span>
+              )}
+              {item.id === 'returns' && pendingReturnsCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[10px] font-extrabold tabular-nums">
+                  {pendingReturnsCount}
                 </span>
               )}
             </button>
@@ -2812,6 +2841,20 @@ export const SellerView: React.FC<Props> = ({
           />
         )}
 
+        {/* SELLER RETURNS & REPLACEMENTS */}
+        {sellerTab === 'returns' && (
+          <SellerReturnsPanel
+            sellerIdentity={{
+              uid: sellerProfile.uid,
+              id: sellerProfile.id,
+              email: sellerProfile.email,
+              storeName: sellerProfile.storeName,
+            }}
+            onShowModal={(type, title, message) => showModal({ type, title, message })}
+            onPendingCountChange={setPendingReturnsCount}
+          />
+        )}
+
         {/* SELLER EARNINGS / FINANCE LEDGER & CSV SETTLEMENT STATEMENT */}
         {sellerTab === 'earnings' && (
           <SellerEarningsPanel
@@ -3620,12 +3663,13 @@ export const SellerView: React.FC<Props> = ({
 
       {/* Seller Mobile Bottom Nav */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200">
-        <div className="grid grid-cols-4 h-14 items-center">
+        <div className="grid grid-cols-5 h-14 items-center">
           {(
             [
               { id: 'dashboard', label: 'Home', icon: 'fa-chart-line' },
               { id: 'products', label: 'Products', icon: 'fa-boxes-stacked' },
               { id: 'orders', label: 'Orders', icon: 'fa-bag-shopping' },
+              { id: 'returns', label: 'Returns', icon: 'fa-rotate-left' },
               { id: 'profile', label: 'Store', icon: 'fa-store' },
             ] as { id: SellerTab; label: string; icon: string }[]
           ).map((b) => (
@@ -3640,8 +3684,13 @@ export const SellerView: React.FC<Props> = ({
               <i className={`fa-solid ${b.icon} text-base`}></i>
               <span className="text-[10px] font-semibold mt-0.5">{b.label}</span>
               {b.id === 'products' && lowStockProducts.length > 0 && (
-                <span className="absolute top-1.5 right-4 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[9px] font-extrabold flex items-center justify-center">
+                <span className="absolute top-1.5 right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[9px] font-extrabold flex items-center justify-center">
                   {lowStockProducts.length}
+                </span>
+              )}
+              {b.id === 'returns' && pendingReturnsCount > 0 && (
+                <span className="absolute top-1.5 right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[9px] font-extrabold flex items-center justify-center">
+                  {pendingReturnsCount}
                 </span>
               )}
             </button>
@@ -3814,6 +3863,58 @@ export const SellerView: React.FC<Props> = ({
                     className="w-full p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs"
                   />
                   <p className="mt-0.5 text-[10px] text-slate-400">One highlight bullet per line</p>
+                </div>
+              </div>
+
+              {/* Product Return & Replacement Policy */}
+              <div className="p-3 rounded-xl bg-blue-50/40 border border-blue-200/80 space-y-2">
+                <p className="text-xs font-extrabold text-slate-900">
+                  Return &amp; Replacement Policy{' '}
+                  <span className="font-normal text-slate-500">(optional override)</span>
+                </p>
+                <div className="grid sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Policy Flag
+                    </label>
+                    <select
+                      value={prodReturnPolicyType}
+                      onChange={(e) => {
+                        const val = e.target.value as ReturnPolicyType | '';
+                        setProdReturnPolicyType(val);
+                        if (val === 'NON_RETURNABLE') {
+                          setProdReturnWindowDays('0');
+                        } else if (val === '') {
+                          setProdReturnWindowDays('');
+                        } else if (!prodReturnWindowDays || Number(prodReturnWindowDays) <= 0) {
+                          setProdReturnWindowDays('7');
+                        }
+                      }}
+                      className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-800"
+                    >
+                      <option value="">Inherit Category Default</option>
+                      {RETURN_POLICY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Return Window (Days)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      disabled={prodReturnPolicyType === 'NON_RETURNABLE'}
+                      value={prodReturnPolicyType === 'NON_RETURNABLE' ? '0' : prodReturnWindowDays}
+                      onChange={(e) => setProdReturnWindowDays(e.target.value)}
+                      placeholder="Inherit category"
+                      className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-mono tabular-nums disabled:bg-slate-100"
+                    />
+                  </div>
                 </div>
               </div>
 

@@ -85,6 +85,10 @@ import {
   subscribeLogisticsConfigFirestore,
 } from '../services/deliveryProviderService';
 import {
+  RETURN_POLICY_OPTIONS,
+  inferCategoryDefaultPolicy,
+} from '../services/returnPolicyService';
+import {
   ASSETS,
   IMAGE_CHOICES,
   getDeliverySettingsLocal,
@@ -107,6 +111,7 @@ import {
   BrandItem,
   COURIER_PARTNERS,
   Category,
+  ReturnPolicyType,
   DEFAULT_DELIVERY_SETTINGS,
   DEFAULT_SECURITY_SETTINGS,
   DEFAULT_SELLER_COMMISSION_PERCENT,
@@ -155,6 +160,7 @@ import {
 } from '../types';
 import { exportOrdersToCsv } from '../utils/csvExport';
 import { FraudRiskAssessment, evaluateOrderFraudRisk } from '../utils/fraudDetection';
+import { AdminReturnsPanel } from './AdminReturnsPanel';
 
 type AdminTab =
   | 'dashboard'
@@ -162,6 +168,7 @@ type AdminTab =
   | 'categories'
   | 'products'
   | 'orders'
+  | 'returns'
   | 'order_detail'
   | 'delivery_boys'
   | 'sellers'
@@ -398,6 +405,8 @@ export const AdminView: React.FC<Props> = ({
   const [catImage, setCatImage] = useState(ASSETS.smartphone);
   const [catParentId, setCatParentId] = useState<string>('');
   const [catIsActive, setCatIsActive] = useState<boolean>(true);
+  const [catReturnPolicyType, setCatReturnPolicyType] = useState<ReturnPolicyType>('RETURN_AND_REPLACEMENT');
+  const [catReturnWindowDays, setCatReturnWindowDays] = useState<string>('7');
   const [categoryStatusFilter, setCategoryStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
 
   // Product Modal State
@@ -409,6 +418,8 @@ export const AdminView: React.FC<Props> = ({
   const [prodSku, setProdSku] = useState('');
   const [prodWarranty, setProdWarranty] = useState('');
   const [prodReturnPolicy, setProdReturnPolicy] = useState('');
+  const [prodReturnPolicyType, setProdReturnPolicyType] = useState<ReturnPolicyType | ''>('');
+  const [prodReturnWindowDays, setProdReturnWindowDays] = useState<string>('');
   const [prodIsFeatured, setProdIsFeatured] = useState(false);
   const [prodIsVisible, setProdIsVisible] = useState(true);
   const [prodDesc, setProdDesc] = useState('');
@@ -743,12 +754,15 @@ export const AdminView: React.FC<Props> = ({
     ? 'Admin · Inventory'
     : 'Admin · Full';
 
+  const [returnsAttentionCount, setReturnsAttentionCount] = useState<number>(0);
+
   const canAccessAdminTab = (tab: AdminTab): boolean => {
     if (isSuperAdminActive || activeAdminPermissionRole === 'full_admin') return true;
     if (activeAdminPermissionRole === 'orders_only') {
       return (
         tab === 'dashboard' ||
         tab === 'orders' ||
+        tab === 'returns' ||
         tab === 'order_detail' ||
         tab === 'delivery_boys' ||
         tab === 'support'
@@ -1216,12 +1230,22 @@ export const AdminView: React.FC<Props> = ({
     setCatImage(cat ? cat.image : ASSETS.smartphone);
     setCatParentId(cat?.parentCategoryId ? String(cat.parentCategoryId) : '');
     setCatIsActive(cat ? isCategoryActive(cat) : true);
+    const inferred = inferCategoryDefaultPolicy(cat?.name);
+    const resolvedType = cat?.returnPolicyType || inferred.policyType;
+    const resolvedDays =
+      cat?.returnWindowDays !== undefined ? cat.returnWindowDays : inferred.windowDays;
+    setCatReturnPolicyType(resolvedType);
+    setCatReturnWindowDays(String(resolvedType === 'NON_RETURNABLE' ? 0 : resolvedDays));
     setCatModalOpen(true);
   };
 
   const saveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     showLoader('Saving category...');
+    const parsedDays =
+      catReturnPolicyType === 'NON_RETURNABLE'
+        ? 0
+        : Math.max(0, Math.min(30, Math.floor(Number(catReturnWindowDays) || 0)));
     const res = await saveCategoryFirestore({
       id: editingCat?.id || 0,
       docId: editingCat?.docId,
@@ -1229,6 +1253,8 @@ export const AdminView: React.FC<Props> = ({
       image: catImage,
       parentCategoryId: catParentId ? Number(catParentId) : null,
       isActive: catIsActive,
+      returnPolicyType: parsedDays === 0 ? 'NON_RETURNABLE' : catReturnPolicyType,
+      returnWindowDays: parsedDays,
     });
     hideLoader();
     if (res.success) {
@@ -1423,6 +1449,10 @@ export const AdminView: React.FC<Props> = ({
     setProdSku(prod?.sku || '');
     setProdWarranty(prod?.warranty || '');
     setProdReturnPolicy(prod?.returnPolicy || '');
+    setProdReturnPolicyType(prod?.returnPolicyType || '');
+    setProdReturnWindowDays(
+      prod?.returnWindowDays !== undefined ? String(prod.returnWindowDays) : ''
+    );
     setProdIsFeatured(Boolean(prod?.isFeatured));
     setProdIsVisible(prod ? prod.isVisible !== false : true);
     setProdDesc(prod ? prod.description : '');
@@ -1507,6 +1537,13 @@ export const AdminView: React.FC<Props> = ({
       sku: prodSku,
       warranty: prodWarranty,
       returnPolicy: prodReturnPolicy,
+      returnPolicyType: prodReturnPolicyType,
+      returnWindowDays:
+        prodReturnPolicyType === 'NON_RETURNABLE'
+          ? 0
+          : prodReturnWindowDays.trim() !== ''
+          ? Math.max(0, Math.min(30, Math.floor(Number(prodReturnWindowDays) || 0)))
+          : null,
       isFeatured: prodIsFeatured,
       isVisible: prodIsVisible,
       description: prodDesc,
@@ -2404,7 +2441,7 @@ export const AdminView: React.FC<Props> = ({
           </div>
 
           <nav className="hidden lg:flex items-center gap-3 text-xs font-semibold text-blue-100">
-            {(['dashboard', 'finance', 'orders', 'products', 'categories', 'promos', 'support', 'delivery_boys', 'sellers', 'users', 'settings'] as AdminTab[])
+            {(['dashboard', 'finance', 'orders', 'returns', 'products', 'categories', 'promos', 'support', 'delivery_boys', 'sellers', 'users', 'settings'] as AdminTab[])
               .filter((t) => canAccessAdminTab(t))
               .map((t) => (
               <button
@@ -2416,6 +2453,8 @@ export const AdminView: React.FC<Props> = ({
                 <span className="capitalize">
                   {t === 'finance'
                     ? 'Finance'
+                    : t === 'returns'
+                    ? 'Returns'
                     : t === 'delivery_boys'
                     ? 'Logistics'
                     : t === 'promos'
@@ -2424,6 +2463,11 @@ export const AdminView: React.FC<Props> = ({
                     ? 'Support'
                     : t}
                 </span>
+                {t === 'returns' && returnsAttentionCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-[#FFE500] text-[#2874F0] text-[10px] font-extrabold tabular-nums">
+                    {returnsAttentionCount}
+                  </span>
+                )}
                 {t === 'finance' && financeAttentionCount > 0 && (
                   <span className="px-1.5 py-0.2 rounded-full bg-[#FFE500] text-[#2874F0] text-[10px] font-extrabold tabular-nums">
                     {financeAttentionCount}
@@ -2507,6 +2551,7 @@ export const AdminView: React.FC<Props> = ({
             { id: 'categories', label: 'Categories', icon: 'fa-tags' },
             { id: 'products', label: 'Products', icon: 'fa-boxes-stacked' },
             { id: 'orders', label: 'Orders', icon: 'fa-receipt' },
+            { id: 'returns', label: 'Returns, Refunds & Disputes', icon: 'fa-rotate-left', badge: returnsAttentionCount },
             { id: 'support', label: 'Help Desk & Q&A', icon: 'fa-headset', badge: supportAttentionCount },
             { id: 'promos', label: 'Promo Codes & Delivery', icon: 'fa-ticket' },
             { id: 'delivery_boys', label: 'Delivery Boys / Logistics', icon: 'fa-motorcycle', badge: pendingKycRiders.length },
@@ -6723,6 +6768,20 @@ export const AdminView: React.FC<Props> = ({
           />
         )}
 
+        {adminTab === 'returns' && (
+          <AdminReturnsPanel
+            adminEmail={activeAdminEmail}
+            adminDisplayName={activeAdminDisplayName}
+            orders={liveOrders}
+            products={products}
+            categories={categories}
+            deliveryBoys={liveDeliveryBoys}
+            onRefresh={onRefresh}
+            onShowModal={(type, title, message) => showModal({ type, title, message })}
+            onBadgeCountChange={setReturnsAttentionCount}
+          />
+        )}
+
         {adminTab === 'promos' && (
           <div className="space-y-6">
             <AdminBannersPanel
@@ -6754,6 +6813,8 @@ export const AdminView: React.FC<Props> = ({
               deliverySettings={deliverySettings}
               promoCodes={livePromos}
               categories={categories}
+              sellers={liveSellers}
+              orders={orders}
               showLoader={showLoader}
               hideLoader={hideLoader}
               showModal={showModal}
@@ -6901,6 +6962,56 @@ export const AdminView: React.FC<Props> = ({
                     </option>
                   ))}
                 </select>
+              </div>
+
+              {/* Category-Level Return & Replacement Policy */}
+              <div className="p-3 rounded-xl bg-blue-50/40 border border-blue-200/80 space-y-2.5">
+                <p className="text-xs font-extrabold text-slate-900">
+                  Category Return &amp; Replacement Policy
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Policy Rule
+                    </label>
+                    <select
+                      value={catReturnPolicyType}
+                      onChange={(e) => {
+                        const val = e.target.value as ReturnPolicyType;
+                        setCatReturnPolicyType(val);
+                        if (val === 'NON_RETURNABLE') {
+                          setCatReturnWindowDays('0');
+                        } else if (Number(catReturnWindowDays) <= 0) {
+                          setCatReturnWindowDays('7');
+                        }
+                      }}
+                      className="w-full h-10 px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-800"
+                    >
+                      {RETURN_POLICY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Return Window (Days)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      disabled={catReturnPolicyType === 'NON_RETURNABLE'}
+                      value={catReturnPolicyType === 'NON_RETURNABLE' ? '0' : catReturnWindowDays}
+                      onChange={(e) => setCatReturnWindowDays(e.target.value)}
+                      className="w-full h-10 px-3 rounded-lg bg-white border border-slate-200 text-xs font-mono tabular-nums disabled:bg-slate-100"
+                    />
+                  </div>
+                </div>
+                <p className="text-[10px] text-slate-500">
+                  Applies to all products in this category unless overridden at the product level (e.g. 2 days for groceries, 7 days for electronics, 0 days for non-returnable).
+                </p>
               </div>
 
               <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
@@ -7160,15 +7271,66 @@ export const AdminView: React.FC<Props> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Return Policy <span className="font-normal text-slate-400">(Optional)</span>
+                    Return Policy Note <span className="font-normal text-slate-400">(Optional)</span>
                   </label>
                   <input
                     type="text"
                     value={prodReturnPolicy}
                     onChange={(e) => setProdReturnPolicy(e.target.value)}
-                    placeholder="e.g. 7-Day Easy Replacement"
+                    placeholder="Optional custom note shown on PDP"
                     className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm"
                   />
+                </div>
+              </div>
+              {/* Product-Level Return & Replacement Policy Override */}
+              <div className="p-3 rounded-xl bg-blue-50/40 border border-blue-200/80 space-y-2">
+                <p className="text-[11px] font-extrabold text-slate-900">
+                  Product Return Policy Override{' '}
+                  <span className="font-normal text-slate-500">(overrides category default)</span>
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Policy Flag
+                    </label>
+                    <select
+                      value={prodReturnPolicyType}
+                      onChange={(e) => {
+                        const val = e.target.value as ReturnPolicyType | '';
+                        setProdReturnPolicyType(val);
+                        if (val === 'NON_RETURNABLE') {
+                          setProdReturnWindowDays('0');
+                        } else if (val === '') {
+                          setProdReturnWindowDays('');
+                        } else if (!prodReturnWindowDays || Number(prodReturnWindowDays) <= 0) {
+                          setProdReturnWindowDays('7');
+                        }
+                      }}
+                      className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-800"
+                    >
+                      <option value="">Inherit Category Default</option>
+                      {RETURN_POLICY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Window Days (0–30)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      disabled={prodReturnPolicyType === 'NON_RETURNABLE'}
+                      value={prodReturnPolicyType === 'NON_RETURNABLE' ? '0' : prodReturnWindowDays}
+                      onChange={(e) => setProdReturnWindowDays(e.target.value)}
+                      placeholder="Inherit category"
+                      className="w-full h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-mono tabular-nums disabled:bg-slate-100"
+                    />
+                  </div>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-4 p-3 rounded-xl bg-slate-50 border border-slate-200">

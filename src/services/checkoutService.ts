@@ -497,3 +497,27 @@ export async function callCreateCheckoutOrder(
     return { status: 'unavailable', reason: message || code || 'Cloud Function unavailable' };
   }
 }
+
+export async function callRestoreOrderCouponUsage(
+  input: {
+    orderDocId: string;
+    reason?: string;
+    markPaymentFailed?: boolean;
+  },
+  timeoutMs = 7000
+): Promise<{ success: boolean; restored?: boolean; reason?: string }> {
+  if (!auth.currentUser || !input.orderDocId) {
+    return { success: false, reason: 'No authenticated session or order ID.' };
+  }
+  try {
+    const callable = httpsCallable<
+      { orderDocId: string; reason?: string; markPaymentFailed?: boolean },
+      { success: boolean; restored?: boolean; reason?: string }
+    >(functions, 'restoreOrderCouponUsage');
+    const res = await withCallableTimeout(callable(input), timeoutMs, 'restoreOrderCouponUsage');
+    return res.data || { success: true };
+  } catch {
+    return { success: false, reason: 'Cloud Function unavailable' };
+  }
+}
+

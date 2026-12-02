@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Category,
   Order,
   OrderSuborder,
   Product,
   ProductReview,
+  ReturnRequest,
   User,
   buildWhatsAppOrderShareUrl,
   formatINR,
@@ -11,15 +13,26 @@ import {
   getOrderDeliveryStage,
   getOrderStatusLabel,
   getOrderStepIndex,
-  getReturnWindowInfo,
   isOrderCancellable,
 } from '../types';
 import { subscribeOrderSubordersFirestore } from '../services/checkoutService';
+import {
+  evaluateOrderReturnEligibility,
+  resolveProductReturnPolicy,
+} from '../services/returnPolicyService';
+import {
+  OrderPaymentStatusCard,
+  PaymentStatusBadge,
+  getCanonicalPaymentStatus,
+} from './PaymentStatusBadge';
+import { ReturnStatusTracker } from './ReturnStatusTracker';
 
 interface Props {
   order: Order;
   currentUser: User | null;
   products: Product[];
+  categories?: Category[];
+  returnRequests?: ReturnRequest[];
   allReviews: ProductReview[];
   onBack: () => void;
   onOpenProduct: (prod: Product) => void;
@@ -29,6 +42,9 @@ interface Props {
   onBuyAgain: (ord: Order) => void;
   onOpenReview: (target: { product: Product; order: Order; existing?: ProductReview | null }) => void;
   onNeedHelp?: (ord: Order) => void;
+  onRetryPayment?: (ord: Order) => void;
+  isRetryingPayment?: boolean;
+  onRaiseDispute?: (request: ReturnRequest, disputeReason: string) => Promise<void> | void;
 }
 
 function formatDateTime(iso?: string): string {
@@ -48,6 +64,8 @@ export const OrderDetailsView: React.FC<Props> = ({
   order,
   currentUser,
   products,
+  categories = [],
+  returnRequests = [],
   allReviews,
   onBack,
   onOpenProduct,
@@ -57,6 +75,9 @@ export const OrderDetailsView: React.FC<Props> = ({
   onBuyAgain,
   onOpenReview,
   onNeedHelp,
+  onRetryPayment,
+  isRetryingPayment = false,
+  onRaiseDispute,
 }) => {
   const [copiedAwb, setCopiedAwb] = useState(false);
   const [copiedOtp, setCopiedOtp] = useState(false);
@@ -77,7 +98,14 @@ export const OrderDetailsView: React.FC<Props> = ({
     order.status === 'Return Approved' ||
     order.status === 'Refunded';
   const canCancel = isOrderCancellable(order);
-  const returnWin = getReturnWindowInfo(order);
+  const orderReturnRequests = useMemo(
+    () => returnRequests.filter((r) => r.orderId === order.id),
+    [returnRequests, order.id]
+  );
+  const returnEligibility = useMemo(
+    () => evaluateOrderReturnEligibility(order, products, categories, orderReturnRequests),
+    [order, products, categories, orderReturnRequests]
+  );
   const isDelivered = order.status === 'Delivered';
   const liveTrackUrl = getCourierTrackingUrl(order.courierName, order.trackingId, order.trackingUrl);
   const whatsappShareUrl = buildWhatsAppOrderShareUrl(order);
@@ -463,6 +491,13 @@ export const OrderDetailsView: React.FC<Props> = ({
         </span>
       </div>
 
+      {/* Real-Time Payment Status Card (PENDING / VERIFIED & PAID / FAILED / COD + Safe Retry) */}
+      <OrderPaymentStatusCard
+        order={order}
+        onRetryPayment={onRetryPayment}
+        isRetryingPayment={isRetryingPayment}
+      />
+
       {/* Primary Action Strip: WhatsApp Share, Tax Invoice, Buy Again, Cancel / Return */}
       <div className="bg-white rounded-xl border border-slate-200/80 p-3.5 flex flex-wrap items-center gap-2">
         <a
@@ -517,23 +552,36 @@ export const OrderDetailsView: React.FC<Props> = ({
           </button>
         )}
 
-        {isDelivered && returnWin.eligible && (
+        {returnEligibility.hasAnyEligibleItem && (
           <button
             type="button"
             onClick={() => onOpenReturnModal(order)}
-            className="px-3.5 py-2 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold inline-flex items-center gap-1.5 transition sm:ml-auto"
+            className="px-3.5 py-2 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-950 text-xs font-extrabold inline-flex items-center gap-1.5 transition sm:ml-auto"
           >
             <i className="fa-solid fa-rotate-left"></i>
-            <span>Return / Replace ({returnWin.daysLeft}d left)</span>
+            <span>Return / Replace ({returnEligibility.countdownLabel})</span>
           </button>
         )}
 
-        {isDelivered && !returnWin.eligible && (
-          <span className="text-[11px] font-semibold text-slate-400 sm:ml-auto">
-            7-day return window closed
+        {isDelivered && !returnEligibility.hasAnyEligibleItem && (
+          <span className="text-[11px] font-semibold text-slate-500 sm:ml-auto">
+            {returnEligibility.summaryMessage}
           </span>
         )}
       </div>
+
+      {/* Real-Time Return & Replacement Status Trackers */}
+      {orderReturnRequests.length > 0 && (
+        <section className="space-y-3">
+          {orderReturnRequests.map((req) => (
+            <ReturnStatusTracker
+              key={req.id}
+              request={req}
+              onRaiseDispute={onRaiseDispute}
+            />
+          ))}
+        </section>
+      )}
 
       {/* Prominent 4-Digit Delivery OTP Card when Out for Delivery */}
       {!isCancelled &&
@@ -953,6 +1001,12 @@ export const OrderDetailsView: React.FC<Props> = ({
                     Qty: {it.quantity} × {formatINR(it.price)}
                     {it.sellerName ? ` · Seller: ${it.sellerName}` : ''}
                   </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Policy:{' '}
+                    <span className="font-semibold text-slate-700">
+                      {resolveProductReturnPolicy(matchedProduct, categories).badgeLabel}
+                    </span>
+                  </p>
                   {isDelivered && currentUser && (
                     <button
                       type="button"
@@ -1071,15 +1125,21 @@ export const OrderDetailsView: React.FC<Props> = ({
           <p className="text-slate-600 flex items-center gap-1.5 flex-wrap">
             <i className="fa-solid fa-wallet text-[#2E7D32]"></i>
             <span>{order.paymentMethod || 'Cash on Delivery'}</span>
-            {order.paymentVerified && order.paymentStatus === 'PAID' && (
-              <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[#2E7D32] text-[10px] font-extrabold uppercase">
-                PAID · Verified
-              </span>
-            )}
+            <PaymentStatusBadge order={order} compact />
           </p>
+          {(order.razorpay_order_id || order.razorpayOrderId) && (
+            <p className="text-[11px] font-mono text-slate-500">
+              Razorpay Order ID: {order.razorpay_order_id || order.razorpayOrderId}
+            </p>
+          )}
           {(order.razorpay_payment_id || order.razorpayPaymentId) && (
             <p className="text-[11px] font-mono text-slate-500">
               Razorpay Payment ID: {order.razorpay_payment_id || order.razorpayPaymentId}
+            </p>
+          )}
+          {order.paymentVerifiedAt && (
+            <p className="text-[11px] text-emerald-700 font-semibold">
+              Verified on {formatDateTime(order.paymentVerifiedAt)}
             </p>
           )}
         </section>
@@ -1125,7 +1185,9 @@ export const OrderDetailsView: React.FC<Props> = ({
             </div>
           )}
           <div className="pt-2 border-t border-slate-200 flex justify-between text-sm font-extrabold text-slate-900">
-            <span>Total Paid</span>
+            <span>
+              {getCanonicalPaymentStatus(order) === 'VERIFIED_PAID' ? 'Total Paid' : 'Total Payable'}
+            </span>
             <span className="font-mono tabular-nums">{formatINR(grandTotal)}</span>
           </div>
         </section>

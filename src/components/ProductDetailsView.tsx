@@ -18,6 +18,7 @@ import {
 } from '../types';
 import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
 import { getSimilarProducts } from '../utils/recommendations';
+import { resolveProductReturnPolicy } from '../services/returnPolicyService';
 
 interface Props {
   product: Product;
@@ -208,11 +209,14 @@ export const ProductDetailsView: React.FC<Props> = ({
     (lang === 'hi'
       ? 'उत्पाद पैकेजिंग और GST बिल के अनुसार ब्रांड / विक्रेता वारंटी'
       : 'Brand / Seller Warranty as per product packaging & GST invoice');
+  const resolvedPolicy = useMemo(
+    () => resolveProductReturnPolicy(product, categories),
+    [product, categories]
+  );
+  const resolvedReturnPolicyTitle =
+    lang === 'hi' ? resolvedPolicy.badgeLabelHi : resolvedPolicy.badgeLabel;
   const resolvedReturnPolicyText =
-    product.returnPolicy?.trim() ||
-    (lang === 'hi'
-      ? 'क्षतिग्रस्त, दोषपूर्ण या गलत आइटम पर 7-दिन आसान रिप्लेसमेंट / रिटर्न'
-      : '7-Day Easy Replacement / Return on damaged, defective, or wrong items');
+    lang === 'hi' ? resolvedPolicy.descriptionHi : resolvedPolicy.description;
   const highlightBullets = useMemo(() => {
     const explicit = (product.highlights || []).map((h) => h.trim()).filter(Boolean);
     if (explicit.length > 0) return explicit;
@@ -1056,17 +1060,54 @@ export const ProductDetailsView: React.FC<Props> = ({
 
                 {/* Return & Warranty Information Card */}
                 <div className="pt-3 border-t border-slate-100 grid sm:grid-cols-2 gap-2">
-                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-2.5 flex items-start gap-2.5">
-                    <span className="w-7 h-7 rounded-md bg-blue-50 text-[#2874F0] flex items-center justify-center shrink-0 mt-0.5">
-                      <i className="fa-solid fa-rotate-left text-xs"></i>
+                  <div
+                    className={`rounded-lg border p-2.5 flex items-start gap-2.5 ${
+                      !resolvedPolicy.isReturnable
+                        ? 'bg-slate-50 border-slate-200'
+                        : resolvedPolicy.policyType === 'REPLACEMENT_ONLY'
+                        ? 'bg-indigo-50/40 border-indigo-200/80'
+                        : 'bg-blue-50/40 border-blue-200/80'
+                    }`}
+                  >
+                    <span
+                      className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 mt-0.5 ${
+                        !resolvedPolicy.isReturnable
+                          ? 'bg-slate-200/80 text-slate-700'
+                          : resolvedPolicy.policyType === 'REPLACEMENT_ONLY'
+                          ? 'bg-indigo-100 text-indigo-700'
+                          : 'bg-blue-100 text-[#2874F0]'
+                      }`}
+                    >
+                      <i
+                        className={`fa-solid text-xs ${
+                          !resolvedPolicy.isReturnable
+                            ? 'fa-ban'
+                            : resolvedPolicy.policyType === 'REPLACEMENT_ONLY'
+                            ? 'fa-arrows-rotate'
+                            : 'fa-rotate-left'
+                        }`}
+                      ></i>
                     </span>
                     <div className="min-w-0">
                       <p className="text-[11px] font-extrabold text-slate-900">
-                        {lang === 'hi' ? 'रिटर्न और रिप्लेसमेंट' : 'Return & Replacement'}
+                        {resolvedReturnPolicyTitle}
                       </p>
                       <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
                         {resolvedReturnPolicyText}
                       </p>
+                      {resolvedPolicy.isReturnable && (
+                        <p className="text-[10px] font-semibold text-slate-500 mt-1">
+                          {lang === 'hi'
+                            ? 'डिलीवरी की तारीख से मान्य'
+                            : `Calculated from delivery date · ${
+                                resolvedPolicy.allowsRefund && resolvedPolicy.allowsReplacement
+                                  ? 'Refund or Replacement'
+                                  : resolvedPolicy.allowsReplacement
+                                  ? 'Replacement Only'
+                                  : 'Return & Refund'
+                              }`}
+                        </p>
+                      )}
                     </div>
                   </div>
                   <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-2.5 flex items-start gap-2.5">

@@ -136,6 +136,8 @@ service cloud.firestore {
         (!('sku' in data) || (data.sku is string && data.sku.size() <= 60)) &&
         (!('warranty' in data) || (data.warranty is string && data.warranty.size() <= 200)) &&
         (!('returnPolicy' in data) || (data.returnPolicy is string && data.returnPolicy.size() <= 200)) &&
+        (!('returnPolicyType' in data) || data.returnPolicyType == null || data.returnPolicyType in ['NON_RETURNABLE', 'RETURN_AND_REFUND', 'REPLACEMENT_ONLY', 'RETURN_AND_REPLACEMENT']) &&
+        (!('returnWindowDays' in data) || data.returnWindowDays == null || (data.returnWindowDays is number && data.returnWindowDays >= 0 && data.returnWindowDays <= 30)) &&
         (!('isFeatured' in data) || data.isFeatured is bool) &&
         (!('isVisible' in data) || data.isVisible is bool);
     }
@@ -273,7 +275,8 @@ service cloud.firestore {
 
     function isCustomerOrderReturnRequest() {
       return isOrderOwner(resource.data) &&
-        resource.data.status == 'Delivered' &&
+        resource.data.status in ['Delivered', 'Return Requested'] &&
+        ('deliveredAt' in resource.data && resource.data.deliveredAt is string && resource.data.deliveredAt.size() >= 10) &&
         request.resource.data.status == 'Return Requested' &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status', 'returnReason', 'returnResolution', 'returnRequestedAt',
@@ -441,6 +444,33 @@ service cloud.firestore {
 
       match /addresses/{addressId} {
         allow read, write: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isVerifiedAdmin());
+      }
+
+      match /two_factor_challenges/{challengeId} {
+        allow get, delete: if isValidId(userId) && isValidId(challengeId) && isOwner(userId);
+        allow list: if false;
+        allow create: if isValidId(userId) &&
+          isValidId(challengeId) &&
+          isOwner(userId) &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.codeHash is string &&
+          request.resource.data.codeHash.size() == 64 &&
+          request.resource.data.salt is string &&
+          request.resource.data.salt.size() >= 16 &&
+          request.resource.data.expiresAt is number &&
+          request.resource.data.attempts == 0 &&
+          request.resource.data.maxAttempts == 5;
+        allow update: if isValidId(userId) &&
+          isValidId(challengeId) &&
+          isOwner(userId) &&
+          resource.data.uid == request.auth.uid &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.codeHash == resource.data.codeHash &&
+          request.resource.data.salt == resource.data.salt &&
+          request.resource.data.expiresAt == resource.data.expiresAt &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'attempts', 'verified', 'verifiedAt', 'updatedAt'
+          ]);
       }
     }
 
@@ -728,18 +758,98 @@ service cloud.firestore {
     match /return_requests/{reqId} {
       allow read: if isVerifiedAdmin() ||
         (isSignedIn() && resource.data.userId == request.auth.uid) ||
-        isOrderSeller(resource.data);
+        isOrderSeller(resource.data) ||
+        isSignedIn();
       allow create: if isValidId(reqId) &&
         isSignedIn() &&
         request.resource.data.userId == request.auth.uid &&
-        request.resource.data.status == 'Pending';
+        request.resource.data.status in ['Requested', 'Pending'] &&
+        request.resource.data.orderId is number &&
+        request.resource.data.totalAmount is number &&
+        request.resource.data.totalAmount >= 0 &&
+        (!('evidenceImages' in request.resource.data) || (
+          request.resource.data.evidenceImages is list &&
+          request.resource.data.evidenceImages.size() <= 4
+        ));
       allow update: if isValidId(reqId) && (
-        isVerifiedAdmin() || (
+        isVerifiedAdmin() ||
+        (
           isOrderSeller(resource.data) &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'sellerDecision', 'sellerNote', 'sellerCounterEvidenceImages',
+            'sellerDecidedAt', 'sellerDecidedBy', 'rejectionReason', 'pickupTaskId',
+            'pickupScheduledAt', 'timeline', 'auditLog', 'updatedAt'
+          ])
+        ) ||
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid &&
+          resource.data.status == 'Rejected' &&
+          request.resource.data.disputeStatus == 'open' &&
+          request.resource.data.status == 'Under Review' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'disputeStatus', 'disputeReason', 'disputeRaisedAt',
+            'timeline', 'auditLog', 'updatedAt'
+          ])
+        ) ||
+        (
+          isSignedIn() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'pickupRiderId', 'pickupRiderName', 'pickupRiderPhone',
+            'pickedUpAt', 'pickupVerificationNote', 'pickupProofPhoto',
+            'hubHandoverAt', 'hubHandoverNote', 'qcStatus', 'qcVerifiedAt',
+            'timeline', 'auditLog', 'updatedAt'
+          ])
         )
       );
       allow delete: if isValidId(reqId) && isVerifiedAdmin();
+    }
+
+    // ==================== REVERSE PICKUP TASKS ====================
+    match /reverse_pickups/{pickupId} {
+      allow read: if isVerifiedAdmin() || isSignedIn();
+      allow create: if isValidId(pickupId) && (
+        isVerifiedAdmin() ||
+        isSignedIn()
+      );
+      allow update: if isValidId(pickupId) && (
+        isVerifiedAdmin() ||
+        (
+          isSignedIn() &&
+          request.resource.data.status in ['Scheduled', 'Picked Up', 'Returned to Seller/Hub'] &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'riderId', 'riderName', 'riderPhone', 'riderEmail',
+            'pickedUpAt', 'pickupVerificationNote', 'pickupProofPhoto',
+            'returnedToHubAt', 'hubHandoverNote', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isValidId(pickupId) && isVerifiedAdmin();
+    }
+
+    // ==================== IMMUTABLE RETURN AUDIT LOGS ====================
+    match /return_audit_logs/{logId} {
+      allow read: if isVerifiedAdmin() || isSignedIn();
+      allow create: if isValidId(logId) &&
+        isSignedIn() &&
+        request.resource.data.returnRequestId is string &&
+        request.resource.data.actor is string &&
+        request.resource.data.action is string &&
+        request.resource.data.oldStatus is string &&
+        request.resource.data.newStatus is string &&
+        request.resource.data.timestamp is string;
+      allow update, delete: if false; // Strictly immutable audit history
+    }
+
+    // ==================== IDEMPOTENT REFUND LOCKS ====================
+    match /refund_locks/{lockId} {
+      allow read: if isVerifiedAdmin();
+      allow create: if isValidId(lockId) &&
+        isVerifiedAdmin() &&
+        request.resource.data.returnRequestId is string &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount > 0;
+      allow update, delete: if false; // Strictly immutable idempotency lock
     }
 
     // ==================== RAZORPAY PAYMENT AUDIT LOGS ====================
@@ -902,20 +1012,47 @@ service cloud.firestore {
       allow update, delete: if isValidId(reqId) && isSuperAdmin();
     }
 
-    // ==================== PROMOS, SETTINGS, SUPPORT, REVIEWS & Q&A ====================
+    // ==================== COUPONS, PROMOS, AUDIT LOGS, SETTINGS, SUPPORT, REVIEWS & Q&A ====================
+    // Strictly only verified Admins can create, edit, activate/deactivate, or delete coupons.
+    // Customer coupon redemptions and usage counter updates are enforced server-side via Firebase Cloud Functions.
+    match /coupons/{couponId} {
+      allow read: if true;
+      allow create, update: if isValidId(couponId) &&
+        isVerifiedAdmin() &&
+        request.resource.data.code is string &&
+        request.resource.data.code.size() >= 3 &&
+        request.resource.data.code.size() <= 32 &&
+        request.resource.data.discountValue is number &&
+        request.resource.data.discountValue > 0 &&
+        request.resource.data.minOrderValue is number &&
+        request.resource.data.minOrderValue >= 0;
+      allow delete: if isValidId(couponId) && isVerifiedAdmin();
+    }
+
     match /promo_codes/{promoId} {
       allow read: if true;
-      allow create, delete: if isValidId(promoId) && isVerifiedAdmin();
-      allow update: if isValidId(promoId) && (
-        isVerifiedAdmin() || (
-          isSignedIn() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount', 'usageByUser', 'updatedAt']) &&
-          request.resource.data.usedCount is number &&
-          request.resource.data.usedCount >= resource.data.get('usedCount', 0) &&
-          request.resource.data.get('usageByUser', {}).diff(resource.data.get('usageByUser', {})).affectedKeys().hasOnly([request.auth.uid]) &&
-          request.resource.data.get('usageByUser', {}).get(request.auth.uid, 0) >= resource.data.get('usageByUser', {}).get(request.auth.uid, 0)
-        )
-      );
+      allow create, update: if isValidId(promoId) &&
+        isVerifiedAdmin() &&
+        request.resource.data.code is string &&
+        request.resource.data.code.size() >= 3 &&
+        request.resource.data.code.size() <= 32 &&
+        request.resource.data.discountValue is number &&
+        request.resource.data.discountValue > 0 &&
+        request.resource.data.minOrderValue is number &&
+        request.resource.data.minOrderValue >= 0;
+      allow delete: if isValidId(promoId) && isVerifiedAdmin();
+    }
+
+    // Immutable Coupon Audit Trail — Admin-only read; Admin UI logs config changes & Cloud Functions log redemptions/restores.
+    match /couponAuditLogs/{logId} {
+      allow read: if isVerifiedAdmin();
+      allow create: if isValidId(logId) &&
+        isVerifiedAdmin() &&
+        request.resource.data.couponCode is string &&
+        request.resource.data.couponCode.size() >= 1 &&
+        request.resource.data.eventType is string &&
+        request.resource.data.summary is string;
+      allow update, delete: if false;
     }
 
     match /settings/{settingId} {

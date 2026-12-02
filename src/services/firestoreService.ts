@@ -8,6 +8,7 @@ import {
   increment,
   limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   setDoc,
@@ -18,7 +19,6 @@ import {
 import { auth, db, getFirestoreErrorMessage } from '../firebase';
 import {
   DEFAULT_CATEGORIES,
-  DEFAULT_PROMO_CODES,
   assignOrderRiderLocal,
   authenticateDeliveryBoyLocal,
   cacheCategoriesLocal,
@@ -98,6 +98,8 @@ import {
   BrandItem,
   CartEntry,
   Category,
+  CouponAuditEventType,
+  CouponAuditLog,
   DEFAULT_DELIVERY_SETTINGS,
   DEFAULT_RIDER_PER_ORDER_PAYOUT,
   DEFAULT_SECURITY_SETTINGS,
@@ -176,7 +178,12 @@ import {
   normalizeSellerStatus,
   sanitizeCategoryCommissions,
   sanitizeCommissionPercent,
+  ReturnPolicyType,
 } from '../types';
+import {
+  normalizeReturnPolicyType,
+  normalizeReturnWindowDays,
+} from './returnPolicyService';
 import {
   isValidIndianMobile,
   isValidIndianPincodeFormat,
@@ -212,6 +219,8 @@ function mapCategoryDoc(id: string, data: Record<string, unknown>): Category {
     image: resolveAssetImage(typeof data.image === 'string' ? data.image : ''),
     parentCategoryId: parsedParent,
     isActive: data.isActive === false ? false : true,
+    returnPolicyType: normalizeReturnPolicyType(data.returnPolicyType),
+    returnWindowDays: normalizeReturnWindowDays(data.returnWindowDays),
   };
 }
 
@@ -300,6 +309,8 @@ function mapProductDoc(id: string, data: Record<string, unknown>): Product {
       typeof data.returnPolicy === 'string' && data.returnPolicy.trim()
         ? data.returnPolicy.trim()
         : undefined,
+    returnPolicyType: normalizeReturnPolicyType(data.returnPolicyType),
+    returnWindowDays: normalizeReturnWindowDays(data.returnWindowDays),
     isFeatured: data.isFeatured === true,
     isVisible: data.isVisible === false ? false : true,
     warehouseStock,
@@ -603,6 +614,14 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
         : undefined,
     paymentVerifiedAt:
       typeof data.paymentVerifiedAt === 'string' ? data.paymentVerifiedAt : undefined,
+    paymentErrorDescription:
+      typeof data.paymentErrorDescription === 'string' && data.paymentErrorDescription.trim()
+        ? data.paymentErrorDescription.trim()
+        : undefined,
+    paymentRetryCount:
+      typeof data.paymentRetryCount === 'number' && Number.isFinite(data.paymentRetryCount)
+        ? Math.max(0, Math.floor(data.paymentRetryCount))
+        : undefined,
     refundStatus:
       data.refundStatus === 'none' ||
       data.refundStatus === 'requested' ||
@@ -1311,6 +1330,8 @@ export async function saveCategoryFirestore(payload: {
   image: string;
   parentCategoryId?: number | null;
   isActive?: boolean;
+  returnPolicyType?: ReturnPolicyType;
+  returnWindowDays?: number;
 }): Promise<{ success: boolean; message: string }> {
   const cleanName = payload.name.trim();
   if (cleanName.length < 2) {
@@ -1333,18 +1354,23 @@ export async function saveCategoryFirestore(payload: {
         : null;
     const activeFlag = payload.isActive === false ? false : true;
     const nowIso = new Date().toISOString();
-    await setDoc(
-      doc(db, 'categories', docId),
-      {
-        id: numericId,
-        name: cleanName,
-        image: cleanImage,
-        parentCategoryId: safeParentId,
-        isActive: activeFlag,
-        updatedAt: nowIso,
-      },
-      { merge: true }
-    );
+    const catDocPayload: Record<string, unknown> = {
+      id: numericId,
+      name: cleanName,
+      image: cleanImage,
+      parentCategoryId: safeParentId,
+      isActive: activeFlag,
+      updatedAt: nowIso,
+    };
+    const normalizedPolicy = normalizeReturnPolicyType(payload.returnPolicyType);
+    const normalizedDays = normalizeReturnWindowDays(payload.returnWindowDays);
+    if (normalizedPolicy !== undefined) {
+      catDocPayload.returnPolicyType = normalizedPolicy;
+    }
+    if (normalizedDays !== undefined) {
+      catDocPayload.returnWindowDays = normalizedPolicy === 'NON_RETURNABLE' ? 0 : normalizedDays;
+    }
+    await setDoc(doc(db, 'categories', docId), catDocPayload, { merge: true });
     logAdminActivityFirestore({
       action: 'category_updated',
       category: 'settings',
@@ -1438,6 +1464,8 @@ export async function saveProductFirestore(payload: {
   subcategory?: string;
   warranty?: string;
   returnPolicy?: string;
+  returnPolicyType?: ReturnPolicyType | '';
+  returnWindowDays?: number | null;
   isFeatured?: boolean;
   isVisible?: boolean;
   warehouseStock?: Record<string, number>;
@@ -1632,6 +1660,15 @@ export async function saveProductFirestore(payload: {
     }
     if (payload.returnPolicy !== undefined) {
       docPayload.returnPolicy = payload.returnPolicy.trim();
+    }
+    if (payload.returnPolicyType !== undefined) {
+      const normType = normalizeReturnPolicyType(payload.returnPolicyType);
+      docPayload.returnPolicyType = normType ?? null;
+    }
+    if (payload.returnWindowDays !== undefined) {
+      const normDays = normalizeReturnWindowDays(payload.returnWindowDays);
+      docPayload.returnWindowDays =
+        docPayload.returnPolicyType === 'NON_RETURNABLE' ? 0 : normDays ?? null;
     }
     if (cleanVariants !== undefined) docPayload.variants = cleanVariants;
     if (cleanHighlights !== undefined) docPayload.highlights = cleanHighlights;
@@ -3158,12 +3195,9 @@ export async function placeOrderFirestore(payload: {
       }))
     );
 
-    // Track coupon usage count asynchronously
+    // Track coupon usage count asynchronously across `coupons` and legacy `promo_codes`
     if (orderPayload.couponCode && couponDiscount > 0) {
-      updateDoc(doc(db, 'promo_codes', orderPayload.couponCode), {
-        usedCount: increment(1),
-        updatedAt: nowIso,
-      }).catch(() => {});
+      incrementPromoCodeUsageFirestore(orderPayload.couponCode, payload.userId).catch(() => {});
     }
 
     // Track real product order count asynchronously for Popularity sorting
@@ -7533,13 +7567,30 @@ export async function saveStoreBannerFirestore(
   }
 }
 
-// ==================== PROMO CODES (promo_codes) ====================
+// ==================== COUPONS & PROMO CODES (coupons + legacy promo_codes) ====================
 
-let promoSeedAttempted = false;
+function parseFirestoreExpiryValue(raw: unknown): string | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (typeof raw === 'object' && raw !== null && 'toDate' in raw && typeof (raw as { toDate?: unknown }).toDate === 'function') {
+    try {
+      return (raw as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 function mapPromoCodeDoc(docId: string, data: Record<string, unknown>): PromoCode {
   const code = String(data.code || docId).trim().toUpperCase();
-  const discountType: 'flat' | 'percent' = data.discountType === 'percent' ? 'percent' : 'flat';
+  const rawType = String(
+    data.discountTypeCanonical || data.discountType || data.type || 'FIXED'
+  )
+    .trim()
+    .toLowerCase();
+  const discountType: 'flat' | 'percent' =
+    rawType === 'percent' || rawType === 'percentage' ? 'percent' : 'flat';
   const rawCategoryIds = Array.isArray(data.categoryIds)
     ? Array.from(
         new Set(
@@ -7548,6 +7599,9 @@ function mapPromoCodeDoc(docId: string, data: Record<string, unknown>): PromoCod
             .filter((v) => Number.isFinite(v) && v > 0)
         )
       )
+    : [];
+  const rawSellerIds = Array.isArray(data.sellerIds)
+    ? Array.from(new Set(data.sellerIds.map((v) => String(v || '').trim()).filter(Boolean)))
     : [];
   const rawUsageByUser: Record<string, number> = {};
   if (data.usageByUser && typeof data.usageByUser === 'object' && !Array.isArray(data.usageByUser)) {
@@ -7558,85 +7612,235 @@ function mapPromoCodeDoc(docId: string, data: Record<string, unknown>): PromoCod
       }
     });
   }
+  const startsAt =
+    parseFirestoreExpiryValue(data.startsAt) ||
+    parseFirestoreExpiryValue(data.startDate) ||
+    parseFirestoreExpiryValue(data.validFrom);
   const expiresAt =
-    typeof data.expiresAt === 'string' && data.expiresAt.trim()
-      ? data.expiresAt.trim()
-      : undefined;
+    parseFirestoreExpiryValue(data.expiresAt) ||
+    parseFirestoreExpiryValue(data.expiryDate) ||
+    parseFirestoreExpiryValue(data.validUntil);
+  const rawMaxUsesPerUser = data.maxUsesPerUser ?? data.perUserLimit;
   const maxUsesPerUser =
-    data.maxUsesPerUser !== undefined &&
-    data.maxUsesPerUser !== null &&
-    Number(data.maxUsesPerUser) > 0
-      ? Math.floor(Number(data.maxUsesPerUser))
+    rawMaxUsesPerUser !== undefined &&
+    rawMaxUsesPerUser !== null &&
+    Number(rawMaxUsesPerUser) > 0
+      ? Math.floor(Number(rawMaxUsesPerUser))
       : undefined;
+  const rawMaxTotalUses = data.maxTotalUses ?? data.usageLimit;
+  const maxTotalUses =
+    rawMaxTotalUses !== undefined &&
+    rawMaxTotalUses !== null &&
+    Number(rawMaxTotalUses) > 0
+      ? Math.floor(Number(rawMaxTotalUses))
+      : undefined;
+  const rawMaxDiscount = data.maxDiscount ?? data.maxDiscountAmount;
+  const rawDiscountValue = data.discountValue ?? data.value ?? data.amount ?? 0;
+  const rawMinOrder = data.minOrderValue ?? data.minOrderAmount ?? data.minOrder ?? 0;
+  const activeFlag =
+    data.active !== undefined
+      ? data.active !== false
+      : data.isActive !== undefined
+      ? data.isActive !== false
+      : true;
+  const combinableFlag =
+    typeof data.combinable === 'boolean'
+      ? data.combinable
+      : typeof data.stackable === 'boolean'
+      ? data.stackable
+      : true;
+  const createdRaw =
+    parseFirestoreExpiryValue(data.created_at) ||
+    parseFirestoreExpiryValue(data.createdAt) ||
+    new Date().toISOString();
 
   return {
     id: String(data.id || docId),
     docId,
     code,
     discountType,
-    discountValue: Math.max(0, Number(data.discountValue ?? 0)),
+    discountTypeCanonical: discountType === 'percent' ? 'PERCENTAGE' : 'FIXED',
+    discountValue: Math.max(0, Number(rawDiscountValue) || 0),
     maxDiscount:
-      data.maxDiscount !== undefined && data.maxDiscount !== null && Number(data.maxDiscount) > 0
-        ? Number(data.maxDiscount)
+      rawMaxDiscount !== undefined && rawMaxDiscount !== null && Number(rawMaxDiscount) > 0
+        ? Number(rawMaxDiscount)
         : undefined,
-    minOrderValue: Math.max(0, Number(data.minOrderValue ?? 0)),
+    minOrderValue: Math.max(0, Number(rawMinOrder) || 0),
     ...(rawCategoryIds.length > 0 ? { categoryIds: rawCategoryIds } : {}),
+    ...(rawSellerIds.length > 0 ? { sellerIds: rawSellerIds } : {}),
+    ...(startsAt ? { startsAt } : {}),
     ...(expiresAt ? { expiresAt } : {}),
+    ...(maxTotalUses ? { maxTotalUses } : {}),
     ...(maxUsesPerUser ? { maxUsesPerUser } : {}),
+    combinable: combinableFlag,
     ...(Object.keys(rawUsageByUser).length > 0 ? { usageByUser: rawUsageByUser } : {}),
-    description: typeof data.description === 'string' ? data.description : undefined,
-    active: data.active !== false,
+    description:
+      typeof data.description === 'string' && data.description.trim()
+        ? data.description.trim()
+        : typeof data.title === 'string' && data.title.trim()
+        ? data.title.trim()
+        : undefined,
+    active: activeFlag,
     usedCount: Math.max(0, Number(data.usedCount ?? 0)),
-    created_at: typeof data.created_at === 'string' ? data.created_at : new Date().toISOString(),
+    created_at: createdRaw,
+    updatedAt: parseFirestoreExpiryValue(data.updatedAt),
+    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
   };
+}
+
+export async function writeCouponAuditLogFirestore(entry: {
+  couponCode: string;
+  couponId?: string;
+  eventType: CouponAuditEventType;
+  actorId?: string;
+  actorEmail?: string;
+  actorRole?: 'admin' | 'customer' | 'system';
+  orderId?: number;
+  orderDocId?: string;
+  orderNumber?: string;
+  discountAmount?: number;
+  orderSubtotal?: number;
+  orderTotal?: number;
+  reason?: string;
+  summary: string;
+}): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const cleanCode = entry.couponCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '') || 'COUPON';
+  const logId = `cal_${Date.now()}_${cleanCode}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 120);
+  const payload: CouponAuditLog = {
+    id: logId,
+    couponCode: cleanCode,
+    couponId: entry.couponId || cleanCode,
+    eventType: entry.eventType,
+    actorId: entry.actorId || auth.currentUser?.uid || undefined,
+    actorEmail: (entry.actorEmail || auth.currentUser?.email || '').trim().toLowerCase() || undefined,
+    actorRole: entry.actorRole || 'admin',
+    ...(entry.orderId !== undefined ? { orderId: entry.orderId } : {}),
+    ...(entry.orderDocId ? { orderDocId: entry.orderDocId } : {}),
+    ...(entry.orderNumber ? { orderNumber: entry.orderNumber } : {}),
+    ...(entry.discountAmount !== undefined ? { discountAmount: entry.discountAmount } : {}),
+    ...(entry.orderSubtotal !== undefined ? { orderSubtotal: entry.orderSubtotal } : {}),
+    ...(entry.orderTotal !== undefined ? { orderTotal: entry.orderTotal } : {}),
+    ...(entry.reason ? { reason: entry.reason.slice(0, 300) } : {}),
+    summary: entry.summary.slice(0, 400),
+    createdAt: nowIso,
+  };
+  try {
+    await setDoc(doc(db, 'couponAuditLogs', logId), payload);
+  } catch {
+    // Non-blocking audit log write
+  }
+}
+
+export function subscribeCouponAuditLogsFirestore(
+  onData: (logs: CouponAuditLog[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const q = query(collection(db, 'couponAuditLogs'), orderBy('createdAt', 'desc'), limit(150));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: CouponAuditLog[] = snapshot.docs.map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: typeof data.id === 'string' && data.id ? data.id : d.id,
+          docId: d.id,
+          couponCode: String(data.couponCode || '').toUpperCase(),
+          couponId: typeof data.couponId === 'string' ? data.couponId : undefined,
+          eventType: (typeof data.eventType === 'string'
+            ? data.eventType.toUpperCase()
+            : 'UPDATED') as CouponAuditEventType,
+          actorId: typeof data.actorId === 'string' ? data.actorId : undefined,
+          actorEmail: typeof data.actorEmail === 'string' ? data.actorEmail : undefined,
+          actorRole:
+            data.actorRole === 'admin' || data.actorRole === 'customer' || data.actorRole === 'system'
+              ? data.actorRole
+              : 'system',
+          orderId: typeof data.orderId === 'number' ? data.orderId : undefined,
+          orderDocId: typeof data.orderDocId === 'string' ? data.orderDocId : undefined,
+          orderNumber: typeof data.orderNumber === 'string' ? data.orderNumber : undefined,
+          discountAmount:
+            typeof data.discountAmount === 'number' ? data.discountAmount : undefined,
+          orderSubtotal:
+            typeof data.orderSubtotal === 'number' ? data.orderSubtotal : undefined,
+          orderTotal: typeof data.orderTotal === 'number' ? data.orderTotal : undefined,
+          reason: typeof data.reason === 'string' ? data.reason : undefined,
+          summary: String(data.summary || ''),
+          createdAt:
+            parseFirestoreExpiryValue(data.createdAt) || new Date().toISOString(),
+        };
+      });
+      onData(list);
+    },
+    (err) => {
+      onData([]);
+      onError?.(getFirestoreErrorMessage(err));
+    }
+  );
 }
 
 export function subscribePromoCodesFirestore(
   onData: (promos: PromoCode[]) => void,
   onError?: (message: string) => void
 ): () => void {
-  onData(getPromoCodesLocal());
-  return onSnapshot(
-    collection(db, 'promo_codes'),
-    async (snapshot) => {
-      if (snapshot.empty && !promoSeedAttempted) {
-        promoSeedAttempted = true;
-        try {
-          const batch = writeBatch(db);
-          DEFAULT_PROMO_CODES.forEach((p) => {
-            batch.set(doc(db, 'promo_codes', p.code), {
-              id: p.id,
-              code: p.code,
-              discountType: p.discountType,
-              discountValue: p.discountValue,
-              ...(p.maxDiscount ? { maxDiscount: p.maxDiscount } : {}),
-              minOrderValue: p.minOrderValue,
-              description: p.description || '',
-              active: p.active,
-              usedCount: p.usedCount || 0,
-              created_at: p.created_at,
-            });
-          });
-          await batch.commit();
-        } catch {
-          // Use local defaults if seeding is restricted
-        }
-        const localPromos = getPromoCodesLocal();
-        onData(localPromos);
-        return;
-      }
+  const couponsByCode = new Map<string, PromoCode>();
+  const legacyByCode = new Map<string, PromoCode>();
+  let couponsReady = false;
+  let legacyReady = false;
 
-      const list = snapshot.docs
-        .map((d) => mapPromoCodeDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  const emitMerged = () => {
+    const merged = new Map<string, PromoCode>();
+    legacyByCode.forEach((p, code) => merged.set(code, p));
+    // Canonical `coupons` collection takes precedence over legacy `promo_codes`
+    couponsByCode.forEach((p, code) => merged.set(code, p));
+    const list = Array.from(merged.values()).sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+    if (couponsReady || legacyReady) {
       savePromoCodesLocal(list);
       onData(list);
+    }
+  };
+
+  const unsubCoupons = onSnapshot(
+    collection(db, 'coupons'),
+    (snapshot) => {
+      couponsByCode.clear();
+      snapshot.docs.forEach((d) => {
+        const mapped = mapPromoCodeDoc(d.id, d.data() as Record<string, unknown>);
+        if (mapped.code) couponsByCode.set(mapped.code, mapped);
+      });
+      couponsReady = true;
+      emitMerged();
     },
     (err) => {
-      onData(getPromoCodesLocal());
+      couponsReady = true;
+      emitMerged();
       onError?.(getFirestoreErrorMessage(err));
     }
   );
+
+  const unsubLegacy = onSnapshot(
+    collection(db, 'promo_codes'),
+    (snapshot) => {
+      legacyByCode.clear();
+      snapshot.docs.forEach((d) => {
+        const mapped = mapPromoCodeDoc(d.id, d.data() as Record<string, unknown>);
+        if (mapped.code) legacyByCode.set(mapped.code, mapped);
+      });
+      legacyReady = true;
+      emitMerged();
+    },
+    () => {
+      legacyReady = true;
+      emitMerged();
+    }
+  );
+
+  return () => {
+    unsubCoupons();
+    unsubLegacy();
+  };
 }
 
 export async function savePromoCodeFirestore(input: {
@@ -7648,21 +7852,25 @@ export async function savePromoCodeFirestore(input: {
   maxDiscount?: number;
   minOrderValue: number;
   categoryIds?: number[];
+  sellerIds?: string[];
+  startsAt?: string;
   expiresAt?: string;
+  maxTotalUses?: number;
   maxUsesPerUser?: number;
+  combinable?: boolean;
   description?: string;
   active: boolean;
 }): Promise<{ success: boolean; message: string; promo?: PromoCode }> {
   const cleanCode = input.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
-  if (cleanCode.length < 3) {
-    return { success: false, message: 'Promo code must be at least 3 alphanumeric characters.' };
+  if (cleanCode.length < 3 || cleanCode.length > 32) {
+    return { success: false, message: 'Coupon code must be 3 to 32 alphanumeric characters.' };
   }
   const discountVal = Math.round(Number(input.discountValue) || 0);
   if (discountVal <= 0) {
     return { success: false, message: 'Discount value must be greater than 0.' };
   }
-  if (input.discountType === 'percent' && discountVal > 90) {
-    return { success: false, message: 'Percentage discount cannot exceed 90%.' };
+  if (input.discountType === 'percent' && discountVal > 100) {
+    return { success: false, message: 'Percentage discount cannot exceed 100%.' };
   }
   const minOrder = Math.max(0, Math.round(Number(input.minOrderValue) || 0));
   const maxDisc =
@@ -7680,7 +7888,26 @@ export async function savePromoCodeFirestore(input: {
       )
     : [];
 
+  const cleanSellerIds = Array.isArray(input.sellerIds)
+    ? Array.from(new Set(input.sellerIds.map((s) => String(s || '').trim()).filter(Boolean)))
+    : [];
+
+  let cleanStartsAt: string | undefined = undefined;
+  let parsedStartMs: number | null = null;
+  if (input.startsAt && input.startsAt.trim()) {
+    const rawStart = input.startsAt.trim();
+    const parsedStart = /^\d{4}-\d{2}-\d{2}$/.test(rawStart)
+      ? new Date(`${rawStart}T00:00:00.000`)
+      : new Date(rawStart);
+    if (Number.isNaN(parsedStart.getTime())) {
+      return { success: false, message: 'Please enter a valid coupon start date.' };
+    }
+    parsedStartMs = parsedStart.getTime();
+    cleanStartsAt = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : parsedStart.toISOString();
+  }
+
   let cleanExpiresAt: string | undefined = undefined;
+  let parsedExpMs: number | null = null;
   if (input.expiresAt && input.expiresAt.trim()) {
     const rawExp = input.expiresAt.trim();
     const parsedExp = /^\d{4}-\d{2}-\d{2}$/.test(rawExp)
@@ -7689,7 +7916,24 @@ export async function savePromoCodeFirestore(input: {
     if (Number.isNaN(parsedExp.getTime())) {
       return { success: false, message: 'Please enter a valid coupon expiry date.' };
     }
+    parsedExpMs = parsedExp.getTime();
     cleanExpiresAt = /^\d{4}-\d{2}-\d{2}$/.test(rawExp) ? rawExp : parsedExp.toISOString();
+  }
+
+  if (parsedStartMs !== null && parsedExpMs !== null && parsedExpMs < parsedStartMs) {
+    return { success: false, message: 'Expiry date must be on or after the start date.' };
+  }
+
+  let cleanMaxTotalUses: number | undefined = undefined;
+  if (input.maxTotalUses !== undefined && input.maxTotalUses !== null && Number(input.maxTotalUses) !== 0) {
+    const numTotal = Math.floor(Number(input.maxTotalUses));
+    if (!Number.isFinite(numTotal) || numTotal < 1 || numTotal > 1_000_000) {
+      return {
+        success: false,
+        message: 'Total usage limit must be between 1 and 1,000,000 (or blank for unlimited).',
+      };
+    }
+    cleanMaxTotalUses = numTotal;
   }
 
   let cleanMaxUsesPerUser: number | undefined = undefined;
@@ -7698,30 +7942,46 @@ export async function savePromoCodeFirestore(input: {
     if (!Number.isFinite(numLimit) || numLimit < 1 || numLimit > 1000) {
       return {
         success: false,
-        message: 'Per-user usage limit must be between 1 and 1000 (or left blank for unlimited).',
+        message: 'Per-customer usage limit must be between 1 and 1000 (or blank for unlimited).',
       };
     }
     cleanMaxUsesPerUser = numLimit;
   }
 
+  if (cleanMaxTotalUses && cleanMaxUsesPerUser && cleanMaxUsesPerUser > cleanMaxTotalUses) {
+    return {
+      success: false,
+      message: 'Per-customer limit cannot exceed the global total usage limit.',
+    };
+  }
+
+  const combinable = input.combinable !== false;
   const existingList = getPromoCodesLocal();
   const existing = existingList.find(
     (p) => p.code.toUpperCase() === cleanCode || (input.docId && p.docId === input.docId)
   );
   const nowIso = new Date().toISOString();
   const docId = input.docId || cleanCode;
+  const adminEmail = (auth.currentUser?.email || '').trim().toLowerCase() || undefined;
+  const discountTypeCanonical: 'PERCENTAGE' | 'FIXED' =
+    input.discountType === 'percent' ? 'PERCENTAGE' : 'FIXED';
 
   const promo: PromoCode = {
     id: existing?.id || docId,
     docId,
     code: cleanCode,
     discountType: input.discountType,
+    discountTypeCanonical,
     discountValue: discountVal,
     maxDiscount: maxDisc,
     minOrderValue: minOrder,
     ...(cleanCategoryIds.length > 0 ? { categoryIds: cleanCategoryIds } : {}),
+    ...(cleanSellerIds.length > 0 ? { sellerIds: cleanSellerIds } : {}),
+    ...(cleanStartsAt ? { startsAt: cleanStartsAt } : {}),
     ...(cleanExpiresAt ? { expiresAt: cleanExpiresAt } : {}),
+    ...(cleanMaxTotalUses ? { maxTotalUses: cleanMaxTotalUses } : {}),
     ...(cleanMaxUsesPerUser ? { maxUsesPerUser: cleanMaxUsesPerUser } : {}),
+    combinable,
     ...(existing?.usageByUser ? { usageByUser: existing.usageByUser } : {}),
     description:
       input.description?.trim() ||
@@ -7731,52 +7991,74 @@ export async function savePromoCodeFirestore(input: {
     active: input.active,
     usedCount: existing?.usedCount || 0,
     created_at: existing?.created_at || nowIso,
+    updatedAt: nowIso,
+    updatedBy: adminEmail,
   };
-
-  const nextLocal = [
-    promo,
-    ...existingList.filter((p) => p.docId !== docId && p.code.toUpperCase() !== cleanCode),
-  ];
-  savePromoCodesLocal(nextLocal);
 
   try {
     const payload: Record<string, unknown> = {
       id: promo.id,
       code: promo.code,
       discountType: promo.discountType,
+      discountTypeCanonical,
       discountValue: promo.discountValue,
       minOrderValue: promo.minOrderValue,
+      combinable,
       description: promo.description || '',
       active: promo.active,
+      isActive: promo.active,
       usedCount: promo.usedCount || 0,
       created_at: promo.created_at,
       updatedAt: nowIso,
+      ...(adminEmail ? { updatedBy: adminEmail } : {}),
       maxDiscount: maxDisc ?? deleteField(),
       categoryIds: cleanCategoryIds.length > 0 ? cleanCategoryIds : deleteField(),
+      sellerIds: cleanSellerIds.length > 0 ? cleanSellerIds : deleteField(),
+      startsAt: cleanStartsAt ?? deleteField(),
       expiresAt: cleanExpiresAt ?? deleteField(),
+      maxTotalUses: cleanMaxTotalUses ?? deleteField(),
       maxUsesPerUser: cleanMaxUsesPerUser ?? deleteField(),
     };
-    await setDoc(doc(db, 'promo_codes', docId), payload, { merge: true });
+    await setDoc(doc(db, 'coupons', docId), payload, { merge: true });
+    await setDoc(doc(db, 'promo_codes', docId), payload, { merge: true }).catch(() => {});
+
+    const nextLocal = [
+      promo,
+      ...existingList.filter((p) => p.docId !== docId && p.code.toUpperCase() !== cleanCode),
+    ];
+    savePromoCodesLocal(nextLocal);
+
+    const isUpdate = Boolean(existing || input.docId);
+    const summaryText = `${isUpdate ? 'Updated' : 'Created'} coupon ${cleanCode} (${
+      promo.discountType === 'percent'
+        ? `${promo.discountValue}%${maxDisc ? ` cap ₹${maxDisc}` : ''}`
+        : `Fixed ₹${promo.discountValue}`
+    }, min ₹${promo.minOrderValue}${cleanStartsAt ? `, starts ${cleanStartsAt}` : ''}${
+      cleanExpiresAt ? `, expires ${cleanExpiresAt}` : ''
+    }${cleanMaxTotalUses ? `, global limit ${cleanMaxTotalUses}` : ''}${
+      cleanMaxUsesPerUser ? `, ${cleanMaxUsesPerUser}/customer` : ''
+    }, ${combinable ? 'stackable' : 'non-stackable'}${
+      cleanCategoryIds.length > 0 ? `, ${cleanCategoryIds.length} categories` : ''
+    }${cleanSellerIds.length > 0 ? `, ${cleanSellerIds.length} sellers` : ''}).`;
+
+    void writeCouponAuditLogFirestore({
+      couponCode: cleanCode,
+      couponId: docId,
+      eventType: isUpdate ? 'UPDATED' : 'CREATED',
+      actorRole: 'admin',
+      summary: summaryText,
+    });
     logAdminActivityFirestore({
-      action: existing || input.docId ? 'promo_code_updated' : 'promo_code_created',
+      action: isUpdate ? 'promo_code_updated' : 'promo_code_created',
       category: 'promo',
       targetId: cleanCode,
-      summary: `${existing || input.docId ? 'Updated' : 'Created'} promo code ${cleanCode} (${
-        promo.discountType === 'percent'
-          ? `${promo.discountValue}% OFF`
-          : `Flat ₹${promo.discountValue} OFF`
-      }, min ₹${promo.minOrderValue}${
-        cleanCategoryIds.length > 0 ? `, ${cleanCategoryIds.length} categories` : ', all categories'
-      }${cleanExpiresAt ? `, expires ${cleanExpiresAt}` : ''}${
-        cleanMaxUsesPerUser ? `, limit ${cleanMaxUsesPerUser}/user` : ''
-      }).`,
+      summary: summaryText,
     }).catch(() => {});
-    return { success: true, promo, message: `Promo code ${cleanCode} saved & synced!` };
+    return { success: true, promo, message: `Coupon ${cleanCode} saved to Firestore (coupons/${docId}).` };
   } catch (err) {
     return {
-      success: true,
-      promo,
-      message: `Promo code ${cleanCode} saved locally (${getFirestoreErrorMessage(err)})`,
+      success: false,
+      message: `Unable to save coupon ${cleanCode}: ${getFirestoreErrorMessage(err)}`,
     };
   }
 }
@@ -7786,24 +8068,59 @@ export async function togglePromoCodeActiveFirestore(
 ): Promise<{ success: boolean; message: string }> {
   const nextActive = !promo.active;
   const docId = promo.docId || promo.code;
-  const list = getPromoCodesLocal().map((p) =>
-    p.code === promo.code || p.docId === docId ? { ...p, active: nextActive } : p
-  );
-  savePromoCodesLocal(list);
+  const nowIso = new Date().toISOString();
+  const adminEmail = (auth.currentUser?.email || '').trim().toLowerCase() || undefined;
 
+  const patch: Record<string, unknown> = {
+    active: nextActive,
+    isActive: nextActive,
+    updatedAt: nowIso,
+    ...(adminEmail ? { updatedBy: adminEmail } : {}),
+  };
   try {
-    await updateDoc(doc(db, 'promo_codes', docId), {
-      active: nextActive,
-      updatedAt: new Date().toISOString(),
+    await updateDoc(doc(db, 'coupons', docId), patch).catch(async () => {
+      // If coupon only existed in legacy `promo_codes`, migrate it into `coupons` on toggle
+      await setDoc(
+        doc(db, 'coupons', docId),
+        {
+          id: promo.id || docId,
+          code: promo.code,
+          discountType: promo.discountType,
+          discountTypeCanonical: promo.discountType === 'percent' ? 'PERCENTAGE' : 'FIXED',
+          discountValue: promo.discountValue,
+          minOrderValue: promo.minOrderValue,
+          combinable: promo.combinable !== false,
+          description: promo.description || '',
+          usedCount: promo.usedCount || 0,
+          created_at: promo.created_at,
+          ...patch,
+        },
+        { merge: true }
+      );
     });
+    await updateDoc(doc(db, 'promo_codes', docId), patch).catch(() => {});
+
+    const list = getPromoCodesLocal().map((p) =>
+      p.code === promo.code || p.docId === docId ? { ...p, active: nextActive } : p
+    );
+    savePromoCodesLocal(list);
+
+    void writeCouponAuditLogFirestore({
+      couponCode: promo.code,
+      couponId: docId,
+      eventType: nextActive ? 'ACTIVATED' : 'DEACTIVATED',
+      actorRole: 'admin',
+      summary: `Admin ${nextActive ? 'activated' : 'deactivated'} coupon ${promo.code}.`,
+    });
+
     return {
       success: true,
-      message: `Promo code ${promo.code} ${nextActive ? 'activated' : 'disabled'}.`,
+      message: `Coupon ${promo.code} ${nextActive ? 'activated' : 'deactivated'}.`,
     };
   } catch (err) {
     return {
-      success: true,
-      message: `Updated locally (${getFirestoreErrorMessage(err)})`,
+      success: false,
+      message: `Failed to update coupon status: ${getFirestoreErrorMessage(err)}`,
     };
   }
 }
@@ -7812,19 +8129,33 @@ export async function deletePromoCodeFirestore(
   promo: PromoCode
 ): Promise<{ success: boolean; message: string }> {
   const docId = promo.docId || promo.code;
-  const list = getPromoCodesLocal().filter((p) => p.code !== promo.code && p.docId !== docId);
-  savePromoCodesLocal(list);
   try {
-    await deleteDoc(doc(db, 'promo_codes', docId));
+    await Promise.allSettled([
+      deleteDoc(doc(db, 'coupons', docId)),
+      deleteDoc(doc(db, 'promo_codes', docId)),
+    ]);
+    const list = getPromoCodesLocal().filter((p) => p.code !== promo.code && p.docId !== docId);
+    savePromoCodesLocal(list);
+
+    void writeCouponAuditLogFirestore({
+      couponCode: promo.code,
+      couponId: docId,
+      eventType: 'DELETED',
+      actorRole: 'admin',
+      summary: `Admin deleted coupon ${promo.code}.`,
+    });
     logAdminActivityFirestore({
       action: 'promo_code_deleted',
       category: 'promo',
       targetId: promo.code,
-      summary: `Deleted promo code ${promo.code}.`,
+      summary: `Deleted coupon ${promo.code}.`,
     }).catch(() => {});
-    return { success: true, message: `Promo code ${promo.code} deleted.` };
+    return { success: true, message: `Coupon ${promo.code} deleted.` };
   } catch (err) {
-    return { success: true, message: `Removed locally (${getFirestoreErrorMessage(err)})` };
+    return {
+      success: false,
+      message: `Failed to delete coupon: ${getFirestoreErrorMessage(err)}`,
+    };
   }
 }
 
@@ -7858,7 +8189,10 @@ export async function incrementPromoCodeUsageFirestore(
     if (safeUserKey) {
       patch[`usageByUser.${safeUserKey}`] = increment(1);
     }
-    await updateDoc(doc(db, 'promo_codes', docId), patch);
+    await Promise.allSettled([
+      updateDoc(doc(db, 'coupons', docId), patch),
+      updateDoc(doc(db, 'promo_codes', docId), patch),
+    ]);
   } catch {
     // non-fatal
   }

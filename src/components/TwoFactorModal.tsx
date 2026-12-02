@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, KeyRound, Lock, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import {
+  TwoFactorChannelMode,
+  TwoFactorPurpose,
+  requestTwoFactorChallenge,
+  verifyTwoFactorChallenge,
+} from '../services/twoFactorService';
 
 export interface TwoFactorModalProps {
   open: boolean;
   uid: string;
   email: string;
-  purpose: 'admin_portal' | 'seller_payout' | 'account_security';
+  purpose: TwoFactorPurpose;
   title: string;
   subtitle?: string;
   onVerified: (token: string) => void;
@@ -23,6 +29,7 @@ export const TwoFactorModal: React.FC<TwoFactorModalProps> = ({
   onCancel,
 }) => {
   const [challengeId, setChallengeId] = useState('');
+  const [channelMode, setChannelMode] = useState<TwoFactorChannelMode>('cloud_function');
   const [maskedDest, setMaskedDest] = useState('');
   const [authenticatorCode, setAuthenticatorCode] = useState('');
   const [codeInput, setCodeInput] = useState('');
@@ -40,22 +47,18 @@ export const TwoFactorModal: React.FC<TwoFactorModalProps> = ({
     setError('');
     setCodeInput('');
     try {
-      const resp = await fetch('/api/security/2fa/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid, email, purpose }),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.success) {
-        setError(data.message || 'Unable to generate 2FA verification code.');
+      const res = await requestTwoFactorChallenge({ uid, email, purpose });
+      if (!res.success || !res.challengeId) {
+        setError(res.message || 'Unable to generate 2FA verification code. Please try again.');
       } else {
-        setChallengeId(data.challengeId || '');
-        setMaskedDest(data.maskedDestination || email);
-        setAuthenticatorCode(data.authenticatorCode || '');
-        setSecondsLeft(Number(data.expiresInSeconds || 300));
+        setChallengeId(res.challengeId);
+        setChannelMode(res.mode || 'firestore');
+        setMaskedDest(res.maskedDestination || email);
+        setAuthenticatorCode(res.authenticatorCode || '');
+        setSecondsLeft(Number(res.expiresInSeconds || 300));
       }
     } catch {
-      setError('Network error while requesting 2FA code. Please try again.');
+      setError('Unable to reach Firebase verification service. Please check your internet connection and retry.');
     } finally {
       setRequesting(false);
     }
@@ -91,26 +94,26 @@ export const TwoFactorModal: React.FC<TwoFactorModalProps> = ({
       setError('Enter the 6-digit verification code.');
       return;
     }
+    if (!challengeId) {
+      setError('Request a fresh 6-digit verification code first.');
+      return;
+    }
     setVerifying(true);
     setError('');
     try {
-      const resp = await fetch('/api/security/2fa/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          challengeId,
-          uid,
-          code: cleanCode,
-        }),
+      const res = await verifyTwoFactorChallenge({
+        challengeId,
+        uid,
+        code: cleanCode,
+        mode: channelMode,
       });
-      const data = await resp.json();
-      if (!resp.ok || !data.success || !data.verified) {
-        setError(data.message || 'Verification failed. Please check the code and try again.');
+      if (!res.success || !res.verified) {
+        setError(res.message || 'Verification failed. Please check the code and try again.');
         return;
       }
-      onVerified(String(data.token || 'verified'));
+      onVerified(String(res.token || 'verified'));
     } catch {
-      setError('Network error while verifying 2FA code.');
+      setError('Unable to verify 2FA code right now. Please try again.');
     } finally {
       setVerifying(false);
     }
@@ -118,6 +121,12 @@ export const TwoFactorModal: React.FC<TwoFactorModalProps> = ({
 
   const mins = Math.floor(secondsLeft / 60);
   const secs = String(secondsLeft % 60).padStart(2, '0');
+  const verificationBadgeLabel =
+    channelMode === 'cloud_function'
+      ? 'Firebase Cloud Verified'
+      : channelMode === 'firestore'
+      ? 'Firebase Auth & Firestore Verified'
+      : 'Firebase Auth Verified';
 
   return (
     <div className="fixed inset-0 z-[90] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
@@ -149,12 +158,14 @@ export const TwoFactorModal: React.FC<TwoFactorModalProps> = ({
 
           <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
             <div className="flex items-center justify-between text-[11px] text-slate-600">
-              <span className="font-semibold flex items-center gap-1.5">
-                <Lock className="w-3.5 h-3.5 text-[#2874F0]" />
-                Account: <strong className="text-slate-900">{maskedDest || email}</strong>
+              <span className="font-semibold flex items-center gap-1.5 min-w-0">
+                <Lock className="w-3.5 h-3.5 text-[#2874F0] shrink-0" />
+                <span className="truncate">
+                  Account: <strong className="text-slate-900">{maskedDest || email}</strong>
+                </span>
               </span>
               {secondsLeft > 0 && (
-                <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                <span className="font-mono font-bold text-emerald-700 tabular-nums shrink-0 ml-2">
                   {mins}:{secs}
                 </span>
               )}
@@ -214,9 +225,9 @@ export const TwoFactorModal: React.FC<TwoFactorModalProps> = ({
               className="text-[#2874F0] hover:underline font-bold inline-flex items-center gap-1 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${requesting ? 'animate-spin' : ''}`} />
-              {requesting ? 'Sending...' : 'Resend 6-digit code'}
+              {requesting ? 'Generating...' : 'Resend 6-digit code'}
             </button>
-            <span className="text-[11px] text-slate-500">Server-verified HMAC</span>
+            <span className="text-[11px] text-slate-500">{verificationBadgeLabel}</span>
           </div>
 
           <div className="flex gap-2.5 pt-1">
@@ -229,7 +240,7 @@ export const TwoFactorModal: React.FC<TwoFactorModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={verifying || requesting || codeInput.length !== 6}
+              disabled={verifying || requesting || codeInput.length !== 6 || !challengeId}
               className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold disabled:opacity-50 transition inline-flex items-center justify-center gap-1.5"
             >
               <CheckCircle2 className="w-4 h-4" />

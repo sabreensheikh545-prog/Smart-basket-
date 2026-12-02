@@ -4,14 +4,20 @@ import {
   extractPincodeFromAddress,
   formatINR,
   getPincodeDeliveryEstimate,
-  isOnlinePaidOrder,
 } from '../types';
+import {
+  OrderPaymentStatusCard,
+  PaymentStatusBadge,
+  getCanonicalPaymentStatus,
+} from './PaymentStatusBadge';
 
 interface Props {
   order: Order;
   onTrackOrder: (order: Order) => void;
   onContinueShopping: () => void;
   onPrintInvoice: (order: Order) => void;
+  onRetryPayment?: (order: Order) => void;
+  isRetryingPayment?: boolean;
 }
 
 export const OrderConfirmedView: React.FC<Props> = ({
@@ -19,27 +25,58 @@ export const OrderConfirmedView: React.FC<Props> = ({
   onTrackOrder,
   onContinueShopping,
   onPrintInvoice,
+  onRetryPayment,
+  isRetryingPayment = false,
 }) => {
   const pincode = extractPincodeFromAddress(order.address, order.pincode) || '110039';
   const estimate = getPincodeDeliveryEstimate(pincode);
-  const isPaid = isOnlinePaidOrder(order);
+  const paymentState = getCanonicalPaymentStatus(order);
   const grandTotal = Number(order.total_amount ?? order.total ?? 0);
   const itemCount = order.items.reduce((sum, it) => sum + Number(it.quantity || 1), 0);
+  const rzpPaymentId = order.razorpayPaymentId || order.razorpay_payment_id;
+
+  const heroGradient =
+    paymentState === 'FAILED'
+      ? 'from-rose-700 via-rose-600 to-rose-800'
+      : paymentState === 'PENDING'
+      ? 'from-[#2874F0] via-[#1e60d5] to-[#154ab0]'
+      : 'from-[#2E7D32] via-[#388E3C] to-[#1B5E20]';
+
+  const heroIconColor =
+    paymentState === 'FAILED'
+      ? 'text-rose-600 fa-triangle-exclamation'
+      : paymentState === 'PENDING'
+      ? 'text-[#2874F0] fa-clock'
+      : 'text-[#2E7D32] fa-check';
+
+  const heroTitle =
+    paymentState === 'FAILED'
+      ? 'Payment Not Completed'
+      : paymentState === 'PENDING'
+      ? 'Order Saved — Payment Pending'
+      : paymentState === 'VERIFIED_PAID'
+      ? 'Order Confirmed & Paid!'
+      : 'Order Placed Successfully!';
+
+  const heroSubtitle =
+    paymentState === 'FAILED'
+      ? 'Your order has been preserved without creating duplicates. You can retry payment safely below.'
+      : paymentState === 'PENDING'
+      ? 'Awaiting Razorpay payment verification. Status updates automatically in real time.'
+      : paymentState === 'VERIFIED_PAID'
+      ? 'Thank you for shopping with Smart Basket. Your Razorpay payment has been verified.'
+      : 'Thank you for shopping with Smart Basket. Your Cash on Delivery order is confirmed.';
 
   return (
     <main className="max-w-2xl mx-auto px-3 sm:px-4 py-6 space-y-4">
-      {/* Green Confirmation Hero Card */}
+      {/* Dynamic Confirmation Hero Card */}
       <section className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
-        <div className="bg-gradient-to-br from-[#2E7D32] via-[#388E3C] to-[#1B5E20] px-5 py-7 text-center text-white">
-          <div className="w-16 h-16 rounded-full bg-white text-[#2E7D32] flex items-center justify-center mx-auto shadow-md">
-            <i className="fa-solid fa-check text-3xl"></i>
+        <div className={`bg-gradient-to-br ${heroGradient} px-5 py-7 text-center text-white`}>
+          <div className="w-16 h-16 rounded-full bg-white flex items-center justify-center mx-auto shadow-md">
+            <i className={`fa-solid ${heroIconColor} text-3xl`}></i>
           </div>
-          <h1 className="mt-4 text-xl sm:text-2xl font-extrabold tracking-tight">
-            Order Placed Successfully!
-          </h1>
-          <p className="mt-1 text-xs sm:text-sm text-emerald-100">
-            Thank you for shopping with Smart Basket. Your order has been confirmed.
-          </p>
+          <h1 className="mt-4 text-xl sm:text-2xl font-extrabold tracking-tight">{heroTitle}</h1>
+          <p className="mt-1 text-xs sm:text-sm text-white/90 max-w-md mx-auto">{heroSubtitle}</p>
           <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-x-3 gap-y-1 px-4 py-2 rounded-lg bg-white/15 text-xs font-bold">
             <span>
               Order ID:{' '}
@@ -47,26 +84,37 @@ export const OrderConfirmedView: React.FC<Props> = ({
                 {order.orderNumber || `#${order.id}`}
               </strong>
             </span>
-            <span aria-hidden="true" className="text-emerald-200">
+            <span aria-hidden="true" className="text-white/60">
               ·
             </span>
             <span className="font-mono tabular-nums">{formatINR(grandTotal)}</span>
-            <span aria-hidden="true" className="text-emerald-200">
+            <span aria-hidden="true" className="text-white/60">
               ·
             </span>
             <span>
-              {isPaid
-                ? order.paymentVerified
-                  ? 'PAID (Razorpay Verified)'
-                  : 'Prepaid (Online Paid)'
+              {paymentState === 'VERIFIED_PAID'
+                ? 'VERIFIED / PAID'
+                : paymentState === 'FAILED'
+                ? 'PAYMENT FAILED'
+                : paymentState === 'PENDING'
+                ? 'PENDING PAYMENT'
                 : 'Cash on Delivery'}
             </span>
           </div>
-          {order.razorpayPaymentId && (
-            <p className="mt-2 text-[11px] font-mono text-emerald-100/95">
-              Payment ID: {order.razorpayPaymentId}
+          {rzpPaymentId && (
+            <p className="mt-2 text-[11px] font-mono text-white/90">
+              Payment ID: {rzpPaymentId}
             </p>
           )}
+        </div>
+
+        {/* Real-Time Payment Status & Safe Retry Card */}
+        <div className="p-4 sm:p-5 border-b border-slate-100">
+          <OrderPaymentStatusCard
+            order={order}
+            onRetryPayment={onRetryPayment}
+            isRetryingPayment={isRetryingPayment}
+          />
         </div>
 
         {/* Estimated Delivery & Address Grid */}
@@ -93,15 +141,17 @@ export const OrderConfirmedView: React.FC<Props> = ({
           </div>
 
           <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-1">
-            <div className="flex items-center gap-2 text-[#2874F0]">
-              <i className="fa-solid fa-location-dot text-sm"></i>
-              <span className="text-xs font-extrabold">
-                Delivery Address{order.addressSnapshot?.label ? ` (${order.addressSnapshot.label})` : ''}
-              </span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[#2874F0]">
+                <i className="fa-solid fa-location-dot text-sm"></i>
+                <span className="text-xs font-extrabold">
+                  Delivery Address
+                  {order.addressSnapshot?.label ? ` (${order.addressSnapshot.label})` : ''}
+                </span>
+              </div>
+              <PaymentStatusBadge order={order} compact />
             </div>
-            <p className="text-xs sm:text-sm font-extrabold text-slate-900 pt-0.5">
-              {order.name}
-            </p>
+            <p className="text-xs sm:text-sm font-extrabold text-slate-900 pt-0.5">{order.name}</p>
             <p className="text-xs text-slate-600 leading-relaxed">{order.address}</p>
             <p className="text-xs font-semibold text-slate-700 pt-0.5">+91 {order.phone}</p>
           </div>
@@ -114,7 +164,8 @@ export const OrderConfirmedView: React.FC<Props> = ({
               <h2 className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
                 <i className="fa-solid fa-store text-[#2874F0]"></i>
                 <span>
-                  Fulfilled by {order.sellerDeliveryBreakdown.length} Sellers ({order.suborderIds?.length || order.sellerDeliveryBreakdown.length} Shipments)
+                  Fulfilled by {order.sellerDeliveryBreakdown.length} Sellers (
+                  {order.suborderIds?.length || order.sellerDeliveryBreakdown.length} Shipments)
                 </span>
               </h2>
             </div>
@@ -127,7 +178,8 @@ export const OrderConfirmedView: React.FC<Props> = ({
                   <div className="min-w-0">
                     <p className="font-bold text-slate-900 truncate">{sb.sellerName}</p>
                     <p className="text-[11px] text-slate-500">
-                      {sb.itemCount} {sb.itemCount === 1 ? 'item' : 'items'} · {formatINR(sb.subtotal)}
+                      {sb.itemCount} {sb.itemCount === 1 ? 'item' : 'items'} ·{' '}
+                      {formatINR(sb.subtotal)}
                     </p>
                   </div>
                   <span
@@ -188,9 +240,12 @@ export const OrderConfirmedView: React.FC<Props> = ({
           {typeof order.taxAmount === 'number' && order.taxAmount > 0 && (
             <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-600">
               <span>
-                Applicable GST ({order.taxRatePercent || 0}%{order.taxInclusive ? ' · Included' : ''})
+                Applicable GST ({order.taxRatePercent || 0}%{order.taxInclusive ? ' · Included' : ''}
+                )
               </span>
-              <span className="font-mono font-semibold text-slate-800">{formatINR(order.taxAmount)}</span>
+              <span className="font-mono font-semibold text-slate-800">
+                {formatINR(order.taxAmount)}
+              </span>
             </div>
           )}
         </div>
@@ -208,7 +263,7 @@ export const OrderConfirmedView: React.FC<Props> = ({
           <button
             type="button"
             onClick={onContinueShopping}
-            className="h-11 rounded-lg bg-[#FFC200] hover:bg-[#f2b800] text-slate-950 text-sm font-extrabold transition flex items-center justify-center gap-2 shadow-xs"
+            className="h-11 rounded-lg bg-[#FFE500] hover:bg-[#f2d800] text-slate-950 text-sm font-extrabold transition flex items-center justify-center gap-2 shadow-xs"
           >
             <i className="fa-solid fa-bag-shopping text-xs"></i>
             <span>Continue Shopping</span>

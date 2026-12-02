@@ -25,6 +25,11 @@ import { AiShoppingAssistant } from './components/AiShoppingAssistant';
 import { CancelOrderModal } from './components/CancelOrderModal';
 import { CategoriesView } from './components/CategoriesView';
 import { CompareProductsModal } from './components/CompareProductsModal';
+import {
+  CouponsOffersCard,
+  formatCouponDiscountBadge,
+  formatCouponExpiryLabel,
+} from './components/CouponsOffersCard';
 import { FirstLaunchAuthScreen } from './components/FirstLaunchAuthScreen';
 import { HelpCenterModal } from './components/HelpCenterModal';
 import { LiveSupportChatModal, buildSupportWhatsAppUrl } from './components/LiveSupportChatModal';
@@ -34,7 +39,11 @@ import { OrderDetailsView } from './components/OrderDetailsView';
 import { PaymentHistoryCard } from './components/PaymentHistoryCard';
 import { ProductDetailsView } from './components/ProductDetailsView';
 import { ReferAndEarnCard } from './components/ReferAndEarnCard';
-import { ReturnRequestModal } from './components/ReturnRequestModal';
+import {
+  CustomerReturnSubmitData,
+  ReturnRequestModal,
+} from './components/ReturnRequestModal';
+import { ReturnStatusTracker } from './components/ReturnStatusTracker';
 import { RiderView } from './components/RiderView';
 import { SellerView } from './components/SellerView';
 import { ShopSortFilterBar, applyCatalogFiltersAndSort } from './components/ShopSortFilterBar';
@@ -102,10 +111,13 @@ import {
 } from './services/firestoreService';
 import {
   callCreateRazorpayOrderCloudFunction,
+  callGetPaymentGatewayStatus,
+  callRetryOrderPayment,
   callVerifyRazorpayPaymentCloudFunction,
 } from './services/razorpayFunctionsService';
 import {
   callCreateCheckoutOrder,
+  callRestoreOrderCouponUsage,
   callValidateCheckoutCoupon,
   logFailedCheckoutFirestore,
   subscribeCheckoutAdminSettingsFirestore,
@@ -123,7 +135,6 @@ import {
   getBootstrapData,
   getDeliverySettingsLocal,
   getProductQuestionsLocal,
-  getPromoCodesLocal,
   getRecentSearchesLocal,
   getRecentlyViewedIdsLocal,
   getReviewsLocal,
@@ -146,6 +157,15 @@ import {
   updateProfileLocal,
   changePasswordLocal,
 } from './store/localStore';
+import {
+  evaluateOrderReturnEligibility,
+  subscribeGlobalReturnPolicy,
+} from './services/returnPolicyService';
+import {
+  raiseCustomerReturnDispute,
+  submitCustomerReturnRequest,
+  subscribeCustomerReturnRequests,
+} from './services/returnRequestService';
 import {
   AdminRecord,
   AppNotification,
@@ -170,6 +190,7 @@ import {
   ProductQuestion,
   ProductReview,
   PromoCode,
+  ReturnRequest,
   SMART_BASKET_PLUS_REQUIRED_ORDERS,
   SavedAddress,
   SecuritySettings,
@@ -190,6 +211,7 @@ import {
   formatINR,
   formatSavedAddressLine,
   isPromoExpired,
+  isPromoNotStarted,
   getActiveHomeBanners,
   getCartEntryKey,
   getCourierTrackingUrl,
@@ -231,7 +253,8 @@ const SHOP_PAGE_SIZE = 12;
 
 type LegalPolicyKey = 'privacy' | 'terms' | 'refund' | 'contact';
 
-export const RAZORPAY_KEY_ID = "rzp_live_U1t08rrhb6TEXG";
+// Razorpay publishable keyId is provided exclusively by backend Cloud Functions (`createCheckoutOrder` / `retryOrderPayment`).
+// Secret keys (`RAZORPAY_KEY_SECRET` / `RAZORPAY_WEBHOOK_SECRET`) are NEVER stored or accessed on the client.
 const ONBOARDED_STORAGE_KEY = 'smart_basket_onboarded';
 const DEFAULT_DELIVERY_PINCODE = '110039';
 const DEFAULT_DELIVERY_LABEL = 'Bawana, Delhi - 110039';
@@ -585,7 +608,7 @@ export default function App() {
   const [selectedDeliveryMethodId, setSelectedDeliveryMethodId] = useState<string>(
     DEFAULT_CHECKOUT_ADMIN_SETTINGS.deliveryMethods[0]?.id || 'standard'
   );
-  const [promoCodes, setPromoCodes] = useState<PromoCode[]>(() => getPromoCodesLocal());
+  const [promoCodes, setPromoCodes] = useState<PromoCode[]>([]);
   const [allReviews, setAllReviews] = useState<ProductReview[]>(() => getReviewsLocal());
   const [productQuestions, setProductQuestions] = useState<ProductQuestion[]>(() =>
     getProductQuestionsLocal()
@@ -681,14 +704,46 @@ export default function App() {
   });
   const [paymentMethod, setPaymentMethod] = useState<'UPI' | 'Card / NetBanking' | 'Cash on Delivery'>('UPI');
   const [isCheckoutProcessing, setIsCheckoutProcessing] = useState(false);
+  const [isRetryingExistingOrder, setIsRetryingExistingOrder] = useState(false);
   const checkoutLockRef = useRef(false);
   const activeIdempotencyKeyRef = useRef<string | null>(null);
   const activeCheckoutFingerprintRef = useRef<string | null>(null);
+  const [razorpayGatewayStatus, setRazorpayGatewayStatus] = useState<{
+    checked: boolean;
+    checking: boolean;
+    configured: boolean;
+    mode: 'live' | 'test' | 'unconfigured' | 'unavailable';
+    reason?: string;
+  }>({
+    checked: false,
+    checking: false,
+    configured: false,
+    mode: 'unconfigured',
+  });
+  const [pendingRetryOrder, setPendingRetryOrder] = useState<{
+    fingerprint: string;
+    orderDocId: string;
+    orderNumericId?: number;
+    orderNumber?: string;
+    razorpayOrderId: string;
+    amount: number;
+    amountInr: number;
+    currency: string;
+    keyId: string;
+    paymentMethod: 'UPI' | 'Card / NetBanking';
+    status: 'PENDING_PAYMENT' | 'FAILED';
+    lastError?: string;
+    lastFailedPaymentId?: string;
+  } | null>(null);
   const [checkoutPaymentBanner, setCheckoutPaymentBanner] = useState<{
     type: 'success' | 'failed' | 'cancelled';
     title: string;
     message: string;
     paymentId?: string;
+    orderDocId?: string;
+    orderNumericId?: number;
+    orderNumber?: string;
+    canRetry?: boolean;
   } | null>(null);
   
   // Orders View, Order Details, Cancel & 7-Day Return Request Modals
@@ -699,6 +754,7 @@ export default function App() {
   const [copiedOtpOrderId, setCopiedOtpOrderId] = useState<number | null>(null);
   const [cancelModalOrder, setCancelModalOrder] = useState<Order | null>(null);
   const [returnModalOrder, setReturnModalOrder] = useState<Order | null>(null);
+  const [customerReturnRequests, setCustomerReturnRequests] = useState<ReturnRequest[]>([]);
   const [activeLegalPolicy, setActiveLegalPolicy] = useState<LegalPolicyKey | null>(null);
   const [supportEmailCopied, setSupportEmailCopied] = useState(false);
 
@@ -1013,6 +1069,25 @@ export default function App() {
           return () => {};
         })();
 
+    const unsubGlobalReturnPolicy = subscribeGlobalReturnPolicy(() => {});
+
+    const unsubReturnRequests = hasUserIdentity
+      ? subscribeCustomerReturnRequests(
+          {
+            uid: activeCustomerUid,
+            numericId: activeCustomerNumericId,
+            email: activeCustomerEmail,
+            phone: activeCustomerPhone,
+          },
+          (list) => {
+            setCustomerReturnRequests(list);
+          }
+        )
+      : (() => {
+          setCustomerReturnRequests([]);
+          return () => {};
+        })();
+
     if (!activeCustomerUid) {
       setCustomerTickets([]);
       setWalletTransactions([]);
@@ -1022,6 +1097,8 @@ export default function App() {
         unsubAdminRole();
         unsubCart();
         unsubOrders();
+        unsubGlobalReturnPolicy();
+        unsubReturnRequests();
         unsubWishlist();
         unsubAddresses();
         unsubNotifications();
@@ -1044,6 +1121,8 @@ export default function App() {
       unsubAdminRole();
       unsubCart();
       unsubOrders();
+      unsubGlobalReturnPolicy();
+      unsubReturnRequests();
       unsubTickets();
       unsubNotifications();
       unsubWallet();
@@ -1485,7 +1564,7 @@ export default function App() {
   }, [allReviews]);
 
   const activePromoCodes = useMemo(
-    () => promoCodes.filter((p) => p.active && !isPromoExpired(p)),
+    () => promoCodes.filter((p) => p.active && !isPromoNotStarted(p) && !isPromoExpired(p)),
     [promoCodes]
   );
 
@@ -1805,14 +1884,21 @@ export default function App() {
     [appliedPromoObj, normalizedCart, cartTotal, categories, activeCustomerUid, currentUser?.uid, orders]
   );
   const checkoutCouponDiscount = checkoutPromoEval.eligible ? checkoutPromoEval.discount : 0;
+  const isCouponBlockingSmartCoins = Boolean(
+    checkoutCouponDiscount > 0 && appliedPromoObj?.combinable === false
+  );
   const availableSmartCoins = Math.max(0, Math.floor(Number(currentUser?.smartCoinsBalance || 0)));
   const maxRedeemableSmartCoins = useMemo(() => {
+    if (isCouponBlockingSmartCoins) return 0;
     const afterCoupon = Math.max(0, cartTotal - checkoutCouponDiscount);
     return Math.min(availableSmartCoins, Math.floor(afterCoupon * 0.2));
-  }, [availableSmartCoins, cartTotal, checkoutCouponDiscount]);
+  }, [availableSmartCoins, cartTotal, checkoutCouponDiscount, isCouponBlockingSmartCoins]);
   const checkoutSmartCoinsDiscount = useMemo(
-    () => (useSmartCoins && normalizedCart.length > 0 ? maxRedeemableSmartCoins : 0),
-    [useSmartCoins, normalizedCart.length, maxRedeemableSmartCoins]
+    () =>
+      useSmartCoins && !isCouponBlockingSmartCoins && normalizedCart.length > 0
+        ? maxRedeemableSmartCoins
+        : 0,
+    [useSmartCoins, isCouponBlockingSmartCoins, normalizedCart.length, maxRedeemableSmartCoins]
   );
   const checkoutDeliveryFee = useMemo(
     () => checkoutSellerGroups.reduce((sum, g) => sum + g.deliveryCharge, 0),
@@ -1873,17 +1959,41 @@ export default function App() {
     checkoutAdminSettings.maxCodOrderValue > 0 &&
     checkoutPayableTotal > checkoutAdminSettings.maxCodOrderValue;
   const isCodAvailableForOrder = checkoutAdminSettings.codEnabled && !checkoutExceedsCodLimit;
+  const isOnlineGatewayReady = razorpayGatewayStatus.checked && razorpayGatewayStatus.configured;
+  const isUpiAvailableForOrder = checkoutAdminSettings.upiEnabled && isOnlineGatewayReady;
+  const isCardNetbankingAvailableForOrder =
+    checkoutAdminSettings.cardNetbankingEnabled && isOnlineGatewayReady;
 
-  // Automatically switch selected payment method if Admin disabled it or COD cap is exceeded
+  // Check backend Razorpay configuration status cleanly whenever customer enters Checkout
+  useEffect(() => {
+    if (page !== 'checkout') return;
+    let cancelled = false;
+    setRazorpayGatewayStatus((prev) => ({ ...prev, checking: true }));
+    void callGetPaymentGatewayStatus().then((res) => {
+      if (cancelled) return;
+      setRazorpayGatewayStatus({
+        checked: true,
+        checking: false,
+        configured: res.configured,
+        mode: res.mode,
+        reason: res.reason,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [page]);
+
+  // Automatically switch selected payment method if Admin disabled it, Razorpay is unconfigured, or COD cap is exceeded
   useEffect(() => {
     const isCurrentAllowed =
-      (paymentMethod === 'UPI' && checkoutAdminSettings.upiEnabled) ||
-      (paymentMethod === 'Card / NetBanking' && checkoutAdminSettings.cardNetbankingEnabled) ||
+      (paymentMethod === 'UPI' && isUpiAvailableForOrder) ||
+      (paymentMethod === 'Card / NetBanking' && isCardNetbankingAvailableForOrder) ||
       (paymentMethod === 'Cash on Delivery' && isCodAvailableForOrder);
     if (!isCurrentAllowed) {
-      if (checkoutAdminSettings.upiEnabled) {
+      if (isUpiAvailableForOrder) {
         setPaymentMethod('UPI');
-      } else if (checkoutAdminSettings.cardNetbankingEnabled) {
+      } else if (isCardNetbankingAvailableForOrder) {
         setPaymentMethod('Card / NetBanking');
       } else if (isCodAvailableForOrder) {
         setPaymentMethod('Cash on Delivery');
@@ -1891,8 +2001,8 @@ export default function App() {
     }
   }, [
     paymentMethod,
-    checkoutAdminSettings.upiEnabled,
-    checkoutAdminSettings.cardNetbankingEnabled,
+    isUpiAvailableForOrder,
+    isCardNetbankingAvailableForOrder,
     isCodAvailableForOrder,
   ]);
 
@@ -2081,12 +2191,23 @@ export default function App() {
 
   const handleApplyCouponCode = async (rawCode: string, targetSubtotal?: number) => {
     const code = rawCode.trim().toUpperCase();
-    const checkEntries = normalizedCart.length > 0 ? normalizedCart : displayedCartEntries;
+    const checkEntries =
+      page === 'cart' && displayedCartEntries.length > 0
+        ? displayedCartEntries
+        : normalizedCart.length > 0
+        ? normalizedCart
+        : displayedCartEntries;
     const checkSubtotal =
-      targetSubtotal !== undefined ? targetSubtotal : Math.max(displayedCartSubtotal, cartTotal);
+      targetSubtotal !== undefined
+        ? targetSubtotal
+        : page === 'cart'
+        ? displayedCartSubtotal
+        : Math.max(cartTotal, displayedCartSubtotal);
     setCouponError('');
     if (!code) {
-      setCouponError('Please enter a promo code.');
+      setCouponError(
+        lang === 'hi' ? 'कृपया कूपन कोड दर्ज करें।' : 'Please enter a coupon code.'
+      );
       return;
     }
 
@@ -2095,7 +2216,7 @@ export default function App() {
 
     // 1. Prefer server-side validation via Cloud Function `validateCheckoutCoupon` when authenticated
     if (auth.currentUser && checkEntries.length > 0) {
-      showLoader('Validating promo code...');
+      showLoader(lang === 'hi' ? 'कूपन कोड की जाँच हो रही है...' : 'Validating coupon code...');
       const serverRes = await callValidateCheckoutCoupon({
         couponCode: code,
         items: checkEntries.map((c) => ({
@@ -2112,8 +2233,11 @@ export default function App() {
         setCouponDraft('');
         setCouponModalOpen(false);
         showModal({
-          title: 'Promo Code Verified & Applied',
-          message: `${serverRes.data.code} applied! You save ${formatINR(serverRes.data.discount)} on this order.`,
+          title: lang === 'hi' ? 'कूपन लागू हो गया' : 'Coupon Applied',
+          message:
+            lang === 'hi'
+              ? `${serverRes.data.code} लागू हो गया! इस ऑर्डर पर आपकी ${formatINR(serverRes.data.discount)} की बचत होगी।`
+              : `${serverRes.data.code} applied! You save ${formatINR(serverRes.data.discount)} on this order.`,
           type: 'success',
         });
         return;
@@ -2138,12 +2262,42 @@ export default function App() {
       }
     }
 
-    // 2. Spark-plan / offline fallback using live Firestore `promo_codes`
+    // 2. Live Firestore `coupons` validation (Spark-plan / guest / offline fallback)
     const foundAny = promoCodes.find((c) => c.code.toUpperCase() === code);
-    if (!foundAny || !foundAny.active) {
-      setCouponError('Invalid or inactive promo code.');
+    if (!foundAny) {
+      setCouponError(
+        lang === 'hi'
+          ? `अमान्य कूपन कोड "${code}"। कृपया सही कोड जांच कर पुनः प्रयास करें।`
+          : `Invalid coupon code "${code}". Please check the spelling and try again.`
+      );
       return;
     }
+    if (!foundAny.active) {
+      setCouponError(
+        lang === 'hi'
+          ? `कूपन ${foundAny.code} वर्तमान में निष्क्रिय है और लागू नहीं किया जा सकता।`
+          : `Coupon ${foundAny.code} is currently inactive and cannot be applied.`
+      );
+      return;
+    }
+    if (isPromoNotStarted(foundAny)) {
+      setCouponError(
+        lang === 'hi'
+          ? `कूपन ${foundAny.code} अभी शुरू नहीं हुआ है (प्रारंभ तिथि: ${foundAny.startsAt?.slice(0, 10)})।`
+          : `Coupon ${foundAny.code} is not active yet (valid from ${foundAny.startsAt?.slice(0, 10)}).`
+      );
+      return;
+    }
+    if (isPromoExpired(foundAny)) {
+      const expText = formatCouponExpiryLabel(foundAny.expiresAt, lang);
+      setCouponError(
+        lang === 'hi'
+          ? `कूपन ${foundAny.code} की समय-सीमा समाप्त हो गई है (${expText})।`
+          : `Coupon ${foundAny.code} has expired (${expText}) and is no longer valid.`
+      );
+      return;
+    }
+
     const evaluation = evaluatePromoForCart({
       promo: foundAny,
       cartEntries: checkEntries,
@@ -2153,7 +2307,11 @@ export default function App() {
       userOrders: orders,
     });
     if (!evaluation.eligible) {
-      const reason = evaluation.reason || `Promo code ${foundAny.code} is not eligible for this cart.`;
+      const reason =
+        evaluation.reason ||
+        (lang === 'hi'
+          ? `कूपन ${foundAny.code} इस कार्ट के लिए योग्य नहीं है।`
+          : `Coupon ${foundAny.code} is not eligible for this cart.`);
       setCouponError(reason);
       if (uid) {
         void logFailedCheckoutFirestore({
@@ -2174,8 +2332,11 @@ export default function App() {
     setCouponDraft('');
     setCouponModalOpen(false);
     showModal({
-      title: 'Promo Code Applied',
-      message: `${foundAny.code} applied! You save ${formatINR(evaluation.discount)} on this order.`,
+      title: lang === 'hi' ? 'कूपन लागू हो गया' : 'Coupon Applied',
+      message:
+        lang === 'hi'
+          ? `${foundAny.code} लागू हो गया! इस ऑर्डर पर आपकी ${formatINR(evaluation.discount)} की बचत होगी।`
+          : `${foundAny.code} applied! You save ${formatINR(evaluation.discount)} on this order.`,
       type: 'success',
     });
   };
@@ -2578,6 +2739,24 @@ export default function App() {
       null,
     [userOrders, orders, selectedOrderId]
   );
+
+  // Sync confirmedOrder with live Firestore `orders` subscription so payment status updates in real time
+  const liveConfirmedOrder = useMemo(() => {
+    if (!confirmedOrder) return null;
+    return (
+      userOrders.find(
+        (o) =>
+          (confirmedOrder.docId && o.docId === confirmedOrder.docId) ||
+          o.id === confirmedOrder.id
+      ) ||
+      orders.find(
+        (o) =>
+          (confirmedOrder.docId && o.docId === confirmedOrder.docId) ||
+          o.id === confirmedOrder.id
+      ) ||
+      confirmedOrder
+    );
+  }, [confirmedOrder, userOrders, orders]);
 
   const recentlyViewedProducts = useMemo(
     () =>
@@ -3476,6 +3655,7 @@ export default function App() {
       idempotencyKey = generateCheckoutIdempotencyKey(buyerUid);
       activeIdempotencyKeyRef.current = null;
       activeCheckoutFingerprintRef.current = null;
+      setPendingRetryOrder(null);
     } else if (
       activeIdempotencyKeyRef.current &&
       activeCheckoutFingerprintRef.current === checkoutFingerprint
@@ -3485,6 +3665,9 @@ export default function App() {
       idempotencyKey = generateCheckoutIdempotencyKey(buyerUid);
       activeIdempotencyKeyRef.current = idempotencyKey;
       activeCheckoutFingerprintRef.current = checkoutFingerprint;
+      if (pendingRetryOrder && pendingRetryOrder.fingerprint !== checkoutFingerprint) {
+        setPendingRetryOrder(null);
+      }
     }
 
     const releaseCheckoutLock = () => {
@@ -3495,6 +3678,7 @@ export default function App() {
     const clearCheckoutIdempotencyState = () => {
       activeIdempotencyKeyRef.current = null;
       activeCheckoutFingerprintRef.current = null;
+      setPendingRetryOrder(null);
     };
 
     const applyLocalPostOrderState = (placedOrder: Order, bannerPaymentId?: string) => {
@@ -3806,7 +3990,34 @@ export default function App() {
       return;
     }
 
-    // Load Razorpay Checkout SDK dynamically if needed (critical for slow mobile / Android WebView)
+    // Online Razorpay payments MUST use backend-generated `razorpayOrderId` & server HMAC verification.
+    // Block cleanly if Razorpay credentials are not configured yet on Firebase Functions (NEVER simulate or fake PAID).
+    if (!auth.currentUser) {
+      releaseCheckoutLock();
+      setCheckoutPaymentBanner({
+        type: 'failed',
+        title: 'Sign In Required for Online Payment',
+        message: 'Please sign in with your Smart Basket account to pay securely via Razorpay, or select Cash on Delivery.',
+        canRetry: false,
+      });
+      return;
+    }
+
+    if (razorpayGatewayStatus.checked && !razorpayGatewayStatus.configured) {
+      releaseCheckoutLock();
+      const unavailableMsg =
+        razorpayGatewayStatus.reason ||
+        'Online Razorpay payments are currently unavailable because gateway credentials are not yet configured on the server. Please select Cash on Delivery.';
+      setCheckoutPaymentBanner({
+        type: 'failed',
+        title: 'Online Payment Currently Unavailable',
+        message: unavailableMsg,
+        canRetry: false,
+      });
+      return;
+    }
+
+    // Load official Razorpay Checkout SDK dynamically (Web + Android Capacitor WebView compatible)
     showLoader('Initializing Razorpay Checkout...');
     const RazorpayConstructor = await ensureRazorpaySdkLoaded();
     if (!RazorpayConstructor) {
@@ -3819,15 +4030,14 @@ export default function App() {
         type: 'failed',
         title: 'Payment Gateway Unavailable',
         message: msg,
+        canRetry: true,
       });
       return;
     }
 
-    // Step 1A: Prefer unified Firebase Cloud Function `createCheckoutOrder` (with fallback to legacy `createRazorpayOrder`)
     type ServerCreatedRazorpayOrder = {
-      source: 'cloud_function' | 'express_api';
       orderId: string;
-      orderDocId?: string;
+      orderDocId: string;
       orderNumericId?: number;
       orderNumber?: string;
       amount: number;
@@ -3837,8 +4047,106 @@ export default function App() {
     };
 
     let serverOrder: ServerCreatedRazorpayOrder | null = null;
+    const isCredentialsMissingMessage = (msg: string) =>
+      /razorpay.*(credential|key_id|key_secret|not configured)/i.test(msg);
 
-    if (auth.currentUser) {
+    // Step 1A: Safe Same-Order Retry — if we already have an unpaid order for this exact cart & address,
+    // reuse THAT SAME `orderDocId` without ever creating a duplicate Firestore order!
+    const existingPendingMatch =
+      pendingRetryOrder &&
+      pendingRetryOrder.fingerprint === checkoutFingerprint &&
+      pendingRetryOrder.orderDocId
+        ? pendingRetryOrder
+        : null;
+
+    if (existingPendingMatch) {
+      if (
+        existingPendingMatch.status === 'PENDING_PAYMENT' &&
+        existingPendingMatch.razorpayOrderId &&
+        existingPendingMatch.keyId
+      ) {
+        serverOrder = {
+          orderId: existingPendingMatch.razorpayOrderId,
+          orderDocId: existingPendingMatch.orderDocId,
+          orderNumericId: existingPendingMatch.orderNumericId,
+          orderNumber: existingPendingMatch.orderNumber,
+          amount: existingPendingMatch.amount,
+          amountInr: existingPendingMatch.amountInr,
+          currency: existingPendingMatch.currency,
+          keyId: existingPendingMatch.keyId,
+        };
+      } else {
+        showLoader('Preparing safe payment retry for your order...');
+        const retryRes = await callRetryOrderPayment(existingPendingMatch.orderDocId);
+        if (retryRes.status === 'ok') {
+          const rData = retryRes.data;
+          if (rData.alreadyPaid || rData.paymentStatus === 'PAID') {
+            await completeCloudVerifiedOrder({
+              orderDocId: rData.orderDocId,
+              orderNumericId: rData.orderId || existingPendingMatch.orderNumericId || Date.now(),
+              orderNumber: rData.orderNumber || existingPendingMatch.orderNumber,
+              razorpayOrderId: rData.razorpayOrderId,
+              methodLabel:
+                paymentMethod === 'UPI'
+                  ? 'Online Paid — UPI (Razorpay)'
+                  : 'Online Paid — Card/NetBanking (Razorpay)',
+              amountInr: Number(rData.amountInr || existingPendingMatch.amountInr),
+            });
+            return;
+          }
+          serverOrder = {
+            orderId: rData.razorpayOrderId,
+            orderDocId: rData.orderDocId,
+            orderNumericId: rData.orderId || existingPendingMatch.orderNumericId,
+            orderNumber: rData.orderNumber || existingPendingMatch.orderNumber,
+            amount: Number(rData.amount || existingPendingMatch.amount),
+            amountInr: Number(rData.amountInr || existingPendingMatch.amountInr),
+            currency: rData.currency || 'INR',
+            keyId: rData.keyId,
+          };
+        } else if (retryRes.status === 'business_error') {
+          hideLoader();
+          releaseCheckoutLock();
+          if (isCredentialsMissingMessage(retryRes.message)) {
+            setRazorpayGatewayStatus({
+              checked: true,
+              checking: false,
+              configured: false,
+              mode: 'unconfigured',
+              reason: retryRes.message,
+            });
+          }
+          setCheckoutPaymentBanner({
+            type: 'failed',
+            title: 'Unable to Retry Payment',
+            message: retryRes.message,
+            orderDocId: existingPendingMatch.orderDocId,
+            orderNumericId: existingPendingMatch.orderNumericId,
+            orderNumber: existingPendingMatch.orderNumber,
+            canRetry: !isCredentialsMissingMessage(retryRes.message),
+          });
+          return;
+        } else {
+          hideLoader();
+          releaseCheckoutLock();
+          setCheckoutPaymentBanner({
+            type: 'failed',
+            title: 'Payment Retry Service Unavailable',
+            message:
+              retryRes.reason ||
+              'Unable to reach the payment server to retry your unpaid order. Please check your connection and try again.',
+            orderDocId: existingPendingMatch.orderDocId,
+            orderNumericId: existingPendingMatch.orderNumericId,
+            orderNumber: existingPendingMatch.orderNumber,
+            canRetry: true,
+          });
+          return;
+        }
+      }
+    }
+
+    // Step 1B: Create a brand-new server-validated PENDING_PAYMENT order via `createCheckoutOrder` (with legacy `createRazorpayOrder` fallback)
+    if (!serverOrder) {
       showLoader('Preparing secure Razorpay order...');
       const onlineMethodType = paymentMethod === 'UPI' ? 'UPI' : 'CARD_NETBANKING';
       const unifiedRes = await callCreateCheckoutOrder({
@@ -3864,6 +4172,16 @@ export default function App() {
       if (unifiedRes.status === 'business_error') {
         hideLoader();
         releaseCheckoutLock();
+        if (isCredentialsMissingMessage(unifiedRes.message)) {
+          setRazorpayGatewayStatus({
+            checked: true,
+            checking: false,
+            configured: false,
+            mode: 'unconfigured',
+            reason:
+              'Online Razorpay payments are disabled because backend Razorpay credentials are not configured yet. Please use Cash on Delivery.',
+          });
+        }
         logCheckoutFailure(
           unifiedRes.message.toLowerCase().includes('stock') ? 'stock' : 'validation',
           unifiedRes.message,
@@ -3871,8 +4189,11 @@ export default function App() {
         );
         setCheckoutPaymentBanner({
           type: 'failed',
-          title: 'Unable to Create Order',
+          title: isCredentialsMissingMessage(unifiedRes.message)
+            ? 'Online Payment Not Configured'
+            : 'Unable to Create Order',
           message: unifiedRes.message,
+          canRetry: !isCredentialsMissingMessage(unifiedRes.message),
         });
         showModal({
           title: 'Checkout Validation',
@@ -3882,7 +4203,7 @@ export default function App() {
         return;
       }
 
-      if (unifiedRes.status === 'ok' && unifiedRes.data.razorpayOrderId) {
+      if (unifiedRes.status === 'ok' && unifiedRes.data.razorpayOrderId && unifiedRes.data.keyId) {
         const cfData = unifiedRes.data;
         if (cfData.paymentStatus === 'PAID') {
           await completeCloudVerifiedOrder({
@@ -3899,15 +4220,14 @@ export default function App() {
           return;
         }
         serverOrder = {
-          source: 'cloud_function',
-          orderId: cfData.razorpayOrderId || '',
+          orderId: String(cfData.razorpayOrderId || ''),
           orderDocId: cfData.orderDocId,
           orderNumericId: cfData.orderId,
           orderNumber: cfData.orderNumber,
           amount: Number(cfData.amount || Math.round(checkoutPayableTotal * 100)),
           amountInr: Number(cfData.amountInr || checkoutPayableTotal),
           currency: cfData.currency || 'INR',
-          keyId: cfData.keyId || RAZORPAY_KEY_ID,
+          keyId: String(cfData.keyId || ''),
         };
       }
 
@@ -3932,11 +4252,24 @@ export default function App() {
         if (cfCreateResult.status === 'business_error') {
           hideLoader();
           releaseCheckoutLock();
+          if (isCredentialsMissingMessage(cfCreateResult.message)) {
+            setRazorpayGatewayStatus({
+              checked: true,
+              checking: false,
+              configured: false,
+              mode: 'unconfigured',
+              reason:
+                'Online Razorpay payments are disabled because backend Razorpay credentials are not configured yet. Please use Cash on Delivery.',
+            });
+          }
           logCheckoutFailure('validation', cfCreateResult.message, { idempotencyKey });
           setCheckoutPaymentBanner({
             type: 'failed',
-            title: 'Unable to Create Order',
+            title: isCredentialsMissingMessage(cfCreateResult.message)
+              ? 'Online Payment Not Configured'
+              : 'Unable to Create Order',
             message: cfCreateResult.message,
+            canRetry: !isCredentialsMissingMessage(cfCreateResult.message),
           });
           showModal({
             title: 'Checkout Validation',
@@ -3946,7 +4279,7 @@ export default function App() {
           return;
         }
 
-        if (cfCreateResult.status === 'ok') {
+        if (cfCreateResult.status === 'ok' && cfCreateResult.data.razorpayOrderId && cfCreateResult.data.keyId) {
           const cfData = cfCreateResult.data;
           if (cfData.paymentStatus === 'PAID') {
             await completeCloudVerifiedOrder({
@@ -3963,79 +4296,71 @@ export default function App() {
           }
 
           serverOrder = {
-            source: 'cloud_function',
             orderId: cfData.razorpayOrderId,
             orderDocId: cfData.orderDocId,
             orderNumericId: cfData.orderId,
             amount: Number(cfData.amount || Math.round(checkoutPayableTotal * 100)),
             amountInr: Number(cfData.amountInr || checkoutPayableTotal),
             currency: cfData.currency || 'INR',
-            keyId: cfData.keyId || RAZORPAY_KEY_ID,
+            keyId: cfData.keyId,
           };
         }
-      }
-    }
-
-    // Step 1B: Fallback to optional Express `/api/payments/razorpay/create-order` if Cloud Functions are not yet deployed
-    if (!serverOrder) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 3500);
-        const createRes = await fetch('/api/payments/razorpay/create-order', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            amount: checkoutPayableTotal,
-            currency: 'INR',
-            receipt: `sb_${idempotencyKey.slice(-18)}`,
-            notes: {
-              userId: buyerUid,
-              customerName: cleanCheckoutName,
-              idempotencyKey,
-            },
-          }),
-        });
-        window.clearTimeout(timeoutId);
-
-        const contentType = createRes.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          const createData = (await createRes.json().catch(() => ({}))) as {
-            success?: boolean;
-            orderId?: string;
-            amount?: number;
-            currency?: string;
-            keyId?: string;
-          };
-          if (createRes.ok && createData.success && createData.orderId) {
-            serverOrder = {
-              source: 'express_api',
-              orderId: createData.orderId,
-              amount: Number(createData.amount || Math.round(checkoutPayableTotal * 100)),
-              amountInr: checkoutPayableTotal,
-              currency: createData.currency || 'INR',
-              keyId: createData.keyId || RAZORPAY_KEY_ID,
-            };
-          }
-        }
-      } catch {
-        // Backend unreachable (Android APK static bundle or Firebase Spark hosting) -> seamlessly use direct public Live Checkout
-        serverOrder = null;
       }
     }
     hideLoader();
 
-    const amountPaise = serverOrder?.amount || Math.max(100, Math.round(checkoutPayableTotal * 100));
-    const checkoutKey = serverOrder?.keyId || RAZORPAY_KEY_ID;
+    // STRICT MODULE 12 GUARD: Never open unverified frontend-only checkout or simulate payment if backend did not generate a Razorpay Order ID
+    if (!serverOrder || !serverOrder.orderId || !serverOrder.orderDocId || !serverOrder.keyId) {
+      releaseCheckoutLock();
+      setRazorpayGatewayStatus({
+        checked: true,
+        checking: false,
+        configured: false,
+        mode: 'unavailable',
+        reason:
+          'Online Razorpay checkout requires configured backend payment credentials. Cash on Delivery remains available.',
+      });
+      setCheckoutPaymentBanner({
+        type: 'failed',
+        title: 'Online Payment Currently Unavailable',
+        message:
+          'Secure Razorpay order creation is unavailable because backend payment credentials are not configured yet. No order was marked paid. You can switch to Cash on Delivery.',
+        canRetry: false,
+      });
+      return;
+    }
+
+    // Track this unpaid order cleanly so Cancelled/Failed retries ALWAYS reuse this exact orderDocId
+    const activeOnlineMethod: 'UPI' | 'Card / NetBanking' =
+      paymentMethod === 'Card / NetBanking' ? 'Card / NetBanking' : 'UPI';
+    const currentServerOrder = serverOrder;
+    setPendingRetryOrder({
+      fingerprint: checkoutFingerprint,
+      orderDocId: currentServerOrder.orderDocId,
+      orderNumericId: currentServerOrder.orderNumericId,
+      orderNumber: currentServerOrder.orderNumber,
+      razorpayOrderId: currentServerOrder.orderId,
+      amount: currentServerOrder.amount,
+      amountInr: currentServerOrder.amountInr,
+      currency: currentServerOrder.currency,
+      keyId: currentServerOrder.keyId,
+      paymentMethod: activeOnlineMethod,
+      status: 'PENDING_PAYMENT',
+    });
+
+    const amountPaise = currentServerOrder.amount;
+    const checkoutKey = currentServerOrder.keyId;
     let paymentSettled = false;
 
     const rzpOptions: Record<string, unknown> = {
       key: checkoutKey,
-      ...(serverOrder?.orderId ? { order_id: serverOrder.orderId } : {}),
+      order_id: currentServerOrder.orderId,
       amount: amountPaise,
-      currency: serverOrder?.currency || 'INR',
+      currency: currentServerOrder.currency || 'INR',
       name: storeSettings.storeName || 'Smart Basket',
-      description: 'Smart Basket Secure Order Payment',
+      description: `Smart Basket Order ${
+        currentServerOrder.orderNumber || (currentServerOrder.orderNumericId ? `#${currentServerOrder.orderNumericId}` : '')
+      }`.trim(),
       prefill: {
         name: cleanCheckoutName,
         contact: cleanCheckoutPhone,
@@ -4044,8 +4369,8 @@ export default function App() {
       notes: {
         userId: buyerUid,
         idempotencyKey,
-        paymentOption: paymentMethod,
-        ...(serverOrder?.orderDocId ? { orderDocId: serverOrder.orderDocId } : {}),
+        paymentOption: activeOnlineMethod,
+        orderDocId: currentServerOrder.orderDocId,
       },
       retry: {
         enabled: true,
@@ -4070,39 +4395,58 @@ export default function App() {
             },
           },
           sequence:
-            paymentMethod === 'Card / NetBanking'
+            activeOnlineMethod === 'Card / NetBanking'
               ? ['block.cardsAndBank', 'block.upi', 'block.wallet']
               : ['block.upi', 'block.cardsAndBank', 'block.wallet'],
           preferences: { show_default_blocks: true },
         },
       },
       modal: {
+        backdropclose: false,
         confirm_close: true,
         escape: true,
+        // OUTCOME 3: Payment Cancelled / Dismissed -> Keep order cleanly in PENDING_PAYMENT state (no duplicate on resume)
         ondismiss: () => {
           if (paymentSettled) return;
           paymentSettled = true;
           releaseCheckoutLock();
+          setPendingRetryOrder((prev) =>
+            prev && prev.orderDocId === currentServerOrder.orderDocId
+              ? { ...prev, status: 'PENDING_PAYMENT' }
+              : prev
+          );
           void recordPaymentLedgerFirestore({
             userId: buyerUid,
             userEmail: buyerEmail,
-            razorpay_order_id: serverOrder?.orderId,
-            amount: serverOrder?.amountInr || checkoutPayableTotal,
+            orderId: currentServerOrder.orderNumericId,
+            orderDocId: currentServerOrder.orderDocId,
+            razorpay_order_id: currentServerOrder.orderId,
+            amount: currentServerOrder.amountInr,
             currency: 'INR',
-            method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
+            method:
+              activeOnlineMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
             status: 'CANCELLED',
-            verificationMode: serverOrder ? 'server_hmac' : 'direct_live_spark',
+            verificationMode: 'server_hmac',
             idempotencyKey,
-            failureReason: 'Customer closed Razorpay Checkout before completing payment.',
+            failureReason: 'Customer dismissed Razorpay Checkout before completing payment.',
           });
+          const orderLabel =
+            currentServerOrder.orderNumber ||
+            (currentServerOrder.orderNumericId ? `#${currentServerOrder.orderNumericId}` : '');
           setCheckoutPaymentBanner({
             type: 'cancelled',
-            title: 'Payment Cancelled',
+            title: 'Payment Cancelled — Saved as Pending',
             message:
-              'You closed the Razorpay window before completing payment. No paid order was confirmed. You can retry payment or switch to Cash on Delivery.',
+              `You closed the Razorpay window before completing payment. Order ${orderLabel} remains safely in PENDING_PAYMENT state. ` +
+              'Tap Resume Payment to complete the same order without creating duplicates, or switch to Cash on Delivery.',
+            orderDocId: currentServerOrder.orderDocId,
+            orderNumericId: currentServerOrder.orderNumericId,
+            orderNumber: currentServerOrder.orderNumber,
+            canRetry: true,
           });
         },
       },
+      // OUTCOME 1: Success Callback -> Strictly send order_id, payment_id & signature to backend for verification (NEVER mark PAID on frontend alone)
       handler: async (response: {
         razorpay_payment_id?: string;
         razorpay_order_id?: string;
@@ -4112,194 +4456,120 @@ export default function App() {
         paymentSettled = true;
 
         const paymentId = (response?.razorpay_payment_id || '').trim();
-        const rzpOrderId = (response?.razorpay_order_id || serverOrder?.orderId || '').trim();
+        const rzpOrderId = (response?.razorpay_order_id || currentServerOrder.orderId).trim();
         const signature = (response?.razorpay_signature || '').trim();
         const paidMethodLabel =
-          paymentMethod === 'UPI'
+          activeOnlineMethod === 'UPI'
             ? `Online Paid — UPI (${paymentId})`
             : `Online Paid — Card/NetBanking (${paymentId})`;
 
-        if (!/^pay_[a-zA-Z0-9]+$/.test(paymentId)) {
+        if (!/^pay_[a-zA-Z0-9]+$/.test(paymentId) || !rzpOrderId || !signature) {
           releaseCheckoutLock();
+          setPendingRetryOrder((prev) =>
+            prev && prev.orderDocId === currentServerOrder.orderDocId
+              ? { ...prev, status: 'FAILED', lastFailedPaymentId: paymentId || undefined }
+              : prev
+          );
           void recordPaymentLedgerFirestore({
             userId: buyerUid,
             userEmail: buyerEmail,
+            orderId: currentServerOrder.orderNumericId,
+            orderDocId: currentServerOrder.orderDocId,
+            razorpay_payment_id: paymentId || undefined,
             razorpay_order_id: rzpOrderId || undefined,
-            amount: serverOrder?.amountInr || checkoutPayableTotal,
+            amount: currentServerOrder.amountInr,
             currency: 'INR',
-            method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
+            method:
+              activeOnlineMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
             status: 'FAILED',
-            verificationMode: serverOrder ? 'server_hmac' : 'direct_live_spark',
+            verificationMode: 'server_hmac',
             idempotencyKey,
-            failureReason: 'Missing or invalid Razorpay payment ID in checkout callback.',
+            failureReason: 'Incomplete Razorpay callback payload (missing payment ID or signature).',
           });
           setCheckoutPaymentBanner({
             type: 'failed',
-            title: 'Payment Confirmation Incomplete',
+            title: 'Payment Verification Incomplete',
             message:
-              'A valid Razorpay Payment ID was not received, so no Paid order was created. Please retry payment or choose Cash on Delivery.',
+              'Razorpay did not return a complete verification signature, so the order was NOT marked Paid. Please retry payment safely or contact support if debited.',
+            paymentId: paymentId || undefined,
+            orderDocId: currentServerOrder.orderDocId,
+            orderNumericId: currentServerOrder.orderNumericId,
+            orderNumber: currentServerOrder.orderNumber,
+            canRetry: true,
           });
           return;
         }
 
-        // Branch A: Order created by Firebase Cloud Function `createRazorpayOrder` ->
-        // Verify HMAC-SHA256 via `verifyRazorpayPayment` Cloud Function (atomically marks existing PENDING order PAID; ZERO duplicates!).
-        if (serverOrder?.source === 'cloud_function' && serverOrder.orderDocId) {
-          if (!rzpOrderId || !signature) {
-            releaseCheckoutLock();
-            setCheckoutPaymentBanner({
-              type: 'failed',
-              title: 'Payment Verification Failed',
-              message: `Missing Razorpay signature for Payment ID ${paymentId}. Order was NOT marked Paid. Please contact support if amount was debited.`,
-              paymentId,
-            });
-            return;
-          }
+        showLoader('Verifying Razorpay payment signature with server...');
+        const cfVerifyResult = await callVerifyRazorpayPaymentCloudFunction({
+          razorpay_order_id: rzpOrderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signature,
+          orderDocId: currentServerOrder.orderDocId,
+        });
 
-          showLoader('Verifying Razorpay payment with Firebase...');
-          const cfVerifyResult = await callVerifyRazorpayPaymentCloudFunction({
-            razorpay_order_id: rzpOrderId,
-            razorpay_payment_id: paymentId,
-            razorpay_signature: signature,
-            orderDocId: serverOrder.orderDocId,
+        if (cfVerifyResult.status === 'verified') {
+          await completeCloudVerifiedOrder({
+            orderDocId: cfVerifyResult.data.orderDocId || currentServerOrder.orderDocId,
+            orderNumericId:
+              cfVerifyResult.data.orderId || currentServerOrder.orderNumericId || Date.now(),
+            orderNumber: currentServerOrder.orderNumber,
+            razorpayPaymentId: paymentId,
+            razorpayOrderId: rzpOrderId,
+            methodLabel: paidMethodLabel,
+            paymentStatus: 'PAID',
+            paymentVerified: true,
+            amountInr: Number(cfVerifyResult.data.amount || currentServerOrder.amountInr),
+            verifiedAt: cfVerifyResult.data.verifiedAt,
           });
+          return;
+        }
 
-          if (cfVerifyResult.status === 'verified') {
-            await completeCloudVerifiedOrder({
-              orderDocId: cfVerifyResult.data.orderDocId || serverOrder.orderDocId,
-              orderNumericId:
-                cfVerifyResult.data.orderId || serverOrder.orderNumericId || Date.now(),
-              razorpayPaymentId: paymentId,
-              razorpayOrderId: rzpOrderId,
-              methodLabel: paidMethodLabel,
-              amountInr: Number(
-                cfVerifyResult.data.amount || serverOrder.amountInr || checkoutPayableTotal
-              ),
-              verifiedAt: cfVerifyResult.data.verifiedAt,
-            });
-            return;
-          }
+        hideLoader();
+        releaseCheckoutLock();
 
-          hideLoader();
-          releaseCheckoutLock();
-
-          if (cfVerifyResult.status === 'rejected') {
-            setCheckoutPaymentBanner({
-              type: 'failed',
-              title: 'Payment Verification Failed',
-              message:
-                `${cfVerifyResult.message} Order was NOT marked Paid. ` +
-                `If amount was debited, keep Payment ID ${paymentId} and contact support.`,
-              paymentId,
-            });
-            return;
-          }
-
-          // Transient network interruption while verifying a Cloud Function order:
-          // NEVER call `placeOrderFirestore` (would create a duplicate order). Keep idempotency key intact
-          // so automatic webhook sync or a retry resolves the exact same order without double-charging.
+        if (cfVerifyResult.status === 'rejected') {
+          setPendingRetryOrder((prev) =>
+            prev && prev.orderDocId === currentServerOrder.orderDocId
+              ? {
+                  ...prev,
+                  status: 'FAILED',
+                  lastError: cfVerifyResult.message,
+                  lastFailedPaymentId: paymentId,
+                }
+              : prev
+          );
           setCheckoutPaymentBanner({
-            type: 'cancelled',
-            title: 'Payment Captured — Syncing Order',
+            type: 'failed',
+            title: 'Payment Verification Failed',
             message:
-              `Your payment (${paymentId}) was received, and Order #${serverOrder.orderNumericId || ''} is confirming automatically. ` +
-              'Please check My Orders in a moment — do not pay again.',
+              `${cfVerifyResult.message} Order was NOT marked Paid. ` +
+              `If amount was debited, keep Payment ID ${paymentId} and contact support.`,
             paymentId,
+            orderDocId: currentServerOrder.orderDocId,
+            orderNumericId: currentServerOrder.orderNumericId,
+            orderNumber: currentServerOrder.orderNumber,
+            canRetry: true,
           });
           return;
         }
 
-        // Branch B: Order created by optional Express backend `/api/payments/razorpay/create-order`
-        if (serverOrder?.source === 'express_api' && serverOrder.orderId && rzpOrderId && signature) {
-          showLoader('Verifying Razorpay payment signature...');
-          try {
-            const verifyRes = await fetch('/api/payments/razorpay/verify', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                razorpay_order_id: rzpOrderId,
-                razorpay_payment_id: paymentId,
-                razorpay_signature: signature,
-              }),
-            });
-            const verifyData = (await verifyRes.json().catch(() => ({}))) as {
-              success?: boolean;
-              verified?: boolean;
-              verifiedAt?: string;
-              message?: string;
-            };
-
-            if (!verifyRes.ok || !verifyData.verified) {
-              hideLoader();
-              releaseCheckoutLock();
-              await recordPaymentLedgerFirestore({
-                paymentId,
-                userId: buyerUid,
-                userEmail: buyerEmail,
-                razorpay_payment_id: paymentId,
-                razorpay_order_id: rzpOrderId,
-                razorpay_signature: signature,
-                amount: checkoutPayableTotal,
-                currency: 'INR',
-                method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
-                status: 'FAILED',
-                verificationMode: 'server_hmac',
-                idempotencyKey,
-                failureReason: verifyData.message || 'Server HMAC-SHA256 signature verification failed.',
-              });
-              await recordPaymentAuditLogFirestore({
-                id: paymentId,
-                userId: buyerUid,
-                userEmail: buyerEmail,
-                amount: checkoutPayableTotal,
-                currency: 'INR',
-                provider: 'razorpay',
-                razorpayPaymentId: paymentId,
-                razorpayOrderId: rzpOrderId,
-                razorpaySignature: signature,
-                verificationStatus: 'FAILED',
-                verificationMessage: verifyData.message || 'Signature verification rejected by server.',
-              });
-              setCheckoutPaymentBanner({
-                type: 'failed',
-                title: 'Payment Verification Failed',
-                message:
-                  (verifyData.message || 'Razorpay signature verification failed. Order was NOT marked Paid.') +
-                  ` If amount was debited, keep Payment ID ${paymentId} and contact support.`,
-                paymentId,
-              });
-              return;
-            }
-
-            const verifiedAt = verifyData.verifiedAt || new Date().toISOString();
-            hideLoader();
-            await finalizeOrder({
-              methodLabel: paidMethodLabel,
-              paymentStatus: 'PAID',
-              paymentVerified: true,
-              verificationMode: 'server_hmac',
-              razorpayPaymentId: paymentId,
-              razorpayOrderId: rzpOrderId,
-              razorpaySignature: signature,
-              paymentVerifiedAt: verifiedAt,
-            });
-            return;
-          } catch {
-            // Network drop during Express verification on mobile -> still preserve direct Live payment proof cleanly
-            hideLoader();
-          }
-        }
-
-        // Branch C: Direct Public Live Razorpay Checkout (`rzp_live_U1t08rrhb6TEXG` — Spark / Android APK compatible)
-        await finalizeOrder({
-          methodLabel: paidMethodLabel,
-          paymentStatus: 'PAID',
-          paymentVerified: false,
-          verificationMode: 'direct_live_spark',
-          razorpayPaymentId: paymentId,
-          razorpayOrderId: rzpOrderId || undefined,
-          razorpaySignature: signature || undefined,
-          paymentVerifiedAt: new Date().toISOString(),
+        // Transient network error while verifying: NEVER mark PAID locally.
+        // Order remains in PENDING_PAYMENT and updates in real time once server/webhook confirms it.
+        const orderLabel =
+          currentServerOrder.orderNumber ||
+          (currentServerOrder.orderNumericId ? `#${currentServerOrder.orderNumericId}` : '');
+        setCheckoutPaymentBanner({
+          type: 'cancelled',
+          title: 'Payment Received — Verifying With Server',
+          message:
+            `Your payment (${paymentId}) was received, and Order ${orderLabel} is syncing with our server in real time. ` +
+            'Do not pay again — open Order Details to watch live verification status.',
+          paymentId,
+          orderDocId: currentServerOrder.orderDocId,
+          orderNumericId: currentServerOrder.orderNumericId,
+          orderNumber: currentServerOrder.orderNumber,
+          canRetry: false,
         });
       },
     };
@@ -4307,11 +4577,11 @@ export default function App() {
     try {
       const rzp = new RazorpayConstructor(rzpOptions);
 
+      // OUTCOME 2: Payment Failed -> Keep orderDocId & idempotency state intact so "Retry Payment" safely retries THE SAME ORDER (no duplicates)
       if (typeof rzp.on === 'function') {
         rzp.on('payment.failed', (failureResp: Record<string, unknown>) => {
           if (paymentSettled) return;
           paymentSettled = true;
-          clearCheckoutIdempotencyState();
           releaseCheckoutLock();
 
           const errObj = (failureResp?.error as Record<string, unknown> | undefined) || {};
@@ -4321,7 +4591,18 @@ export default function App() {
           const meta = (errObj.metadata as Record<string, unknown> | undefined) || {};
           const failedPayId = typeof meta.payment_id === 'string' ? meta.payment_id : undefined;
           const failedOrdId =
-            typeof meta.order_id === 'string' ? meta.order_id : serverOrder?.orderId;
+            typeof meta.order_id === 'string' ? meta.order_id : currentServerOrder.orderId;
+
+          setPendingRetryOrder((prev) =>
+            prev && prev.orderDocId === currentServerOrder.orderDocId
+              ? {
+                  ...prev,
+                  status: 'FAILED',
+                  lastError: desc,
+                  lastFailedPaymentId: failedPayId,
+                }
+              : prev
+          );
 
           void recordPaymentLedgerFirestore({
             paymentId: failedPayId
@@ -4329,13 +4610,16 @@ export default function App() {
               : `pay_failed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             userId: buyerUid,
             userEmail: buyerEmail,
+            orderId: currentServerOrder.orderNumericId,
+            orderDocId: currentServerOrder.orderDocId,
             razorpay_payment_id: failedPayId,
             razorpay_order_id: failedOrdId,
-            amount: serverOrder?.amountInr || checkoutPayableTotal,
+            amount: currentServerOrder.amountInr,
             currency: 'INR',
-            method: paymentMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
+            method:
+              activeOnlineMethod === 'UPI' ? 'UPI (Razorpay)' : 'Card / NetBanking (Razorpay)',
             status: 'FAILED',
-            verificationMode: serverOrder ? 'server_hmac' : 'direct_live_spark',
+            verificationMode: 'server_hmac',
             idempotencyKey,
             failureReason: desc,
           });
@@ -4343,7 +4627,9 @@ export default function App() {
           void recordPaymentAuditLogFirestore({
             userId: buyerUid,
             userEmail: buyerEmail,
-            amount: serverOrder?.amountInr || checkoutPayableTotal,
+            orderId: currentServerOrder.orderNumericId,
+            orderDocId: currentServerOrder.orderDocId,
+            amount: currentServerOrder.amountInr,
             currency: 'INR',
             provider: 'razorpay',
             razorpayPaymentId: failedPayId,
@@ -4358,11 +4644,25 @@ export default function App() {
             razorpayPaymentId: failedPayId,
           });
 
+          // Mark order FAILED on server & restore coupon usage until customer retries and completes payment
+          void callRestoreOrderCouponUsage({
+            orderDocId: currentServerOrder.orderDocId,
+            reason: `Payment failed: ${desc}`,
+            markPaymentFailed: true,
+          });
+
+          const orderLabel =
+            currentServerOrder.orderNumber ||
+            (currentServerOrder.orderNumericId ? `#${currentServerOrder.orderNumericId}` : '');
           setCheckoutPaymentBanner({
             type: 'failed',
             title: 'Payment Failed',
-            message: `${desc} No paid order was confirmed. Please retry payment or switch to Cash on Delivery.`,
+            message: `${desc} Order ${orderLabel} was NOT marked Paid. Tap Retry Payment to pay for this same order without creating duplicates, or switch to Cash on Delivery.`,
             paymentId: failedPayId,
+            orderDocId: currentServerOrder.orderDocId,
+            orderNumericId: currentServerOrder.orderNumericId,
+            orderNumber: currentServerOrder.orderNumber,
+            canRetry: true,
           });
         });
       }
@@ -4374,7 +4674,251 @@ export default function App() {
       setCheckoutPaymentBanner({
         type: 'failed',
         title: 'Unable to Open Razorpay',
-        message: 'Could not open Razorpay Checkout window. Please retry or choose Cash on Delivery.',
+        message: 'Could not open Razorpay Checkout window. Please retry payment or choose Cash on Delivery.',
+        orderDocId: currentServerOrder.orderDocId,
+        orderNumericId: currentServerOrder.orderNumericId,
+        orderNumber: currentServerOrder.orderNumber,
+        canRetry: true,
+      });
+    }
+  };
+
+  /**
+   * Safe Payment Retry for any existing unpaid order (`PENDING_PAYMENT` or `FAILED`)
+   * invoked directly from Order Details or Order Confirmation without creating duplicate orders.
+   */
+  const handleRetryExistingOrder = async (targetOrder: Order) => {
+    if (!currentUser || !auth.currentUser) {
+      showModal({
+        title: 'Sign In Required',
+        message: 'Please sign in to retry payment for this order.',
+        type: 'error',
+      });
+      return;
+    }
+    if (!targetOrder.docId) {
+      showModal({
+        title: 'Cannot Retry Payment',
+        message: 'This order cannot be retried online. Please contact Smart Basket support.',
+        type: 'error',
+      });
+      return;
+    }
+    if (isRetryingExistingOrder || checkoutLockRef.current) return;
+
+    setIsRetryingExistingOrder(true);
+    showLoader('Preparing safe Razorpay retry...');
+
+    try {
+      const RazorpayConstructor = await ensureRazorpaySdkLoaded();
+      if (!RazorpayConstructor) {
+        hideLoader();
+        setIsRetryingExistingOrder(false);
+        showModal({
+          title: 'Payment Gateway Unavailable',
+          message: 'Razorpay Checkout SDK could not load. Please check your internet connection and try again.',
+          type: 'error',
+        });
+        return;
+      }
+
+      const retryRes = await callRetryOrderPayment(targetOrder.docId);
+      hideLoader();
+
+      if (retryRes.status === 'business_error') {
+        setIsRetryingExistingOrder(false);
+        showModal({
+          title: 'Unable to Retry Payment',
+          message: retryRes.message,
+          type: 'error',
+        });
+        return;
+      }
+
+      if (retryRes.status === 'unavailable') {
+        setIsRetryingExistingOrder(false);
+        showModal({
+          title: 'Online Payment Unavailable',
+          message:
+            retryRes.reason ||
+            'Razorpay payment service is currently unavailable. Please try again shortly.',
+          type: 'error',
+        });
+        return;
+      }
+
+      const retryData = retryRes.data;
+      if (retryData.alreadyPaid || retryData.paymentStatus === 'PAID') {
+        setIsRetryingExistingOrder(false);
+        const latest = await fetchOrderByDocIdFirestore(targetOrder.docId);
+        if (latest) {
+          setConfirmedOrder(latest);
+          setOrders((prev) =>
+            prev.map((o) =>
+              (latest.docId && o.docId === latest.docId) || o.id === latest.id ? latest : o
+            )
+          );
+        }
+        showModal({
+          title: 'Already Paid',
+          message: `Order ${targetOrder.orderNumber || `#${targetOrder.id}`} is already verified and paid.`,
+          type: 'success',
+        });
+        return;
+      }
+
+      const buyerUid = auth.currentUser.uid;
+      const buyerEmail = (currentUser.email || auth.currentUser.email || '').trim().toLowerCase();
+      let retrySettled = false;
+
+      const rzp = new RazorpayConstructor({
+        key: retryData.keyId,
+        order_id: retryData.razorpayOrderId,
+        amount: retryData.amount,
+        currency: retryData.currency || 'INR',
+        name: storeSettings.storeName || 'Smart Basket',
+        description: `Retry Payment for Order ${targetOrder.orderNumber || `#${targetOrder.id}`}`,
+        prefill: {
+          name: targetOrder.name || currentUser.name,
+          contact: targetOrder.phone || currentUser.phone,
+          email: buyerEmail,
+        },
+        notes: {
+          userId: buyerUid,
+          orderDocId: targetOrder.docId,
+          retryAttempt: String(retryData.retryAttempt || 1),
+        },
+        retry: { enabled: true, max_count: 3 },
+        theme: { color: '#2874F0' },
+        modal: {
+          backdropclose: false,
+          confirm_close: true,
+          escape: true,
+          ondismiss: () => {
+            if (retrySettled) return;
+            retrySettled = true;
+            setIsRetryingExistingOrder(false);
+            showModal({
+              title: 'Payment Still Pending',
+              message: `You closed Razorpay before paying. Order ${
+                targetOrder.orderNumber || `#${targetOrder.id}`
+              } remains safely in PENDING_PAYMENT state.`,
+              type: 'info',
+            });
+          },
+        },
+        handler: async (response: {
+          razorpay_payment_id?: string;
+          razorpay_order_id?: string;
+          razorpay_signature?: string;
+        }) => {
+          if (retrySettled) return;
+          retrySettled = true;
+
+          const paymentId = (response?.razorpay_payment_id || '').trim();
+          const rzpOrderId = (response?.razorpay_order_id || retryData.razorpayOrderId).trim();
+          const signature = (response?.razorpay_signature || '').trim();
+
+          if (!/^pay_[a-zA-Z0-9]+$/.test(paymentId) || !rzpOrderId || !signature) {
+            setIsRetryingExistingOrder(false);
+            showModal({
+              title: 'Payment Verification Incomplete',
+              message:
+                'Missing Razorpay signature in response. Order was NOT marked Paid. Please retry or contact support.',
+              type: 'error',
+            });
+            return;
+          }
+
+          showLoader('Verifying Razorpay payment with server...');
+          const verifyRes = await callVerifyRazorpayPaymentCloudFunction({
+            razorpay_order_id: rzpOrderId,
+            razorpay_payment_id: paymentId,
+            razorpay_signature: signature,
+            orderDocId: targetOrder.docId,
+          });
+          hideLoader();
+          setIsRetryingExistingOrder(false);
+
+          if (verifyRes.status === 'verified') {
+            const refreshed = await fetchOrderByDocIdFirestore(targetOrder.docId!);
+            if (refreshed) {
+              setOrders((prev) =>
+                prev.map((o) =>
+                  (refreshed.docId && o.docId === refreshed.docId) || o.id === refreshed.id
+                    ? refreshed
+                    : o
+                )
+              );
+              setConfirmedOrder(refreshed);
+            }
+            if (pendingRetryOrder?.orderDocId === targetOrder.docId) {
+              setPendingRetryOrder(null);
+              activeIdempotencyKeyRef.current = null;
+              activeCheckoutFingerprintRef.current = null;
+            }
+            showModal({
+              title: 'Payment Verified & Paid!',
+              message: `Order ${
+                targetOrder.orderNumber || `#${targetOrder.id}`
+              } has been verified via Razorpay (Payment ID: ${paymentId}).`,
+              type: 'success',
+            });
+            return;
+          }
+
+          if (verifyRes.status === 'rejected') {
+            showModal({
+              title: 'Payment Verification Failed',
+              message: `${verifyRes.message} Keep Payment ID ${paymentId} if amount was debited.`,
+              type: 'error',
+            });
+            return;
+          }
+
+          showModal({
+            title: 'Payment Received — Verifying',
+            message: `Payment ${paymentId} was captured and is syncing automatically with our server. Do not pay again.`,
+            type: 'info',
+          });
+        },
+      });
+
+      if (typeof rzp.on === 'function') {
+        rzp.on('payment.failed', (failureResp: Record<string, unknown>) => {
+          if (retrySettled) return;
+          retrySettled = true;
+          setIsRetryingExistingOrder(false);
+
+          const errObj = (failureResp?.error as Record<string, unknown> | undefined) || {};
+          const desc = String(
+            errObj.description || errObj.reason || 'Payment could not be completed.'
+          );
+          const meta = (errObj.metadata as Record<string, unknown> | undefined) || {};
+          const failedPayId = typeof meta.payment_id === 'string' ? meta.payment_id : undefined;
+
+          void callRestoreOrderCouponUsage({
+            orderDocId: targetOrder.docId!,
+            reason: `Retry payment failed: ${desc}`,
+            markPaymentFailed: true,
+          });
+
+          showModal({
+            title: 'Payment Failed',
+            message: `${desc}${failedPayId ? ` (Ref: ${failedPayId})` : ''}. You can safely retry payment again on this same order.`,
+            type: 'error',
+          });
+        });
+      }
+
+      rzp.open();
+    } catch {
+      hideLoader();
+      setIsRetryingExistingOrder(false);
+      showModal({
+        title: 'Unable to Open Razorpay',
+        message: 'Could not open Razorpay Checkout window. Please try again.',
+        type: 'error',
       });
     }
   };
@@ -4394,6 +4938,12 @@ export default function App() {
   const handleConfirmCancelOrder = async (ord: Order, reason: string) => {
     showLoader('Cancelling order & restoring stock...');
     const res = await cancelOrderFirestore(ord, reason);
+    if (res.success && ord.docId && ord.couponCode) {
+      void callRestoreOrderCouponUsage({
+        orderDocId: ord.docId,
+        reason: `Order cancelled by customer: ${reason}`,
+      });
+    }
     hideLoader();
     if (res.success) {
       const nowIso = new Date().toISOString();
@@ -4752,11 +5302,14 @@ export default function App() {
   };
 
   const openReturnModal = (ord: Order) => {
-    const win = getReturnWindowInfo(ord);
-    if (!win.eligible) {
+    const orderReturnReqs = customerReturnRequests.filter((r) => r.orderId === ord.id);
+    const eligibility = evaluateOrderReturnEligibility(ord, products, categories, orderReturnReqs);
+    if (!eligibility.hasAnyEligibleItem) {
       showModal({
-        title: 'Return Window Closed',
-        message: 'Returns and replacements can only be requested within 7 days of delivery.',
+        title: 'Return / Replacement Unavailable',
+        message:
+          eligibility.summaryMessage ||
+          'No eligible items in this order are within their post-delivery return window.',
         type: 'error',
       });
       return;
@@ -4764,29 +5317,68 @@ export default function App() {
     setReturnModalOrder(ord);
   };
 
-  const handleSubmitReturnRequest = async (
-    ord: Order,
-    payload: {
-      returnReason: string;
-      returnResolution: 'Return' | 'Replace';
-      returnProofPhoto?: string;
-    }
+  const handleRaiseReturnDispute = async (
+    request: ReturnRequest,
+    disputeReason: string
   ) => {
-    showLoader('Submitting return request...');
-    const res = await requestOrderReturnFirestore(ord, payload);
+    showLoader('Escalating dispute to Smart Basket Admin...');
+    const res = await raiseCustomerReturnDispute({
+      request,
+      disputeReason,
+      customerActor: currentUser?.name || request.customerName || 'Customer',
+    });
     hideLoader();
-    if (res.success) {
-      const nowIso = new Date().toISOString();
+    if (res.success && res.updatedRequest) {
+      const updated = res.updatedRequest;
+      setCustomerReturnRequests((prev) =>
+        prev.map((r) => (r.id === updated.id ? updated : r))
+      );
+      showModal({
+        title: 'Dispute Escalated to Admin',
+        message: res.message,
+        type: 'success',
+      });
+    } else {
+      showModal({
+        title: 'Unable to Raise Dispute',
+        message: res.message,
+        type: 'error',
+      });
+    }
+  };
+
+  const handleSubmitReturnRequest = async (ord: Order, payload: CustomerReturnSubmitData) => {
+    showLoader(`Submitting ${payload.resolutionType.toLowerCase()} request...`);
+    const res = await submitCustomerReturnRequest({
+      order: ord,
+      products,
+      categories,
+      existingReturnRequests: customerReturnRequests,
+      selectedItems: payload.selectedItems,
+      resolutionType: payload.resolutionType,
+      reasonCategory: payload.reasonCategory,
+      description: payload.description,
+      evidenceImages: payload.evidenceImages,
+      codRefundDetails: payload.codRefundDetails,
+    });
+    hideLoader();
+    if (res.success && res.returnRequest) {
+      const createdReq = res.returnRequest;
+      const nowIso = createdReq.created_at;
+      setCustomerReturnRequests((prev) => [
+        createdReq,
+        ...prev.filter((r) => r.id !== createdReq.id),
+      ]);
       setOrders((prev) =>
         prev.map((o) =>
           o.id === ord.id
             ? {
                 ...o,
                 status: 'Return Requested',
-                returnReason: payload.returnReason,
-                returnResolution: payload.returnResolution,
-                returnProofPhoto: payload.returnProofPhoto || o.returnProofPhoto,
-                returnRequestId: res.returnRequestId || o.returnRequestId,
+                returnReason: createdReq.reason,
+                returnResolution: createdReq.resolution,
+                returnProofPhoto: createdReq.proofPhoto || o.returnProofPhoto,
+                returnRequestId: createdReq.id,
                 returnRequestedAt: nowIso,
               }
             : o
@@ -4795,12 +5387,12 @@ export default function App() {
       setReturnModalOrder(null);
       refreshLocalSession();
       showModal({
-        title: `${payload.returnResolution} Request Submitted`,
+        title: `${payload.resolutionType} Request Submitted`,
         message: res.message,
         type: 'success',
       });
     } else {
-      showModal({ title: 'Error', message: res.message, type: 'error' });
+      showModal({ title: 'Unable to Submit Request', message: res.message, type: 'error' });
     }
   };
 
@@ -4815,8 +5407,14 @@ export default function App() {
       ord.status === 'Refunded';
     const isExpanded = expandedOrderIds.includes(ord.id);
     const canCancel = isOrderCancellable(ord);
-    const returnWin = getReturnWindowInfo(ord);
-    const canRequestReturn = returnWin.eligible;
+    const orderReturnRequests = customerReturnRequests.filter((r) => r.orderId === ord.id);
+    const returnEligibility = evaluateOrderReturnEligibility(
+      ord,
+      products,
+      categories,
+      orderReturnRequests
+    );
+    const canRequestReturn = returnEligibility.hasAnyEligibleItem;
     const isDelivered = ord.status === 'Delivered';
     const liveTrackUrl = getCourierTrackingUrl(ord.courierName, ord.trackingId, ord.trackingUrl);
     const hasCourierInfo = Boolean(ord.courierName || ord.trackingId || ord.trackingNote || liveTrackUrl);
@@ -5211,8 +5809,19 @@ export default function App() {
           </div>
         )}
 
-        {/* 7-Day Return / Refund Status Banner */}
-        {isReturnState && (
+        {/* Real-Time Return / Replacement Status Tracker(s) */}
+        {orderReturnRequests.length > 0 ? (
+          <div className="px-4 py-3 border-t border-slate-100 bg-slate-50/50 space-y-2.5">
+            {orderReturnRequests.map((req) => (
+              <ReturnStatusTracker
+                key={req.id}
+                request={req}
+                compact
+                onRaiseDispute={handleRaiseReturnDispute}
+              />
+            ))}
+          </div>
+        ) : isReturnState ? (
           <div
             className={`px-4 py-3 border-t text-xs flex items-start gap-2.5 ${
               ord.status === 'Refunded'
@@ -5246,7 +5855,7 @@ export default function App() {
               )}
             </div>
           </div>
-        )}
+        ) : null}
 
         <div className="px-4 py-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-white">
           <div className="flex flex-wrap items-center gap-3">
@@ -5303,13 +5912,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => openReturnModal(ord)}
-                className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs font-extrabold hover:bg-amber-100 transition inline-flex items-center gap-1.5"
+                className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 text-xs font-extrabold hover:bg-amber-100 transition inline-flex items-center gap-1.5"
               >
                 <i className="fa-solid fa-rotate-left text-[11px]"></i>
                 <span>
-                  {t(lang, 'returnOrder')} ({returnWin.daysLeft}d)
+                  {t(lang, 'returnOrder')} ({returnEligibility.countdownLabel})
                 </span>
               </button>
+            )}
+            {isDelivered && !canRequestReturn && orderReturnRequests.length === 0 && (
+              <span className="text-[11px] font-semibold text-slate-400">
+                {returnEligibility.summaryMessage}
+              </span>
             )}
             {canCancel && (
               <button
@@ -6935,47 +7549,31 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Clickable Coupons & Offers Card */}
-                <div className="bg-white rounded-xl border border-slate-200/80 shadow-2xs overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCouponError('');
-                      setCouponDraft('');
-                      setCouponModalOpen(true);
-                    }}
-                    className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-full bg-emerald-50 text-[#2E7D32] flex items-center justify-center shrink-0">
-                        <i className="fa-solid fa-percent text-xs"></i>
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                          {t(lang, 'applyPromoCode')} ({activePromoCodes.length} {lang === 'hi' ? 'उपलब्ध' : 'available'})
-                        </p>
-                        {appliedCouponCode && couponDiscountAmount > 0 ? (
-                          <p className="text-[11px] font-bold text-[#2E7D32] mt-0.5 truncate">
-                            {lang === 'hi'
-                              ? `${appliedCouponCode} लागू · ${formatINR(couponDiscountAmount)} की बचत`
-                              : `${appliedCouponCode} applied · Saving ${formatINR(couponDiscountAmount)}`}
-                          </p>
-                        ) : (
-                          <p className="text-[11px] text-slate-500 mt-0.5 truncate">
-                            {activePromoCodes[0]
-                              ? lang === 'hi'
-                                ? `${activePromoCodes[0].code} आज़माएं — ${activePromoCodes[0].description || 'तुरंत छूट'}`
-                                : `Try ${activePromoCodes[0].code} — ${activePromoCodes[0].description || 'Instant discount'}`
-                              : lang === 'hi'
-                              ? 'एक सक्रिय स्मार्ट बास्केट प्रोमो कोड दर्ज करें'
-                              : 'Enter an active Smart Basket promo code'}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                    <i className="fa-solid fa-chevron-right text-xs text-slate-400 shrink-0"></i>
-                  </button>
-                </div>
+                {/* Inline Customer Coupons & Offers Card (Firestore `coupons`) */}
+                <CouponsOffersCard
+                  activeCoupons={activePromoCodes}
+                  appliedCouponCode={appliedCouponCode}
+                  appliedDiscountAmount={couponDiscountAmount}
+                  cartEntries={displayedCartEntries}
+                  subtotal={displayedCartSubtotal}
+                  categories={categories}
+                  userId={activeCustomerUid || auth.currentUser?.uid || currentUser?.uid}
+                  userOrders={orders}
+                  lang={lang}
+                  couponError={couponError}
+                  onClearCouponError={() => setCouponError('')}
+                  onApplyCoupon={handleApplyCouponCode}
+                  onRemoveCoupon={() => {
+                    setAppliedCouponCode('');
+                    setCouponError('');
+                  }}
+                  onOpenAllModal={() => {
+                    setCouponError('');
+                    setCouponDraft('');
+                    setCouponModalOpen(true);
+                  }}
+                  context="cart"
+                />
 
                 {displayedCartEntries.length === 0 ? (
                   <div className="bg-white rounded-xl border border-slate-200 p-10 text-center">
@@ -7965,6 +8563,32 @@ export default function App() {
                 </div>
               )}
 
+              {/* Inline Customer Coupons & Offers Card at Checkout */}
+              <CouponsOffersCard
+                activeCoupons={activePromoCodes}
+                appliedCouponCode={appliedCouponCode}
+                appliedDiscountAmount={checkoutCouponDiscount}
+                cartEntries={normalizedCart}
+                subtotal={cartTotal}
+                categories={categories}
+                userId={activeCustomerUid || auth.currentUser?.uid || currentUser?.uid}
+                userOrders={orders}
+                lang={lang}
+                couponError={couponError}
+                onClearCouponError={() => setCouponError('')}
+                onApplyCoupon={handleApplyCouponCode}
+                onRemoveCoupon={() => {
+                  setAppliedCouponCode('');
+                  setCouponError('');
+                }}
+                onOpenAllModal={() => {
+                  setCouponError('');
+                  setCouponDraft('');
+                  setCouponModalOpen(true);
+                }}
+                context="checkout"
+              />
+
               {/* Authentic Flipkart "Price Details" Card */}
               {(() => {
                 const checkoutMrpTotal = normalizedCart.reduce(
@@ -8079,20 +8703,26 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center justify-between text-slate-700">
-                        <span className="flex items-center gap-1.5">
-                          <span>{t(lang, 'discount')}</span>
-                          {appliedCouponCode && checkoutCouponDiscount > 0 && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-[#2E7D32] text-[10px] font-bold">
-                              +{appliedCouponCode}
-                            </span>
-                          )}
-                        </span>
+                        <span>{t(lang, 'discount')}</span>
                         <span className="font-mono font-bold text-[#2E7D32] tabular-nums">
-                          {checkoutMrpDiscount + checkoutCouponDiscount > 0
-                            ? `−${formatINR(checkoutMrpDiscount + checkoutCouponDiscount)}`
-                            : formatINR(0)}
+                          {checkoutMrpDiscount > 0 ? `−${formatINR(checkoutMrpDiscount)}` : formatINR(0)}
                         </span>
                       </div>
+
+                      {appliedCouponCode && checkoutCouponDiscount > 0 && (
+                        <div className="flex items-center justify-between text-slate-700">
+                          <span className="flex items-center gap-1.5 flex-wrap">
+                            <i className="fa-solid fa-ticket text-[#2874F0] text-xs"></i>
+                            <span>{t(lang, 'couponApplied')}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[#2E7D32] font-mono text-[10px] font-extrabold">
+                              {appliedCouponCode}
+                            </span>
+                          </span>
+                          <span className="font-mono font-extrabold text-[#2E7D32] tabular-nums">
+                            −{formatINR(checkoutCouponDiscount)}
+                          </span>
+                        </div>
+                      )}
 
                       {checkoutSmartCoinsDiscount > 0 && (
                         <div className="flex items-center justify-between text-slate-700">
@@ -8192,7 +8822,7 @@ export default function App() {
                           checkoutPaymentBanner.type === 'success'
                             ? 'fa-circle-check text-[#2E7D32]'
                             : checkoutPaymentBanner.type === 'cancelled'
-                            ? 'fa-circle-info text-amber-600'
+                            ? 'fa-clock text-amber-600'
                             : 'fa-triangle-exclamation text-rose-600'
                         }`}
                       ></i>
@@ -8201,6 +8831,13 @@ export default function App() {
                         <p className="text-xs leading-relaxed opacity-90">
                           {checkoutPaymentBanner.message}
                         </p>
+                        {(checkoutPaymentBanner.orderNumber || checkoutPaymentBanner.orderNumericId) && (
+                          <p className="text-[11px] font-mono font-bold opacity-85 pt-0.5">
+                            Order:{' '}
+                            {checkoutPaymentBanner.orderNumber ||
+                              `#${checkoutPaymentBanner.orderNumericId}`}
+                          </p>
+                        )}
                         {checkoutPaymentBanner.paymentId && (
                           <p className="text-[11px] font-mono font-semibold opacity-80 pt-0.5">
                             Payment ID: {checkoutPaymentBanner.paymentId}
@@ -8220,26 +8857,68 @@ export default function App() {
                   {(checkoutPaymentBanner.type === 'failed' ||
                     checkoutPaymentBanner.type === 'cancelled') && (
                     <div className="flex flex-wrap items-center gap-2 pt-1 pl-6">
-                      <button
-                        type="button"
-                        disabled={isCheckoutProcessing}
-                        onClick={() => void handlePlaceOrder()}
-                        className="px-3.5 py-1.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
-                      >
-                        <i className="fa-solid fa-rotate-right text-[10px]"></i>
-                        <span>{lang === 'hi' ? 'पेमेंट फिर से प्रयास करें' : 'Retry Payment'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isCheckoutProcessing}
-                        onClick={() => {
-                          setPaymentMethod('Cash on Delivery');
-                          setCheckoutPaymentBanner(null);
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold transition"
-                      >
-                        {lang === 'hi' ? 'कैश ऑन डिलीवरी चुनें' : 'Switch to Cash on Delivery'}
-                      </button>
+                      {checkoutPaymentBanner.canRetry !== false && isOnlineGatewayReady && (
+                        <button
+                          type="button"
+                          disabled={isCheckoutProcessing}
+                          onClick={() => void handlePlaceOrder()}
+                          className="px-3.5 py-1.5 rounded-lg bg-[#2874F0] hover:bg-[#1e60d5] disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition shadow-xs"
+                        >
+                          <i className="fa-solid fa-rotate-right text-[10px] text-[#FFE500]"></i>
+                          <span>
+                            {checkoutPaymentBanner.type === 'cancelled'
+                              ? lang === 'hi'
+                                ? 'पेमेंट जारी रखें'
+                                : 'Resume Payment'
+                              : lang === 'hi'
+                              ? 'पेमेंट फिर से प्रयास करें'
+                              : 'Retry Payment'}
+                          </span>
+                        </button>
+                      )}
+                      {checkoutPaymentBanner.orderDocId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const matched =
+                              userOrders.find(
+                                (o) =>
+                                  o.docId === checkoutPaymentBanner.orderDocId ||
+                                  (checkoutPaymentBanner.orderNumericId &&
+                                    o.id === checkoutPaymentBanner.orderNumericId)
+                              ) ||
+                              orders.find(
+                                (o) =>
+                                  o.docId === checkoutPaymentBanner.orderDocId ||
+                                  (checkoutPaymentBanner.orderNumericId &&
+                                    o.id === checkoutPaymentBanner.orderNumericId)
+                              );
+                            if (matched) {
+                              openOrderDetail(matched);
+                            } else {
+                              setOrderTab('active');
+                              setPage('orders');
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#FFE500] hover:bg-[#f2d800] text-slate-950 text-xs font-extrabold transition"
+                        >
+                          View Order Status
+                        </button>
+                      )}
+                      {isCodAvailableForOrder && (
+                        <button
+                          type="button"
+                          disabled={isCheckoutProcessing}
+                          onClick={() => {
+                            setPaymentMethod('Cash on Delivery');
+                            setPendingRetryOrder(null);
+                            setCheckoutPaymentBanner(null);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold transition"
+                        >
+                          {lang === 'hi' ? 'कैश ऑन डिलीवरी चुनें' : 'Switch to Cash on Delivery'}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -8278,16 +8957,29 @@ export default function App() {
                   />
                 </div>
 
-                {/* Clean Enterprise Payment Options (Admin-controlled: UPI, Cards & NetBanking via Razorpay, COD) */}
+                {/* Clean Enterprise Payment Options (Admin & Backend Gateway-controlled: UPI, Cards & NetBanking via Razorpay, COD) */}
                 <fieldset className="space-y-2.5 pt-1">
                   <legend className="text-xs font-extrabold uppercase tracking-wider text-slate-600 mb-2">
                     {t(lang, 'paymentOptions')}
                   </legend>
 
+                  {razorpayGatewayStatus.checked && !razorpayGatewayStatus.configured && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2.5">
+                      <i className="fa-solid fa-shield-halved text-amber-600 mt-0.5 shrink-0"></i>
+                      <div className="space-y-0.5">
+                        <p className="font-extrabold">Online Razorpay Payment Temporarily Disabled</p>
+                        <p className="text-[11px] text-amber-900 leading-relaxed">
+                          {razorpayGatewayStatus.reason ||
+                            'Live online payments are disabled until Razorpay backend credentials are configured. You can place your order using Cash on Delivery below.'}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Option 1: UPI (GPay / PhonePe / Paytm via Razorpay) */}
                   <label
                     className={`p-4 rounded-xl border-2 flex items-center justify-between gap-3 transition ${
-                      !checkoutAdminSettings.upiEnabled
+                      !isUpiAvailableForOrder
                         ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
                         : paymentMethod === 'UPI'
                         ? 'border-[#2874F0] bg-blue-50/50 cursor-pointer'
@@ -8299,7 +8991,7 @@ export default function App() {
                         type="radio"
                         name="checkoutPaymentMethod"
                         value="UPI"
-                        disabled={!checkoutAdminSettings.upiEnabled}
+                        disabled={!isUpiAvailableForOrder}
                         checked={paymentMethod === 'UPI'}
                         onChange={() => setPaymentMethod('UPI')}
                         className="w-4 h-4 accent-[#2874F0] shrink-0"
@@ -8312,22 +9004,30 @@ export default function App() {
                           {t(lang, 'upiOptionTitle')}
                         </p>
                         <p className="text-xs text-slate-500">
-                          {checkoutAdminSettings.upiEnabled
-                            ? t(lang, 'upiOptionDesc')
-                            : 'Temporarily disabled by store admin'}
+                          {!checkoutAdminSettings.upiEnabled
+                            ? 'Temporarily disabled by store admin'
+                            : razorpayGatewayStatus.checking && !razorpayGatewayStatus.checked
+                            ? 'Checking secure Razorpay gateway status...'
+                            : !isOnlineGatewayReady
+                            ? 'Unavailable until Razorpay server credentials are configured'
+                            : t(lang, 'upiOptionDesc')}
                         </p>
                       </div>
                     </div>
                     <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-[#2E7D32] text-[10px] font-extrabold shrink-0">
                       <i className="fa-solid fa-shield-halved text-[9px]"></i>
-                      {checkoutAdminSettings.upiEnabled ? 'Razorpay' : 'Disabled'}
+                      {isUpiAvailableForOrder
+                        ? razorpayGatewayStatus.mode === 'test'
+                          ? 'Razorpay Test'
+                          : 'Razorpay'
+                        : 'Unavailable'}
                     </span>
                   </label>
 
                   {/* Option 2: Credit / Debit Cards & NetBanking via Razorpay */}
                   <label
                     className={`p-4 rounded-xl border-2 flex items-center justify-between gap-3 transition ${
-                      !checkoutAdminSettings.cardNetbankingEnabled
+                      !isCardNetbankingAvailableForOrder
                         ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
                         : paymentMethod === 'Card / NetBanking'
                         ? 'border-[#2874F0] bg-blue-50/50 cursor-pointer'
@@ -8339,7 +9039,7 @@ export default function App() {
                         type="radio"
                         name="checkoutPaymentMethod"
                         value="Card / NetBanking"
-                        disabled={!checkoutAdminSettings.cardNetbankingEnabled}
+                        disabled={!isCardNetbankingAvailableForOrder}
                         checked={paymentMethod === 'Card / NetBanking'}
                         onChange={() => setPaymentMethod('Card / NetBanking')}
                         className="w-4 h-4 accent-[#2874F0] shrink-0"
@@ -8352,15 +9052,19 @@ export default function App() {
                           {t(lang, 'cardNetbankingTitle')}
                         </p>
                         <p className="text-xs text-slate-500">
-                          {checkoutAdminSettings.cardNetbankingEnabled
-                            ? t(lang, 'cardNetbankingDesc')
-                            : 'Temporarily disabled by store admin'}
+                          {!checkoutAdminSettings.cardNetbankingEnabled
+                            ? 'Temporarily disabled by store admin'
+                            : razorpayGatewayStatus.checking && !razorpayGatewayStatus.checked
+                            ? 'Checking secure Razorpay gateway status...'
+                            : !isOnlineGatewayReady
+                            ? 'Unavailable until Razorpay server credentials are configured'
+                            : t(lang, 'cardNetbankingDesc')}
                         </p>
                       </div>
                     </div>
                     <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-[#2874F0] text-[10px] font-extrabold shrink-0">
                       <i className="fa-solid fa-lock text-[9px]"></i>
-                      {checkoutAdminSettings.cardNetbankingEnabled ? t(lang, 'verified') : 'Disabled'}
+                      {isCardNetbankingAvailableForOrder ? t(lang, 'verified') : 'Unavailable'}
                     </span>
                   </label>
 
@@ -8456,7 +9160,10 @@ export default function App() {
                     cartStockIssues.length > 0 ||
                     checkoutExceedsMaxItems ||
                     checkoutBelowMinOrder ||
-                    checkoutExceedsMaxOrder
+                    checkoutExceedsMaxOrder ||
+                    (paymentMethod === 'UPI' && !isUpiAvailableForOrder) ||
+                    (paymentMethod === 'Card / NetBanking' && !isCardNetbankingAvailableForOrder) ||
+                    (paymentMethod === 'Cash on Delivery' && !isCodAvailableForOrder)
                   }
                   className="w-full h-12 rounded-lg bg-[#FB641B] text-white text-sm font-bold hover:bg-[#e85a12] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition flex items-center justify-center gap-2 shadow-sm"
                 >
@@ -8547,10 +9254,10 @@ export default function App() {
             </main>
           )}
 
-          {/* AUTHENTIC FLIPKART-STYLE ORDER CONFIRMED SCREEN */}
-          {page === 'order_confirmed' && confirmedOrder && (
+          {/* AUTHENTIC FLIPKART-STYLE ORDER CONFIRMED SCREEN (REAL-TIME PAYMENT STATUS) */}
+          {page === 'order_confirmed' && liveConfirmedOrder && (
             <OrderConfirmedView
-              order={confirmedOrder}
+              order={liveConfirmedOrder}
               onTrackOrder={(ord) => openOrderDetail(ord)}
               onContinueShopping={() => {
                 setFilterCatId(0);
@@ -8559,6 +9266,8 @@ export default function App() {
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
               onPrintInvoice={(ord) => setInvoiceModalOrder(ord)}
+              onRetryPayment={handleRetryExistingOrder}
+              isRetryingPayment={isRetryingExistingOrder}
             />
           )}
 
@@ -8568,6 +9277,8 @@ export default function App() {
               order={selectedOrder}
               currentUser={currentUser}
               products={products}
+              categories={categories}
+              returnRequests={customerReturnRequests}
               allReviews={allReviews}
               onBack={() => {
                 setPage('orders');
@@ -8580,6 +9291,9 @@ export default function App() {
               onBuyAgain={handleBuyAgain}
               onOpenReview={(target) => setReviewModalTarget(target)}
               onNeedHelp={(ord) => openHelpCenter(ord.id)}
+              onRetryPayment={handleRetryExistingOrder}
+              isRetryingPayment={isRetryingExistingOrder}
+              onRaiseDispute={handleRaiseReturnDispute}
             />
           )}
 
@@ -10363,8 +11077,8 @@ export default function App() {
                     setCouponDraft(e.target.value.toUpperCase());
                     if (couponError) setCouponError('');
                   }}
-                  placeholder={lang === 'hi' ? 'कूपन कोड दर्ज करें (जैसे SMART50)' : 'Enter coupon code (e.g. SMART50)'}
-                  className="flex-1 h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-semibold uppercase focus:bg-white focus:border-[#2874F0] focus:outline-none"
+                  placeholder={lang === 'hi' ? 'कूपन कोड दर्ज करें' : 'Enter coupon code'}
+                  className="flex-1 h-11 px-3.5 rounded-lg bg-slate-50 border border-slate-300 text-sm font-semibold uppercase placeholder:normal-case focus:bg-white focus:border-[#2874F0] focus:outline-none"
                 />
                 <button
                   type="submit"
@@ -10375,18 +11089,27 @@ export default function App() {
               </form>
 
               {couponError && (
-                <p className="text-xs font-semibold text-rose-600">{couponError}</p>
+                <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 flex items-start gap-2">
+                  <i className="fa-solid fa-circle-exclamation text-rose-500 mt-0.5 shrink-0"></i>
+                  <span>{couponError}</span>
+                </div>
               )}
 
               <div className="space-y-2.5 max-h-72 overflow-y-auto">
                 {activePromoCodes.length === 0 ? (
                   <p className="text-xs text-slate-500 text-center py-4">
-                    {lang === 'hi' ? 'अभी कोई सक्रिय प्रोमो कोड उपलब्ध नहीं है।' : 'No active promo codes available right now.'}
+                    {lang === 'hi' ? 'अभी कोई सक्रिय कूपन कोड उपलब्ध नहीं है।' : 'No active coupons available right now.'}
                   </p>
                 ) : (
                   activePromoCodes.map((c) => {
-                    const currentSubtotal = Math.max(displayedCartSubtotal, cartTotal);
-                    const checkEntries = normalizedCart.length > 0 ? normalizedCart : displayedCartEntries;
+                    const currentSubtotal =
+                      page === 'cart' ? displayedCartSubtotal : Math.max(cartTotal, displayedCartSubtotal);
+                    const checkEntries =
+                      page === 'cart' && displayedCartEntries.length > 0
+                        ? displayedCartEntries
+                        : normalizedCart.length > 0
+                        ? normalizedCart
+                        : displayedCartEntries;
                     const promoEval = evaluatePromoForCart({
                       promo: c,
                       cartEntries: checkEntries,
@@ -10401,14 +11124,7 @@ export default function App() {
                     const catNames = (c.categoryIds || [])
                       .map((id) => categories.find((cat) => cat.id === id)?.name)
                       .filter((n): n is string => Boolean(n));
-                    const promoTitle =
-                      c.discountType === 'percent'
-                        ? lang === 'hi'
-                          ? `${c.discountValue}% छूट${c.maxDiscount ? ` (${formatINR(c.maxDiscount)} तक)` : ''}`
-                          : `${c.discountValue}% Off${c.maxDiscount ? ` (up to ${formatINR(c.maxDiscount)})` : ''}`
-                        : lang === 'hi'
-                        ? `सीधे ${formatINR(c.discountValue)} की छूट`
-                        : `Flat ${formatINR(c.discountValue)} Off`;
+                    const promoTitle = formatCouponDiscountBadge(c, lang);
                     return (
                       <div
                         key={c.docId || c.code}
@@ -10418,18 +11134,27 @@ export default function App() {
                       >
                         <div className="min-w-0 space-y-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono text-xs font-extrabold text-[#2874F0] tracking-wide">
+                            <span className="px-2 py-0.5 rounded-md border border-dashed border-[#2874F0] bg-[#FFE500]/35 font-mono text-xs font-extrabold text-[#1a4fb8] tracking-wide">
                               {c.code}
                             </span>
                             <span className="text-xs font-bold text-slate-900">{promoTitle}</span>
                           </div>
-                          <p className="text-[11px] text-slate-500">
-                            {c.description ||
-                              (lang === 'hi'
-                                ? `${formatINR(c.minOrderValue)} और उससे अधिक के ऑर्डर पर मान्य`
-                                : `Valid on orders of ${formatINR(c.minOrderValue)} & above`)}
-                          </p>
-                          <div className="flex flex-wrap items-center gap-1 text-[10px] font-bold">
+                          {c.description && (
+                            <p className="text-[11px] text-slate-500">{c.description}</p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                              {c.minOrderValue > 0
+                                ? lang === 'hi'
+                                  ? `न्यूनतम ऑर्डर: ${formatINR(c.minOrderValue)}`
+                                  : `Min order: ${formatINR(c.minOrderValue)}`
+                                : lang === 'hi'
+                                ? 'कोई न्यूनतम ऑर्डर नहीं'
+                                : 'No min order'}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                              {formatCouponExpiryLabel(c.expiresAt, lang)}
+                            </span>
                             {catNames.length > 0 && (
                               <span className="px-1.5 py-0.5 rounded bg-blue-50 text-[#2874F0]">
                                 {catNames.join(', ')}
@@ -10440,22 +11165,26 @@ export default function App() {
                                 Limit {c.maxUsesPerUser}/user
                               </span>
                             )}
-                            {c.expiresAt && (
-                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                                Exp: {c.expiresAt.slice(0, 10)}
-                              </span>
-                            )}
                           </div>
-                          {!eligible && promoEval.reason && (
+                          {eligible ? (
+                            <p className="text-[10px] font-extrabold text-[#2E7D32]">
+                              {lang === 'hi'
+                                ? `इस ऑर्डर पर ${formatINR(promoEval.discount)} बचाएं`
+                                : `Save ${formatINR(promoEval.discount)} on this order`}
+                            </p>
+                          ) : promoEval.reason ? (
                             <p className="text-[10px] font-semibold text-rose-600">
                               {promoEval.reason}
                             </p>
-                          )}
+                          ) : null}
                         </div>
                         {isApplied ? (
                           <button
                             type="button"
-                            onClick={() => setAppliedCouponCode('')}
+                            onClick={() => {
+                              setAppliedCouponCode('');
+                              setCouponError('');
+                            }}
                             className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-600 text-xs font-bold shrink-0"
                           >
                             {t(lang, 'remove')}
@@ -10465,7 +11194,7 @@ export default function App() {
                             type="button"
                             disabled={!eligible}
                             onClick={() => handleApplyCouponCode(c.code, currentSubtotal)}
-                            className="px-3.5 py-1.5 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+                            className="px-3.5 py-1.5 rounded-lg bg-[#FFE500] text-slate-900 border border-amber-300/80 text-xs font-extrabold hover:bg-[#f5dc00] disabled:bg-slate-200 disabled:text-slate-500 disabled:border-transparent disabled:cursor-not-allowed shrink-0"
                           >
                             {t(lang, 'apply')}
                           </button>
@@ -10664,9 +11393,12 @@ export default function App() {
         onConfirmCancel={handleConfirmCancelOrder}
       />
 
-      {/* 7-Day Return / Replace Request Modal with Live Camera Photo Proof */}
+      {/* Policy-Engine Return / Replace Request Modal with Evidence Photos & COD Refund Payout */}
       <ReturnRequestModal
         order={returnModalOrder}
+        products={products}
+        categories={categories}
+        existingReturnRequests={customerReturnRequests}
         onClose={() => setReturnModalOrder(null)}
         onSubmitReturn={handleSubmitReturnRequest}
       />

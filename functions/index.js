@@ -34,6 +34,7 @@ const crypto = require('crypto');
 const admin = require('firebase-admin');
 const Razorpay = require('razorpay');
 const { onCall, onRequest, HttpsError } = require('firebase-functions/v2/https');
+const { onDocumentUpdated } = require('firebase-functions/v2/firestore');
 const { defineSecret } = require('firebase-functions/params');
 
 if (!admin.apps.length) {
@@ -292,6 +293,23 @@ async function finalizeOrderPaidAtomically({
       }
     }
 
+    const couponRefsToIncrement = [];
+    if (
+      orderData.couponCode &&
+      Number(orderData.couponDiscount || 0) > 0 &&
+      (!orderData.couponUsageRecorded || orderData.couponUsageRestored === true) &&
+      orderData.userId
+    ) {
+      const safeCode = sanitizeId(String(orderData.couponCode).toUpperCase(), 32);
+      if (safeCode) {
+        const canonicalRef = db.collection('coupons').doc(safeCode);
+        const legacyRef = db.collection('promo_codes').doc(safeCode);
+        const [canonicalSnap, legacySnap] = await Promise.all([tx.get(canonicalRef), tx.get(legacyRef)]);
+        if (canonicalSnap.exists) couponRefsToIncrement.push(canonicalRef);
+        if (legacySnap.exists) couponRefsToIncrement.push(legacyRef);
+      }
+    }
+
     // 1. Deduct stock atomically once
     for (const entry of productReads) {
       const currentStock = Math.max(0, Math.floor(Number(entry.data.stock || 0)));
@@ -342,6 +360,7 @@ async function finalizeOrderPaidAtomically({
       razorpay_payment_id: razorpayPaymentId,
       razorpay_order_id: razorpayOrderId,
       paymentVerifiedAt: nowIso,
+      paymentErrorDescription: admin.firestore.FieldValue.delete(),
       stockDeducted: true,
       coinsDeducted: coinsToSpend > 0 ? true : Boolean(orderData.coinsDeducted),
       updatedAt: nowIso,
@@ -431,23 +450,32 @@ async function finalizeOrderPaidAtomically({
       );
     }
 
-    // 7. Track coupon usage & product orderCount once
-    if (orderData.couponCode && Number(orderData.couponDiscount || 0) > 0 && !orderData.couponUsageRecorded && orderData.userId) {
-      const safeCode = sanitizeId(String(orderData.couponCode).toUpperCase(), 32);
-      if (safeCode) {
-        const promoRef = db.collection('promo_codes').doc(safeCode);
-        const safeUidKey = String(orderData.userId).replace(/[^a-zA-Z0-9_-]/g, '_');
-        tx.set(
-          promoRef,
-          {
-            usedCount: admin.firestore.FieldValue.increment(1),
-            [`usageByUser.${safeUidKey}`]: admin.firestore.FieldValue.increment(1),
-            updatedAt: nowIso,
-          },
-          { merge: true }
-        );
-        tx.update(orderRef, { couponUsageRecorded: true });
+    // 7. Track coupon usage & product orderCount once across `coupons` and legacy `promo_codes`
+    if (couponRefsToIncrement.length > 0 && orderData.userId) {
+      const safeUidKey = String(orderData.userId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      for (const cRef of couponRefsToIncrement) {
+        tx.update(cRef, {
+          usedCount: admin.firestore.FieldValue.increment(1),
+          [`usageByUser.${safeUidKey}`]: admin.firestore.FieldValue.increment(1),
+          updatedAt: nowIso,
+        });
       }
+      writeCouponAuditLogTx(tx, {
+        couponCode: String(orderData.couponCode || '').toUpperCase(),
+        eventType: 'REDEEMED',
+        actorId: String(orderData.userId || ''),
+        actorEmail: String(orderData.email || orderData.customerEmail || ''),
+        actorRole: 'customer',
+        orderId: orderData.id || null,
+        orderDocId: orderRef.id,
+        orderNumber: orderData.orderNumber || null,
+        discountAmount: Number(orderData.couponDiscount || 0),
+        orderSubtotal: Number(orderData.subtotal || 0),
+        orderTotal: orderTotalInr,
+        summary: `Coupon ${String(orderData.couponCode || '').toUpperCase()} redeemed on paid Order #${orderData.id || orderRef.id} (discount ₹${Number(orderData.couponDiscount || 0)}).`,
+        createdAt: nowIso,
+      });
+      tx.update(orderRef, { couponUsageRecorded: true, couponUsageRestored: false });
     }
 
     for (const entry of productReads) {
@@ -667,9 +695,10 @@ exports.createRazorpayOrder = onCall(
       subtotal >= deliveryCfg.freeDeliveryThreshold ? 0 : Math.round(deliveryCfg.deliveryCharge);
     const platformFee = Math.round(deliveryCfg.platformFee);
 
-    // Server-side promo code validation from Firestore `promo_codes`
+    // Server-side promo code validation from Firestore `coupons` (fallback `promo_codes`)
     let couponCode = '';
     let couponDiscount = 0;
+    let couponCombinable = true;
     const requestedCoupon = String(data.couponCode || '')
       .trim()
       .toUpperCase()
@@ -677,30 +706,29 @@ exports.createRazorpayOrder = onCall(
       .slice(0, 32);
 
     if (requestedCoupon) {
-      const promoSnap = await db.collection('promo_codes').doc(requestedCoupon).get();
-      if (promoSnap.exists) {
-        const promo = promoSnap.data() || {};
-        const minOrder = Math.max(0, Number(promo.minOrderValue || 0));
-        if (promo.active === true && subtotal >= minOrder) {
-          couponCode = requestedCoupon;
-          if (promo.discountType === 'percent') {
-            const rawPct = Math.round((subtotal * Number(promo.discountValue || 0)) / 100);
-            const maxCap = Number(promo.maxDiscount || 0);
-            couponDiscount = maxCap > 0 ? Math.min(rawPct, maxCap) : rawPct;
-          } else {
-            couponDiscount = Math.round(Number(promo.discountValue || 0));
-          }
-          couponDiscount = Math.max(0, Math.min(couponDiscount, subtotal));
-        }
+      const evalRes = await evaluateCouponOnServer({
+        couponCode: requestedCoupon,
+        verifiedItems,
+        subtotal,
+        uid,
+      });
+      if (evalRes.valid && evalRes.discount > 0) {
+        couponCode = evalRes.code;
+        couponDiscount = evalRes.discount;
+        couponCombinable = evalRes.combinable !== false;
       }
     }
 
     // Server-side Smart Coins redemption validation from Firestore `users/{uid}`
-    const requestedCoins = Math.max(0, Math.floor(Number(data.smartCoinsUsed || 0)));
+    const requestedCoins = couponCombinable
+      ? Math.max(0, Math.floor(Number(data.smartCoinsUsed || 0)))
+      : 0;
     const availableCoins = Math.max(0, Math.floor(Number(userData.smartCoinsBalance || 0)));
     const payableBeforeCoins = Math.max(0, subtotal - couponDiscount + deliveryFee + platformFee);
     // Keep at least ₹1 payable for online Razorpay checkout
-    const maxRedeemableCoins = Math.max(0, Math.min(availableCoins, Math.floor(payableBeforeCoins - 1)));
+    const maxRedeemableCoins = couponCombinable
+      ? Math.max(0, Math.min(availableCoins, Math.floor(payableBeforeCoins - 1)))
+      : 0;
     const smartCoinsUsed = Math.min(requestedCoins, maxRedeemableCoins);
     const smartCoinsDiscount = smartCoinsUsed; // 1 Smart Coin = ₹1
 
@@ -1104,6 +1132,16 @@ exports.razorpayWebhook = onRequest(
             { merge: true }
           );
         });
+
+        // Automatically restore coupon usage count and log to `couponAuditLogs` when payment fails
+        if (orderRef) {
+          await restoreCouponUsageAtomically({
+            orderRef,
+            reason: `Payment failed (${errorCode}: ${errorDescription})`,
+            actor: 'razorpay_webhook',
+            actorRole: 'system',
+          }).catch(() => {});
+        }
       }
 
       await eventRef.set(
@@ -1151,43 +1189,294 @@ exports.processRazorpayRefund = onCall(
     }
 
     const paymentId = String(request.data?.razorpay_payment_id || '').trim();
-    const amountInRupees = request.data?.amount ? Number(request.data.amount) : undefined;
+    const amountInRupeesRaw = request.data?.amount;
+    const amountInRupees =
+      amountInRupeesRaw !== undefined && amountInRupeesRaw !== null && amountInRupeesRaw !== ''
+        ? Math.round(Number(amountInRupeesRaw) * 100) / 100
+        : undefined;
     const notes = String(request.data?.reason || 'Smart Basket customer refund').slice(0, 200);
+    const returnRequestId = String(request.data?.returnRequestId || '').trim();
+    const requestedOrderDocId = String(request.data?.orderDocId || '').trim();
+    const allowAdminOverride = request.data?.allowAdminOverride === true;
+    const overrideReason = String(request.data?.overrideReason || '').trim().slice(0, 300);
+    const rawIdempotencyKey = String(
+      request.data?.idempotencyKey ||
+        (returnRequestId ? `refund_${returnRequestId}` : `refund_${paymentId}_${Math.round((amountInRupees || 0) * 100)}`)
+    ).trim();
+    const lockId = rawIdempotencyKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
 
     if (!/^pay_[a-zA-Z0-9]+$/.test(paymentId)) {
       throw new HttpsError('invalid-argument', 'Valid Razorpay payment ID is required.');
     }
-
-    const { client: razorpay } = getRazorpayClient();
-    const refundPayload = {
-      notes: { reason: notes, processedBy: callerEmail || request.auth.uid },
-    };
-    if (amountInRupees && Number.isFinite(amountInRupees) && amountInRupees > 0) {
-      refundPayload.amount = Math.round(amountInRupees * 100);
+    if (amountInRupees !== undefined && (!Number.isFinite(amountInRupees) || amountInRupees <= 0)) {
+      throw new HttpsError('invalid-argument', 'Refund amount must be greater than zero.');
+    }
+    if (!lockId || lockId.length < 4) {
+      throw new HttpsError('invalid-argument', 'A valid refund idempotency key is required.');
     }
 
-    const refund = await razorpay.payments.refund(paymentId, refundPayload);
+    const actorLabel = callerEmail || request.auth.uid;
     const nowIso = new Date().toISOString();
+    const lockRef = db.collection('refund_locks').doc(lockId);
+    const retRef = returnRequestId ? db.collection('return_requests').doc(returnRequestId) : null;
 
-    await db
-      .collection('payments')
-      .doc(paymentId)
-      .set(
+    let resolvedOrderDocId = requestedOrderDocId;
+    let resolvedOrderId = 0;
+    let previousReturnStatus = 'Picked Up & Verified';
+    let orderTotalAmount = 0;
+    let alreadyRefundedAmount = 0;
+    let effectiveRefundAmount = amountInRupees;
+
+    // 1. Atomic Transaction: enforce strict idempotency lock, verification guardrail, and partial refund cap
+    await db.runTransaction(async (tx) => {
+      const lockSnap = await tx.get(lockRef);
+      if (lockSnap.exists) {
+        const lockData = lockSnap.data() || {};
+        if (lockData.status === 'COMPLETED') {
+          throw new HttpsError(
+            'already-exists',
+            `Duplicate refund blocked: Refund ${lockData.refundId || lockId} was already completed for this request.`
+          );
+        }
+        const createdMs = lockData.createdAt ? new Date(lockData.createdAt).getTime() : 0;
+        if (lockData.status === 'PROCESSING' && Date.now() - createdMs < 120000) {
+          throw new HttpsError(
+            'already-exists',
+            'A refund transaction is already in progress for this request. Please wait and check status.'
+          );
+        }
+      }
+
+      if (retRef) {
+        const retSnap = await tx.get(retRef);
+        if (!retSnap.exists) {
+          throw new HttpsError('not-found', `Return request ${returnRequestId} was not found.`);
+        }
+        const retData = retSnap.data() || {};
+        previousReturnStatus = String(retData.status || 'Requested');
+        resolvedOrderId = Number(retData.orderId || 0);
+        if (!resolvedOrderDocId && typeof retData.orderDocId === 'string') {
+          resolvedOrderDocId = retData.orderDocId;
+        }
+        if (
+          retData.status === 'Completed' ||
+          retData.refundCompletedAt ||
+          retData.refundGatewayId
+        ) {
+          throw new HttpsError(
+            'already-exists',
+            `Duplicate refund blocked: Return request ${returnRequestId} already has a completed refund.`
+          );
+        }
+
+        const isVerified =
+          retData.status === 'Picked Up & Verified' ||
+          retData.status === 'Refund Initiated' ||
+          Boolean(retData.pickedUpAt) ||
+          Boolean(retData.hubHandoverAt) ||
+          retData.qcStatus === 'passed';
+
+        if (!isVerified) {
+          if (!allowAdminOverride || overrideReason.length < 5) {
+            throw new HttpsError(
+              'failed-precondition',
+              'Refund blocked: item must be Picked Up & Verified before issuing a refund (or provide an explicit Admin override reason).'
+            );
+          }
+        }
+
+        const maxReturnAmount = Math.round(Number(retData.totalAmount || 0) * 100) / 100;
+        if (effectiveRefundAmount === undefined && maxReturnAmount > 0) {
+          effectiveRefundAmount = maxReturnAmount;
+        }
+        if (
+          effectiveRefundAmount !== undefined &&
+          maxReturnAmount > 0 &&
+          effectiveRefundAmount > maxReturnAmount + 0.01
+        ) {
+          throw new HttpsError(
+            'invalid-argument',
+            `Refund amount (₹${effectiveRefundAmount}) cannot exceed return request total (₹${maxReturnAmount}).`
+          );
+        }
+      }
+
+      if (resolvedOrderDocId) {
+        const orderRef = db.collection('orders').doc(resolvedOrderDocId);
+        const orderSnap = await tx.get(orderRef);
+        if (orderSnap.exists) {
+          const orderData = orderSnap.data() || {};
+          if (!resolvedOrderId) resolvedOrderId = Number(orderData.id || 0);
+          orderTotalAmount = Math.round(Number(orderData.total || 0) * 100) / 100;
+          alreadyRefundedAmount = Math.round(Number(orderData.refundedAmount || 0) * 100) / 100;
+          if (
+            effectiveRefundAmount !== undefined &&
+            orderTotalAmount > 0 &&
+            alreadyRefundedAmount + effectiveRefundAmount > orderTotalAmount + 0.01
+          ) {
+            throw new HttpsError(
+              'failed-precondition',
+              `Partial/full refund exceeds remaining refundable balance (Order total ₹${orderTotalAmount}, already refunded ₹${alreadyRefundedAmount}).`
+            );
+          }
+        }
+      }
+
+      tx.set(lockRef, {
+        id: lockId,
+        returnRequestId: returnRequestId || null,
+        orderDocId: resolvedOrderDocId || null,
+        orderId: resolvedOrderId || null,
+        razorpayPaymentId: paymentId,
+        amountInr: effectiveRefundAmount || null,
+        status: 'PROCESSING',
+        allowAdminOverride,
+        overrideReason: allowAdminOverride ? overrideReason : null,
+        createdBy: actorLabel,
+        createdAt: nowIso,
+      });
+    });
+
+    // 2. Call real Razorpay Refunds API (NEVER mark completed before gateway confirmation)
+    let refund;
+    try {
+      const { client: razorpay } = getRazorpayClient();
+      const refundPayload = {
+        notes: {
+          reason: notes,
+          processedBy: actorLabel,
+          returnRequestId: returnRequestId || 'direct',
+          idempotencyKey: lockId,
+        },
+      };
+      if (effectiveRefundAmount && Number.isFinite(effectiveRefundAmount) && effectiveRefundAmount > 0) {
+        refundPayload.amount = Math.round(effectiveRefundAmount * 100);
+      }
+      refund = await razorpay.payments.refund(paymentId, refundPayload);
+    } catch (gatewayErr) {
+      // Release PROCESSING lock so admin can safely retry after fixing gateway/credentials
+      await lockRef.delete().catch(() => {});
+      const errMsg =
+        gatewayErr?.error?.description ||
+        gatewayErr?.message ||
+        'Razorpay refund gateway call failed. Refund was NOT marked completed.';
+      throw new HttpsError('failed-precondition', `Razorpay gateway error: ${errMsg}`);
+    }
+
+    if (!refund || !refund.id) {
+      await lockRef.delete().catch(() => {});
+      throw new HttpsError(
+        'internal',
+        'Razorpay did not return a refund confirmation ID. Refund was NOT marked completed.'
+      );
+    }
+
+    const completedIso = new Date().toISOString();
+    const confirmedAmountInr =
+      refund.amount && Number.isFinite(Number(refund.amount))
+        ? Math.round(Number(refund.amount)) / 100
+        : effectiveRefundAmount || 0;
+    const nextRefundedTotal = Math.round((alreadyRefundedAmount + confirmedAmountInr) * 100) / 100;
+    const isFullOrderRefund = orderTotalAmount <= 0 || nextRefundedTotal >= orderTotalAmount - 0.5;
+
+    // 3. Persist immutable lock completion, payment ledger, return request, order, and audit log
+    const batch = db.batch();
+
+    batch.set(
+      lockRef,
+      {
+        status: 'COMPLETED',
+        refundId: refund.id,
+        gatewayStatus: refund.status || 'processed',
+        confirmedAmountInr,
+        completedAt: completedIso,
+      },
+      { merge: true }
+    );
+
+    batch.set(
+      db.collection('payments').doc(paymentId),
+      {
+        status: isFullOrderRefund ? 'REFUNDED' : 'PARTIALLY_REFUNDED',
+        refundStatus: isFullOrderRefund ? 'refunded' : 'partial',
+        razorpayRefundId: refund.id,
+        refundedAmount: nextRefundedTotal,
+        refundedAt: completedIso,
+        updatedAt: completedIso,
+      },
+      { merge: true }
+    );
+
+    if (retRef) {
+      const auditId = `AUD-${returnRequestId}-${Date.now().toString(36).toUpperCase()}`;
+      const auditNote = `Razorpay refund ${refund.id} confirmed for ₹${confirmedAmountInr.toFixed(2)}${
+        allowAdminOverride ? ` (Admin Override: ${overrideReason})` : ''
+      }. ${notes}`;
+      const auditEntry = {
+        id: auditId,
+        returnRequestId,
+        orderId: resolvedOrderId,
+        actor: actorLabel,
+        actorRole: 'admin',
+        action: 'REFUND_COMPLETED_ONLINE',
+        oldStatus: previousReturnStatus,
+        newStatus: 'Completed',
+        timestamp: completedIso,
+        notes: auditNote,
+      };
+
+      batch.set(
+        retRef,
         {
-          status: 'REFUNDED',
-          refundStatus: 'refunded',
-          razorpayRefundId: refund.id,
-          refundedAt: nowIso,
-          updatedAt: nowIso,
+          status: 'Completed',
+          refundGatewayId: refund.id,
+          refundMethodUsed: 'Original Payment Method (Razorpay)',
+          refundIdempotencyKey: lockId,
+          refundPayoutReference: refund.id,
+          refundNetAmount: confirmedAmountInr,
+          refundAdminOverride: allowAdminOverride,
+          ...(allowAdminOverride ? { refundAdminOverrideReason: overrideReason } : {}),
+          refundInitiatedAt: nowIso,
+          refundCompletedAt: completedIso,
+          updatedAt: completedIso,
+          timeline: admin.firestore.FieldValue.arrayUnion({
+            status: 'Completed',
+            timestamp: completedIso,
+            actor: actorLabel,
+            actorRole: 'admin',
+            note: auditNote,
+          }),
+          auditLog: admin.firestore.FieldValue.arrayUnion(auditEntry),
         },
         { merge: true }
       );
 
+      batch.set(db.collection('return_audit_logs').doc(auditId), auditEntry);
+    }
+
+    if (resolvedOrderDocId) {
+      const orderUpdate = {
+        refundedAmount: nextRefundedTotal,
+        refundStatus: isFullOrderRefund ? 'refunded' : 'partial',
+        razorpayRefundId: refund.id,
+        updatedAt: completedIso,
+      };
+      if (isFullOrderRefund) {
+        orderUpdate.paymentStatus = 'REFUNDED';
+        orderUpdate.status = 'Refunded';
+      }
+      batch.set(db.collection('orders').doc(resolvedOrderDocId), orderUpdate, { merge: true });
+    }
+
+    await batch.commit();
+
     return {
       success: true,
+      idempotentReplay: false,
       refundId: refund.id,
-      status: refund.status,
-      refundedAt: nowIso,
+      status: refund.status || 'processed',
+      amountInr: confirmedAmountInr,
+      refundedAt: completedIso,
     };
   }
 );
@@ -1291,77 +1580,240 @@ async function loadCheckoutAdminConfig() {
   };
 }
 
-async function evaluateCouponOnServer({ couponCode, verifiedItems, subtotal, uid }) {
-  const cleanCode = String(couponCode || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9_-]/g, '')
-    .slice(0, 32);
-  if (!cleanCode) {
-    return { valid: false, code: '', discount: 0, eligibleSubtotal: subtotal, message: 'No coupon provided.' };
-  }
-
-  const promoSnap = await db.collection('promo_codes').doc(cleanCode).get();
-  if (!promoSnap.exists) {
-    return { valid: false, code: cleanCode, discount: 0, eligibleSubtotal: 0, message: `Promo code ${cleanCode} does not exist.` };
-  }
-  const promo = promoSnap.data() || {};
-  if (promo.active !== true) {
-    return { valid: false, code: cleanCode, discount: 0, eligibleSubtotal: 0, message: `Promo code ${cleanCode} is inactive.` };
-  }
-
-  if (typeof promo.expiresAt === 'string' && promo.expiresAt.trim()) {
-    const rawExp = promo.expiresAt.trim();
-    const expDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExp) ? new Date(`${rawExp}T23:59:59.999Z`) : new Date(rawExp);
-    if (!Number.isNaN(expDate.getTime()) && expDate.getTime() < Date.now()) {
-      return { valid: false, code: cleanCode, discount: 0, eligibleSubtotal: 0, message: `Promo code ${cleanCode} has expired.` };
+function parseFirestoreDateField(rawVal) {
+  if (!rawVal) return '';
+  if (typeof rawVal === 'object' && typeof rawVal.toDate === 'function') {
+    const dt = rawVal.toDate();
+    if (dt instanceof Date && !Number.isNaN(dt.getTime())) {
+      return dt.toISOString();
     }
+    return '';
   }
+  if (typeof rawVal === 'string' && rawVal.trim()) {
+    return rawVal.trim();
+  }
+  return '';
+}
 
-  const maxTotal = Math.max(0, Math.floor(Number(promo.maxTotalUses || 0)));
-  const currentTotalUses = Math.max(0, Math.floor(Number(promo.usedCount || 0)));
-  if (maxTotal > 0 && currentTotalUses >= maxTotal) {
+function normalizeServerCouponDoc(raw, fallbackCode) {
+  const data = raw || {};
+  const rawType = String(
+    data.discountTypeCanonical || data.discountType || data.type || 'FIXED'
+  )
+    .trim()
+    .toLowerCase();
+  const discountType =
+    rawType === 'percent' || rawType === 'percentage' ? 'percent' : 'flat';
+  const rawActive =
+    typeof data.active === 'boolean'
+      ? data.active
+      : typeof data.isActive === 'boolean'
+      ? data.isActive
+      : false;
+  const startsAt = parseFirestoreDateField(data.startsAt ?? data.startDate ?? data.validFrom);
+  const expiresAt = parseFirestoreDateField(data.expiresAt ?? data.expiryDate ?? data.validUntil);
+  const discountValue = Math.max(
+    0,
+    Number(data.discountValue ?? data.value ?? data.amount ?? 0)
+  );
+  const minOrderValue = Math.max(
+    0,
+    Number(data.minOrderValue ?? data.minOrderAmount ?? data.minOrder ?? 0)
+  );
+  const maxDiscount = Math.max(
+    0,
+    Number(data.maxDiscount ?? data.maxDiscountAmount ?? 0)
+  );
+  const maxTotalUses = Math.max(
+    0,
+    Math.floor(Number(data.maxTotalUses ?? data.usageLimit ?? 0))
+  );
+  const maxUsesPerUser = Math.max(
+    0,
+    Math.floor(Number(data.maxUsesPerUser ?? data.perUserLimit ?? 0))
+  );
+  const combinable =
+    typeof data.combinable === 'boolean'
+      ? data.combinable
+      : typeof data.stackable === 'boolean'
+      ? data.stackable
+      : true;
+  return {
+    code: String(data.code || fallbackCode || '').trim().toUpperCase(),
+    discountType,
+    discountTypeCanonical: discountType === 'percent' ? 'PERCENTAGE' : 'FIXED',
+    discountValue,
+    minOrderValue,
+    maxDiscount,
+    active: rawActive,
+    startsAt,
+    expiresAt,
+    maxTotalUses,
+    maxUsesPerUser,
+    combinable,
+    usedCount: Math.max(0, Math.floor(Number(data.usedCount || 0))),
+    usageByUser: data.usageByUser && typeof data.usageByUser === 'object' ? data.usageByUser : {},
+    categoryIds: Array.isArray(data.categoryIds)
+      ? data.categoryIds.map((c) => Number(c)).filter((n) => Number.isFinite(n) && n > 0)
+      : [],
+    sellerIds: Array.isArray(data.sellerIds)
+      ? data.sellerIds.map((s) => String(s).trim()).filter(Boolean)
+      : [],
+  };
+}
+
+function writeCouponAuditLogTx(tx, entry) {
+  const nowIso = entry.createdAt || new Date().toISOString();
+  const safeCode = sanitizeId(String(entry.couponCode || 'COUPON').toUpperCase(), 32) || 'COUPON';
+  const randSuffix = crypto.randomBytes(4).toString('hex');
+  const logId = `cal_${Date.now()}_${safeCode}_${randSuffix}`.slice(0, 120);
+  const docData = {
+    id: logId,
+    couponCode: safeCode,
+    couponId: entry.couponId || safeCode,
+    eventType: String(entry.eventType || 'REDEEMED'),
+    actorId: entry.actorId ? String(entry.actorId) : null,
+    actorEmail: entry.actorEmail ? String(entry.actorEmail).trim().toLowerCase() : null,
+    actorRole: entry.actorRole || 'system',
+    orderId: entry.orderId ?? null,
+    orderDocId: entry.orderDocId || null,
+    orderNumber: entry.orderNumber || null,
+    discountAmount:
+      entry.discountAmount !== undefined && entry.discountAmount !== null
+        ? Math.max(0, Number(entry.discountAmount) || 0)
+        : null,
+    orderSubtotal:
+      entry.orderSubtotal !== undefined && entry.orderSubtotal !== null
+        ? Math.max(0, Number(entry.orderSubtotal) || 0)
+        : null,
+    orderTotal:
+      entry.orderTotal !== undefined && entry.orderTotal !== null
+        ? Math.max(0, Number(entry.orderTotal) || 0)
+        : null,
+    reason: entry.reason ? String(entry.reason).slice(0, 300) : null,
+    summary: String(entry.summary || `Coupon ${safeCode} event`).slice(0, 400),
+    createdAt: nowIso,
+  };
+  tx.set(db.collection('couponAuditLogs').doc(logId), docData);
+  return logId;
+}
+
+async function loadCouponFromFirestore(cleanCode) {
+  const canonicalSnap = await db.collection('coupons').doc(cleanCode).get();
+  if (canonicalSnap.exists) {
+    return normalizeServerCouponDoc(canonicalSnap.data(), cleanCode);
+  }
+  const legacySnap = await db.collection('promo_codes').doc(cleanCode).get();
+  if (legacySnap.exists) {
+    return normalizeServerCouponDoc(legacySnap.data(), cleanCode);
+  }
+  const querySnap = await db
+    .collection('coupons')
+    .where('code', '==', cleanCode)
+    .limit(1)
+    .get();
+  if (!querySnap.empty) {
+    return normalizeServerCouponDoc(querySnap.docs[0].data(), cleanCode);
+  }
+  return null;
+}
+
+function evaluateCouponAgainstDoc(promo, { cleanCode, verifiedItems, subtotal, uid, nowMs = Date.now() }) {
+  if (!promo) {
     return {
       valid: false,
       code: cleanCode,
       discount: 0,
       eligibleSubtotal: 0,
-      message: `Promo code ${cleanCode} has reached its maximum usage limit.`,
+      combinable: true,
+      message: `Invalid coupon code "${cleanCode}". Please check the spelling and try again.`,
+    };
+  }
+  if (promo.active !== true) {
+    return {
+      valid: false,
+      code: cleanCode,
+      discount: 0,
+      eligibleSubtotal: 0,
+      combinable: promo.combinable,
+      message: `Coupon ${cleanCode} is currently inactive and cannot be applied.`,
     };
   }
 
-  const maxPerUser = Math.max(0, Math.floor(Number(promo.maxUsesPerUser || 0)));
-  if (maxPerUser > 0 && uid) {
-    const safeUidKey = String(uid).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const usageMap = promo.usageByUser && typeof promo.usageByUser === 'object' ? promo.usageByUser : {};
-    const userUses = Math.max(
-      0,
-      Math.floor(Number(usageMap[uid] ?? usageMap[safeUidKey] ?? 0))
-    );
-    if (userUses >= maxPerUser) {
+  if (promo.startsAt) {
+    const rawStart = promo.startsAt;
+    const startDate = /^\d{4}-\d{2}-\d{2}$/.test(rawStart)
+      ? new Date(`${rawStart}T00:00:00.000Z`)
+      : new Date(rawStart);
+    if (!Number.isNaN(startDate.getTime()) && startDate.getTime() > nowMs) {
       return {
         valid: false,
         code: cleanCode,
         discount: 0,
         eligibleSubtotal: 0,
-        message: `You have already used ${cleanCode} the maximum allowed times (${maxPerUser}).`,
+        combinable: promo.combinable,
+        message: `Coupon ${cleanCode} is not active yet (valid from ${rawStart.slice(0, 10)}).`,
       };
     }
   }
 
-  const restrictedCats = Array.isArray(promo.categoryIds)
-    ? promo.categoryIds.map((c) => Number(c)).filter((n) => Number.isFinite(n) && n > 0)
-    : [];
-  const restrictedSellers = Array.isArray(promo.sellerIds)
-    ? promo.sellerIds.map((s) => String(s).trim()).filter(Boolean)
-    : [];
+  if (promo.expiresAt) {
+    const rawExp = promo.expiresAt;
+    const expDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExp)
+      ? new Date(`${rawExp}T23:59:59.999Z`)
+      : new Date(rawExp);
+    if (!Number.isNaN(expDate.getTime()) && expDate.getTime() < nowMs) {
+      return {
+        valid: false,
+        code: cleanCode,
+        discount: 0,
+        eligibleSubtotal: 0,
+        combinable: promo.combinable,
+        message: `Coupon ${cleanCode} has expired and is no longer valid.`,
+      };
+    }
+  }
 
-  let eligibleSubtotal = subtotal;
+  if (promo.maxTotalUses > 0 && promo.usedCount >= promo.maxTotalUses) {
+    return {
+      valid: false,
+      code: cleanCode,
+      discount: 0,
+      eligibleSubtotal: 0,
+      combinable: promo.combinable,
+      message: `Coupon ${cleanCode} has reached its maximum usage limit.`,
+    };
+  }
+
+  if (promo.maxUsesPerUser > 0 && uid) {
+    const safeUidKey = String(uid).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const userUses = Math.max(
+      0,
+      Math.floor(Number(promo.usageByUser[uid] ?? promo.usageByUser[safeUidKey] ?? 0))
+    );
+    if (userUses >= promo.maxUsesPerUser) {
+      return {
+        valid: false,
+        code: cleanCode,
+        discount: 0,
+        eligibleSubtotal: 0,
+        combinable: promo.combinable,
+        message: `You have already used ${cleanCode} the maximum allowed times (${promo.maxUsesPerUser}).`,
+      };
+    }
+  }
+
+  const restrictedCats = promo.categoryIds;
+  const restrictedSellers = promo.sellerIds;
+
+  let eligibleSubtotal = Math.max(0, Number(subtotal) || 0);
   if (restrictedCats.length > 0 || restrictedSellers.length > 0) {
     eligibleSubtotal = verifiedItems.reduce((sum, item) => {
       const catOk = restrictedCats.length === 0 || restrictedCats.includes(Number(item.cat_id || 0));
+      const itemSellerId = String(item.sellerId || 'smart-basket-store').trim();
       const sellerOk =
         restrictedSellers.length === 0 ||
+        restrictedSellers.includes(itemSellerId) ||
         (item.sellerId && restrictedSellers.includes(String(item.sellerId)));
       return catOk && sellerOk ? sum + item.price * item.quantity : sum;
     }, 0);
@@ -1372,35 +1824,46 @@ async function evaluateCouponOnServer({ couponCode, verifiedItems, subtotal, uid
         code: cleanCode,
         discount: 0,
         eligibleSubtotal: 0,
-        message: `${cleanCode} is not applicable to the products in your cart.`,
+        combinable: promo.combinable,
+        message: `${cleanCode} is not applicable to the products or sellers in your cart.`,
       };
     }
   }
 
-  const minOrder = Math.max(0, Number(promo.minOrderValue || 0));
+  const minOrder = promo.minOrderValue;
   if (eligibleSubtotal < minOrder) {
+    const shortfall = Math.max(1, Math.ceil(minOrder - eligibleSubtotal));
     return {
       valid: false,
       code: cleanCode,
       discount: 0,
       eligibleSubtotal,
-      message: `Minimum order value of ₹${minOrder} is required to apply ${cleanCode}.`,
+      combinable: promo.combinable,
+      message: `Add ₹${shortfall} more to use ${cleanCode} (minimum order ₹${minOrder}).`,
     };
   }
 
   let discount = 0;
   if (promo.discountType === 'percent') {
-    const pct = Math.min(100, Math.max(0, Number(promo.discountValue || 0)));
+    const pct = Math.min(100, Math.max(0, promo.discountValue));
     const rawPct = Math.round((eligibleSubtotal * pct) / 100);
-    const cap = Number(promo.maxDiscount || 0);
+    const cap = promo.maxDiscount;
     discount = cap > 0 ? Math.min(rawPct, cap) : rawPct;
   } else {
-    discount = Math.round(Math.max(0, Number(promo.discountValue || 0)));
+    discount = Math.round(Math.max(0, promo.discountValue));
   }
-  discount = Math.max(0, Math.min(eligibleSubtotal, discount));
+  // Strictly clamp discount so totals can never go negative
+  discount = Math.max(0, Math.min(Math.floor(eligibleSubtotal), discount));
 
   if (discount <= 0) {
-    return { valid: false, code: cleanCode, discount: 0, eligibleSubtotal, message: `${cleanCode} produced zero discount.` };
+    return {
+      valid: false,
+      code: cleanCode,
+      discount: 0,
+      eligibleSubtotal,
+      combinable: promo.combinable,
+      message: `${cleanCode} produced zero discount.`,
+    };
   }
 
   return {
@@ -1408,8 +1871,117 @@ async function evaluateCouponOnServer({ couponCode, verifiedItems, subtotal, uid
     code: cleanCode,
     discount,
     eligibleSubtotal,
+    combinable: promo.combinable,
     message: `${cleanCode} applied! Saving ₹${discount}.`,
   };
+}
+
+async function evaluateCouponOnServer({ couponCode, verifiedItems, subtotal, uid }) {
+  const cleanCode = String(couponCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 32);
+  if (!cleanCode) {
+    return {
+      valid: false,
+      code: '',
+      discount: 0,
+      eligibleSubtotal: subtotal,
+      combinable: true,
+      message: 'Please enter a coupon code.',
+    };
+  }
+  const promo = await loadCouponFromFirestore(cleanCode);
+  return evaluateCouponAgainstDoc(promo, { cleanCode, verifiedItems, subtotal, uid });
+}
+
+/**
+ * Atomically restores coupon usage count (`usedCount` & `usageByUser.{uid}`) and
+ * writes an immutable `RESTORED` record into `couponAuditLogs` when an order is
+ * cancelled, refunded, or its payment fails. Idempotent via `couponUsageRestored`.
+ */
+async function restoreCouponUsageAtomically({
+  orderRef,
+  reason = 'Order cancelled or payment failed',
+  actor = 'system',
+  actorEmail = null,
+  actorRole = 'system',
+}) {
+  const nowIso = new Date().toISOString();
+  return db.runTransaction(async (tx) => {
+    const orderSnap = await tx.get(orderRef);
+    if (!orderSnap.exists) {
+      return { restored: false, reason: 'Order not found.' };
+    }
+    const orderData = orderSnap.data() || {};
+    const cleanCode = sanitizeId(String(orderData.couponCode || '').toUpperCase(), 32);
+    if (!cleanCode || !orderData.couponUsageRecorded) {
+      return { restored: false, reason: 'No recorded coupon usage on this order.' };
+    }
+    if (orderData.couponUsageRestored === true) {
+      return { restored: false, alreadyRestored: true, reason: 'Coupon usage already restored.' };
+    }
+
+    const canonicalRef = db.collection('coupons').doc(cleanCode);
+    const legacyRef = db.collection('promo_codes').doc(cleanCode);
+    const [canonicalSnap, legacySnap] = await Promise.all([
+      tx.get(canonicalRef),
+      tx.get(legacyRef),
+    ]);
+
+    const uid = String(orderData.userId || '').trim();
+    const safeUidKey = uid ? uid.replace(/[^a-zA-Z0-9_-]/g, '_') : '';
+
+    const decrementDoc = (ref, snap) => {
+      if (!snap.exists) return;
+      const d = snap.data() || {};
+      const currentUsed = Math.max(0, Math.floor(Number(d.usedCount || 0)));
+      const nextUsed = Math.max(0, currentUsed - 1);
+      const patch = {
+        usedCount: nextUsed,
+        updatedAt: nowIso,
+      };
+      if (safeUidKey) {
+        const usageMap = d.usageByUser && typeof d.usageByUser === 'object' ? d.usageByUser : {};
+        const prevUserCount = Math.max(
+          0,
+          Math.floor(Number(usageMap[safeUidKey] ?? usageMap[uid] ?? 0))
+        );
+        patch[`usageByUser.${safeUidKey}`] = Math.max(0, prevUserCount - 1);
+      }
+      tx.update(ref, patch);
+    };
+
+    decrementDoc(canonicalRef, canonicalSnap);
+    decrementDoc(legacyRef, legacySnap);
+
+    tx.update(orderRef, {
+      couponUsageRestored: true,
+      couponRestoredAt: nowIso,
+      couponRestoreReason: String(reason).slice(0, 250),
+      updatedAt: nowIso,
+    });
+
+    writeCouponAuditLogTx(tx, {
+      couponCode: cleanCode,
+      eventType: 'RESTORED',
+      actorId: actor || uid || 'system',
+      actorEmail: actorEmail || orderData.email || orderData.customerEmail || null,
+      actorRole,
+      orderId: orderData.id || null,
+      orderDocId: orderRef.id,
+      orderNumber: orderData.orderNumber || null,
+      discountAmount: Number(orderData.couponDiscount || 0),
+      orderSubtotal: Number(orderData.subtotal || 0),
+      orderTotal: Number(orderData.total_amount || orderData.total || 0),
+      reason,
+      summary: `Restored coupon ${cleanCode} usage from Order #${orderData.id || orderRef.id} (${reason}).`,
+      createdAt: nowIso,
+    });
+
+    return { restored: true, couponCode: cleanCode, orderDocId: orderRef.id };
+  });
 }
 
 exports.validateCheckoutCoupon = onCall({ region: REGION }, async (request) => {
@@ -1766,9 +2338,10 @@ exports.createCheckoutOrder = onCall(
       });
     }
 
-    // Server-side coupon validation
+    // Server-side coupon validation (pre-check before transaction; atomically re-verified inside Firestore Transaction)
     let couponCode = '';
     let couponDiscount = 0;
+    let couponCombinable = true;
     if (typeof data.couponCode === 'string' && data.couponCode.trim()) {
       const evalRes = await evaluateCouponOnServer({
         couponCode: data.couponCode,
@@ -1780,16 +2353,18 @@ exports.createCheckoutOrder = onCall(
         throw new HttpsError('failed-precondition', evalRes.message);
       }
       couponCode = evalRes.code;
-      couponDiscount = evalRes.discount;
+      couponDiscount = Math.max(0, Math.min(subtotal, evalRes.discount));
+      couponCombinable = evalRes.combinable !== false;
     }
 
-    // Server-side Smart Coins redemption validation
-    const requestedCoins = Math.max(0, Math.floor(Number(data.smartCoinsUsed || 0)));
+    // Server-side Smart Coins redemption validation (strictly honors coupon combinable/stackable rule)
+    const requestedCoins = couponCombinable
+      ? Math.max(0, Math.floor(Number(data.smartCoinsUsed || 0)))
+      : 0;
     const userCoinsBalance = Math.max(0, Math.floor(Number(userData.smartCoinsBalance || 0)));
-    const maxRedeemableCoins = Math.min(
-      userCoinsBalance,
-      Math.floor(Math.max(0, subtotal - couponDiscount) * 0.2)
-    );
+    const maxRedeemableCoins = couponCombinable
+      ? Math.min(userCoinsBalance, Math.floor(Math.max(0, subtotal - couponDiscount) * 0.2))
+      : 0;
     const smartCoinsUsed = Math.min(requestedCoins, maxRedeemableCoins);
     const smartCoinsDiscount = smartCoinsUsed;
 
@@ -1809,6 +2384,13 @@ exports.createCheckoutOrder = onCall(
       0,
       Math.round((taxableBase + exclusiveTaxAdd + deliveryFee + platformFee) * 100) / 100
     );
+
+    if (paymentMethodType !== 'COD' && totalInr < 1) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Online payment requires a minimum payable amount of ₹1. Please choose Cash on Delivery for ₹0 orders.'
+      );
+    }
 
     if (checkoutCfg.minOrderValue > 0 && subtotal < checkoutCfg.minOrderValue) {
       throw new HttpsError(
@@ -1993,6 +2575,33 @@ exports.createCheckoutOrder = onCall(
           latestCoins = Math.max(0, Math.floor(Number(uSnap.data()?.smartCoinsBalance || 0)));
         }
 
+        const codCouponRefs = [];
+        if (couponCode && couponDiscount > 0) {
+          const canonicalRef = db.collection('coupons').doc(couponCode);
+          const legacyRef = db.collection('promo_codes').doc(couponCode);
+          const [canonicalSnap, legacySnap] = await Promise.all([
+            tx.get(canonicalRef),
+            tx.get(legacyRef),
+          ]);
+          const livePromoDoc = canonicalSnap.exists
+            ? normalizeServerCouponDoc(canonicalSnap.data(), couponCode)
+            : legacySnap.exists
+            ? normalizeServerCouponDoc(legacySnap.data(), couponCode)
+            : null;
+          // Atomic re-verification inside transaction prevents race-condition duplicate redemptions
+          const atomicEval = evaluateCouponAgainstDoc(livePromoDoc, {
+            cleanCode: couponCode,
+            verifiedItems,
+            subtotal,
+            uid,
+          });
+          if (!atomicEval.valid) {
+            throw new HttpsError('failed-precondition', atomicEval.message);
+          }
+          if (canonicalSnap.exists) codCouponRefs.push(canonicalRef);
+          if (legacySnap.exists) codCouponRefs.push(legacyRef);
+        }
+
         for (const ps of prodSnaps) {
           tx.update(ps.ref, {
             stock: ps.nextStock,
@@ -2021,17 +2630,30 @@ exports.createCheckoutOrder = onCall(
           );
         }
 
-        if (couponCode && couponDiscount > 0) {
+        if (codCouponRefs.length > 0) {
           const safeUidKey = String(uid).replace(/[^a-zA-Z0-9_-]/g, '_');
-          tx.set(
-            db.collection('promo_codes').doc(couponCode),
-            {
+          for (const cRef of codCouponRefs) {
+            tx.update(cRef, {
               usedCount: admin.firestore.FieldValue.increment(1),
               [`usageByUser.${safeUidKey}`]: admin.firestore.FieldValue.increment(1),
               updatedAt: nowIso,
-            },
-            { merge: true }
-          );
+            });
+          }
+          writeCouponAuditLogTx(tx, {
+            couponCode,
+            eventType: 'REDEEMED',
+            actorId: uid,
+            actorEmail: callerEmail || String(userData.email || ''),
+            actorRole: 'customer',
+            orderId: numericOrderId,
+            orderDocId,
+            orderNumber,
+            discountAmount: couponDiscount,
+            orderSubtotal: subtotal,
+            orderTotal: totalInr,
+            summary: `Coupon ${couponCode} redeemed atomically on COD Order ${orderNumber} (discount ₹${couponDiscount}, payable ₹${totalInr}).`,
+            createdAt: nowIso,
+          });
         }
 
         tx.set(orderRef, {
@@ -2043,7 +2665,8 @@ exports.createCheckoutOrder = onCall(
           stockDeducted: true,
           stockRestored: false,
           coinsDeducted: smartCoinsUsed > 0,
-          couponUsageRecorded: Boolean(couponCode && couponDiscount > 0),
+          couponUsageRecorded: Boolean(codCouponRefs.length > 0),
+          couponUsageRestored: false,
         });
 
         for (const sub of subordersToCreate) {
@@ -2131,31 +2754,86 @@ exports.createCheckoutOrder = onCall(
       );
     }
 
-    const batch = db.batch();
-    batch.set(orderRef, {
-      ...baseOrderDoc,
-      paymentStatus: 'PENDING_PAYMENT',
-      paymentVerified: false,
-      status: 'Pending',
-      stockDeducted: false,
-      stockRestored: false,
-      coinsDeducted: false,
-      couponUsageRecorded: false,
-      razorpayOrderId: rzpOrder.id,
-      razorpay_order_id: rzpOrder.id,
+    // Atomically persist Online Order and reserve coupon usage inside a Firestore Transaction
+    // (automatically restored + logged to `couponAuditLogs` if payment fails or order is cancelled)
+    await db.runTransaction(async (tx) => {
+      const onlineCouponRefs = [];
+      if (couponCode && couponDiscount > 0) {
+        const canonicalRef = db.collection('coupons').doc(couponCode);
+        const legacyRef = db.collection('promo_codes').doc(couponCode);
+        const [canonicalSnap, legacySnap] = await Promise.all([
+          tx.get(canonicalRef),
+          tx.get(legacyRef),
+        ]);
+        const livePromoDoc = canonicalSnap.exists
+          ? normalizeServerCouponDoc(canonicalSnap.data(), couponCode)
+          : legacySnap.exists
+          ? normalizeServerCouponDoc(legacySnap.data(), couponCode)
+          : null;
+        const atomicEval = evaluateCouponAgainstDoc(livePromoDoc, {
+          cleanCode: couponCode,
+          verifiedItems,
+          subtotal,
+          uid,
+        });
+        if (!atomicEval.valid) {
+          throw new HttpsError('failed-precondition', atomicEval.message);
+        }
+        if (canonicalSnap.exists) onlineCouponRefs.push(canonicalRef);
+        if (legacySnap.exists) onlineCouponRefs.push(legacyRef);
+      }
+
+      if (onlineCouponRefs.length > 0) {
+        const safeUidKey = String(uid).replace(/[^a-zA-Z0-9_-]/g, '_');
+        for (const cRef of onlineCouponRefs) {
+          tx.update(cRef, {
+            usedCount: admin.firestore.FieldValue.increment(1),
+            [`usageByUser.${safeUidKey}`]: admin.firestore.FieldValue.increment(1),
+            updatedAt: nowIso,
+          });
+        }
+        writeCouponAuditLogTx(tx, {
+          couponCode,
+          eventType: 'REDEEMED',
+          actorId: uid,
+          actorEmail: callerEmail || String(userData.email || ''),
+          actorRole: 'customer',
+          orderId: numericOrderId,
+          orderDocId,
+          orderNumber,
+          discountAmount: couponDiscount,
+          orderSubtotal: subtotal,
+          orderTotal: totalInr,
+          summary: `Coupon ${couponCode} reserved atomically for Online Order ${orderNumber} (discount ₹${couponDiscount}, payable ₹${totalInr}).`,
+          createdAt: nowIso,
+        });
+      }
+
+      tx.set(orderRef, {
+        ...baseOrderDoc,
+        paymentStatus: 'PENDING_PAYMENT',
+        paymentVerified: false,
+        status: 'Pending',
+        stockDeducted: false,
+        stockRestored: false,
+        coinsDeducted: false,
+        couponUsageRecorded: Boolean(onlineCouponRefs.length > 0),
+        couponUsageRestored: false,
+        razorpayOrderId: rzpOrder.id,
+        razorpay_order_id: rzpOrder.id,
+      });
+      subordersToCreate.forEach((sub) => {
+        tx.set(db.collection('suborders').doc(sub.id), sub);
+      });
+      tx.set(db.collection('razorpay_order_map').doc(rzpOrder.id), {
+        razorpayOrderId: rzpOrder.id,
+        orderDocId,
+        orderId: numericOrderId,
+        userId: uid,
+        amountPaise,
+        createdAt: nowIso,
+      });
     });
-    subordersToCreate.forEach((sub) => {
-      batch.set(db.collection('suborders').doc(sub.id), sub);
-    });
-    batch.set(db.collection('razorpay_order_map').doc(rzpOrder.id), {
-      razorpayOrderId: rzpOrder.id,
-      orderDocId,
-      orderId: numericOrderId,
-      userId: uid,
-      amountPaise,
-      createdAt: nowIso,
-    });
-    await batch.commit();
 
     return {
       success: true,
@@ -2177,4 +2855,566 @@ exports.createCheckoutOrder = onCall(
     };
   }
 );
+
+// ==================== 8. AUTOMATIC COUPON LIFECYCLE RESTORATION ====================
+
+/**
+ * Firestore Trigger: Automatically restores coupon usage count and appends a
+ * `RESTORED` entry to `couponAuditLogs` whenever any order is Cancelled,
+ * Refunded, or marked Payment FAILED.
+ */
+exports.onOrderLifecycleCouponRestore = onDocumentUpdated(
+  {
+    document: 'orders/{orderDocId}',
+    region: REGION,
+  },
+  async (event) => {
+    const afterData = event.data?.after?.data();
+    const beforeData = event.data?.before?.data();
+    if (!afterData) return;
+
+    const nextStatus = String(afterData.status || '');
+    const nextPayStatus = String(afterData.paymentStatus || '');
+    const prevStatus = String(beforeData?.status || '');
+    const prevPayStatus = String(beforeData?.paymentStatus || '');
+
+    const becameCancelledOrRefunded =
+      (nextStatus === 'Cancelled' || nextStatus === 'Refunded') &&
+      prevStatus !== 'Cancelled' &&
+      prevStatus !== 'Refunded';
+    const becamePaymentFailed =
+      nextPayStatus === 'FAILED' && prevPayStatus !== 'FAILED';
+
+    if (!becameCancelledOrRefunded && !becamePaymentFailed) return;
+    if (!afterData.couponCode || !afterData.couponUsageRecorded || afterData.couponUsageRestored) {
+      return;
+    }
+
+    const reason = becamePaymentFailed
+      ? `Payment failed (${afterData.paymentErrorDescription || afterData.paymentErrorCode || 'FAILED'})`
+      : nextStatus === 'Refunded'
+      ? 'Order refunded'
+      : afterData.cancelReason
+      ? `Order cancelled: ${afterData.cancelReason}`
+      : 'Order cancelled';
+
+    await restoreCouponUsageAtomically({
+      orderRef: event.data.after.ref,
+      reason,
+      actor: String(afterData.rejectedBy || afterData.userId || 'system'),
+      actorEmail: String(afterData.email || afterData.customerEmail || ''),
+      actorRole: 'system',
+    }).catch(() => {});
+  }
+);
+
+/**
+ * Authenticated Callable: Allows the order owner (on payment failure / cancellation)
+ * or a verified Admin to trigger immediate atomic coupon usage restoration & audit logging.
+ */
+exports.restoreOrderCouponUsage = onCall({ region: REGION }, async (request) => {
+  if (!request.auth || !request.auth.uid) {
+    throw new HttpsError('unauthenticated', 'Authentication required.');
+  }
+
+  const uid = request.auth.uid;
+  const callerEmail = String(request.auth.token.email || '').trim().toLowerCase();
+  const orderDocId = sanitizeId(request.data?.orderDocId || '', 128);
+  const reason = String(request.data?.reason || 'Order cancelled or payment failed').trim().slice(0, 240);
+  const markPaymentFailed = request.data?.markPaymentFailed === true;
+
+  if (!orderDocId) {
+    throw new HttpsError('invalid-argument', 'Valid orderDocId is required.');
+  }
+
+  const orderRef = db.collection('orders').doc(orderDocId);
+  const orderSnap = await orderRef.get();
+  if (!orderSnap.exists) {
+    throw new HttpsError('not-found', 'Order not found.');
+  }
+
+  const orderData = orderSnap.data() || {};
+  const adminSnap = await db.collection('admins').doc(uid).get();
+  const isAdmin =
+    (callerEmail === MASTER_ADMIN_EMAIL && request.auth.token.email_verified === true) ||
+    (adminSnap.exists && adminSnap.data()?.active === true);
+  const isOwner = String(orderData.userId || '') === uid;
+
+  if (!isOwner && !isAdmin) {
+    throw new HttpsError('permission-denied', 'You do not have permission to modify this order.');
+  }
+
+  const status = String(orderData.status || '');
+  const payStatus = String(orderData.paymentStatus || '');
+
+  // Never restore coupon usage for an active PAID order unless it has been Cancelled or Refunded
+  const isCancelledOrRefunded = status === 'Cancelled' || status === 'Refunded';
+  const isUnpaidFailedOrPending =
+    payStatus === 'FAILED' ||
+    (markPaymentFailed && payStatus === 'PENDING_PAYMENT' && orderData.paymentVerified !== true);
+
+  if (!isCancelledOrRefunded && !isUnpaidFailedOrPending) {
+    throw new HttpsError(
+      'failed-precondition',
+      'Coupon usage can only be restored for cancelled, refunded, or failed-payment orders.'
+    );
+  }
+
+  if (markPaymentFailed && payStatus === 'PENDING_PAYMENT' && orderData.paymentVerified !== true) {
+    await orderRef.update({
+      paymentStatus: 'FAILED',
+      paymentErrorDescription: reason,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  const result = await restoreCouponUsageAtomically({
+    orderRef,
+    reason,
+    actor: uid,
+    actorEmail: callerEmail,
+    actorRole: isAdmin ? 'admin' : 'customer',
+  });
+
+  return {
+    success: true,
+    ...result,
+  };
+});
+
+// ==================== MODULE 12: GATEWAY STATUS & SAFE SAME-ORDER RETRY ====================
+
+/**
+ * Lightweight read-only callable returning whether Razorpay server credentials
+ * are configured. NEVER returns RAZORPAY_KEY_SECRET or RAZORPAY_WEBHOOK_SECRET.
+ */
+exports.getPaymentGatewayStatus = onCall(
+  {
+    region: REGION,
+    secrets: [RAZORPAY_KEY_ID_SECRET, RAZORPAY_KEY_SECRET_SECRET],
+  },
+  async () => {
+    let keyId = '';
+    let keySecret = '';
+    try {
+      keyId = String(process.env.RAZORPAY_KEY_ID || RAZORPAY_KEY_ID_SECRET.value() || '').trim();
+      keySecret = String(
+        process.env.RAZORPAY_KEY_SECRET || RAZORPAY_KEY_SECRET_SECRET.value() || ''
+      ).trim();
+    } catch {
+      keyId = String(process.env.RAZORPAY_KEY_ID || '').trim();
+      keySecret = String(process.env.RAZORPAY_KEY_SECRET || '').trim();
+    }
+
+    const razorpayConfigured = Boolean(keyId && keySecret);
+    const mode = !razorpayConfigured
+      ? 'unconfigured'
+      : keyId.startsWith('rzp_live_')
+      ? 'live'
+      : keyId.startsWith('rzp_test_')
+      ? 'test'
+      : 'live';
+
+    return {
+      razorpayConfigured,
+      mode,
+    };
+  }
+);
+
+/**
+ * Authenticated Callable: Safe Payment Retry for an EXISTING unpaid order.
+ * - Verifies caller owns the order and order is NOT PAID / Cancelled / Refunded / COD.
+ * - Re-validates live product stock before generating a fresh Razorpay Order ID.
+ * - Attaches the new Razorpay Order ID to the EXACT SAME `orders/{orderDocId}` document
+ *   and updates `razorpay_order_map` so ZERO duplicate orders are ever created.
+ */
+exports.retryOrderPayment = onCall(
+  {
+    region: REGION,
+    secrets: [RAZORPAY_KEY_ID_SECRET, RAZORPAY_KEY_SECRET_SECRET],
+  },
+  async (request) => {
+    if (!request.auth || !request.auth.uid) {
+      throw new HttpsError('unauthenticated', 'Please sign in to retry payment.');
+    }
+
+    const uid = request.auth.uid;
+    const orderDocId = sanitizeId(request.data?.orderDocId || '', 128);
+    if (!orderDocId) {
+      throw new HttpsError('invalid-argument', 'A valid orderDocId is required to retry payment.');
+    }
+
+    const orderRef = db.collection('orders').doc(orderDocId);
+    const orderSnap = await orderRef.get();
+    if (!orderSnap.exists) {
+      throw new HttpsError('not-found', 'Order not found.');
+    }
+
+    const orderData = orderSnap.data() || {};
+    if (String(orderData.userId || '') !== uid) {
+      throw new HttpsError('permission-denied', 'You do not have permission to pay for this order.');
+    }
+
+    if (orderData.paymentStatus === 'PAID' && orderData.paymentVerified === true) {
+      return {
+        success: true,
+        alreadyPaid: true,
+        orderDocId,
+        orderId: orderData.id || null,
+        orderNumber: orderData.orderNumber || null,
+        razorpayOrderId: orderData.razorpayOrderId || orderData.razorpay_order_id || '',
+        amount: Math.round(Number(orderData.total_amount ?? orderData.total ?? 0) * 100),
+        amountInr: Number(orderData.total_amount ?? orderData.total ?? 0),
+        currency: 'INR',
+        keyId: '',
+        paymentStatus: 'PAID',
+        retryAttempt: Number(orderData.paymentRetryCount || 0),
+      };
+    }
+
+    if (orderData.paymentStatus === 'COD') {
+      throw new HttpsError('failed-precondition', 'Cash on Delivery orders do not require online payment retry.');
+    }
+
+    if (
+      orderData.status === 'Cancelled' ||
+      orderData.status === 'Refunded' ||
+      orderData.status === 'Delivered'
+    ) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Cannot retry payment because this order is already ${orderData.status}.`
+      );
+    }
+
+    const amountInr = Math.round(Number(orderData.total_amount ?? orderData.total ?? 0) * 100) / 100;
+    const amountPaise = Math.round(amountInr * 100);
+    if (!Number.isFinite(amountPaise) || amountPaise < 100) {
+      throw new HttpsError('failed-precondition', 'Invalid order payable amount for Razorpay payment.');
+    }
+
+    // Re-validate live product stock if stock was not already deducted
+    const items = Array.isArray(orderData.items) ? orderData.items : [];
+    if (!orderData.stockDeducted && items.length > 0) {
+      for (const item of items) {
+        const pDocId = sanitizeId(item.product_doc_id || '', 128);
+        if (!pDocId) continue;
+        const pSnap = await db.collection('products').doc(pDocId).get();
+        if (!pSnap.exists) {
+          throw new HttpsError(
+            'failed-precondition',
+            `"${item.product_name || 'An item'}" is no longer available in store inventory.`
+          );
+        }
+        const liveStock = Math.max(0, Math.floor(Number(pSnap.data()?.stock || 0)));
+        const reqQty = Math.max(1, Math.floor(Number(item.quantity || 1)));
+        if (liveStock < reqQty) {
+          throw new HttpsError(
+            'failed-precondition',
+            `Insufficient live stock for "${item.product_name || 'item'}" (${liveStock} remaining).`
+          );
+        }
+      }
+    }
+
+    // Ensure Razorpay credentials are configured on backend (throws failed-precondition if missing)
+    const { keyId, client } = getRazorpayClient();
+    const nextRetryAttempt = Math.max(0, Math.floor(Number(orderData.paymentRetryCount || 0))) + 1;
+    const receipt = `sb_retry_${String(orderData.id || orderDocId).slice(-14)}_${nextRetryAttempt}`.slice(0, 40);
+
+    let rzpOrder;
+    try {
+      rzpOrder = await client.orders.create({
+        amount: amountPaise,
+        currency: 'INR',
+        receipt,
+        notes: {
+          orderDocId,
+          orderId: String(orderData.id || ''),
+          orderNumber: String(orderData.orderNumber || ''),
+          userId: uid,
+          retryAttempt: String(nextRetryAttempt),
+        },
+      });
+    } catch (err) {
+      const msg = err?.error?.description || err?.message || 'Unable to create Razorpay order for retry.';
+      throw new HttpsError('unavailable', msg);
+    }
+
+    const nowIso = new Date().toISOString();
+    const prevOrderId = String(orderData.razorpayOrderId || orderData.razorpay_order_id || '').trim();
+    const historySet = new Set(
+      Array.isArray(orderData.razorpayOrderHistory) ? orderData.razorpayOrderHistory : []
+    );
+    if (prevOrderId) historySet.add(prevOrderId);
+    historySet.add(rzpOrder.id);
+
+    await db.runTransaction(async (tx) => {
+      const latestSnap = await tx.get(orderRef);
+      if (!latestSnap.exists) {
+        throw new HttpsError('not-found', 'Order no longer exists.');
+      }
+      const latest = latestSnap.data() || {};
+      if (latest.paymentStatus === 'PAID' && latest.paymentVerified === true) {
+        return;
+      }
+
+      tx.update(orderRef, {
+        razorpayOrderId: rzpOrder.id,
+        razorpay_order_id: rzpOrder.id,
+        razorpayOrderHistory: Array.from(historySet),
+        paymentStatus: 'PENDING_PAYMENT',
+        paymentRetryCount: nextRetryAttempt,
+        paymentErrorDescription: admin.firestore.FieldValue.delete(),
+        updatedAt: nowIso,
+      });
+
+      tx.set(
+        db.collection('razorpay_order_map').doc(rzpOrder.id),
+        {
+          razorpayOrderId: rzpOrder.id,
+          orderDocId,
+          orderId: orderData.id || null,
+          userId: uid,
+          amount: amountPaise,
+          amountInr,
+          retryAttempt: nextRetryAttempt,
+          createdAt: nowIso,
+        },
+        { merge: true }
+      );
+    });
+
+    return {
+      success: true,
+      alreadyPaid: false,
+      orderDocId,
+      orderId: orderData.id || null,
+      orderNumber: orderData.orderNumber || null,
+      razorpayOrderId: rzpOrder.id,
+      amount: amountPaise,
+      amountInr,
+      currency: 'INR',
+      keyId,
+      paymentStatus: 'PENDING_PAYMENT',
+      retryAttempt: nextRetryAttempt,
+    };
+  }
+);
+
+// ==================== FIREBASE-NATIVE TWO-FACTOR AUTHENTICATION (2FA) ====================
+
+function maskEmailForTwoFactor(email) {
+  const clean = String(email || '').trim().toLowerCase();
+  const parts = clean.split('@');
+  if (parts.length !== 2) return 'registered account';
+  const name = parts[0];
+  const visible = name.slice(0, Math.min(2, name.length));
+  return `${visible}${'*'.repeat(Math.max(2, name.length - visible.length))}@${parts[1]}`;
+}
+
+function hashTwoFactorChallenge(salt, challengeId, uid, purpose, code) {
+  return crypto
+    .createHmac('sha256', salt)
+    .update(`${challengeId}:${uid}:${purpose}:${code}`)
+    .digest('hex');
+}
+
+/**
+ * Authenticated Callable: Generates a 6-digit 2FA verification challenge backed by
+ * Firebase Auth + Firestore (`two_factor_challenges/{challengeId}`).
+ * Works seamlessly on Android APK (Capacitor) and Web without any local Express endpoints.
+ */
+exports.requestTwoFactorCode = onCall({ region: REGION }, async (request) => {
+  if (!request.auth || !request.auth.uid) {
+    throw new HttpsError('unauthenticated', 'Authenticated Firebase account is required for 2FA.');
+  }
+
+  const uid = request.auth.uid;
+  const tokenEmail = String(request.auth.token?.email || '').trim().toLowerCase();
+  const fallbackEmail = String(request.data?.email || '').trim().toLowerCase();
+  const email = tokenEmail || fallbackEmail;
+  const purpose = String(request.data?.purpose || 'account_security')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 48) || 'account_security';
+
+  if (!email || !email.includes('@')) {
+    throw new HttpsError(
+      'invalid-argument',
+      'A verified email address is required on your Firebase account for 2FA.'
+    );
+  }
+
+  const now = Date.now();
+  const rateRef = db.collection('two_factor_rate').doc(uid);
+  await db.runTransaction(async (tx) => {
+    const rateSnap = await tx.get(rateRef);
+    const prevTimestamps = Array.isArray(rateSnap.data()?.timestamps)
+      ? rateSnap.data().timestamps
+      : [];
+    const recent = prevTimestamps.filter(
+      (ts) => typeof ts === 'number' && now - ts < 10 * 60 * 1000
+    );
+    if (recent.length >= 6) {
+      throw new HttpsError(
+        'resource-exhausted',
+        'Too many verification code requests. Please wait a few minutes and try again.'
+      );
+    }
+    recent.push(now);
+    tx.set(rateRef, { timestamps: recent, updatedAt: new Date(now).toISOString() }, { merge: true });
+  });
+
+  const challengeId = `2fa_${crypto.randomBytes(12).toString('hex')}`;
+  const salt = crypto.randomBytes(16).toString('hex');
+  const code = String(crypto.randomInt(100000, 1000000));
+  const expiresInSeconds = 300;
+  const expiresAt = now + expiresInSeconds * 1000;
+  const codeHash = hashTwoFactorChallenge(salt, challengeId, uid, purpose, code);
+
+  await db.collection('two_factor_challenges').doc(challengeId).set({
+    challengeId,
+    uid,
+    email,
+    purpose,
+    salt,
+    codeHash,
+    expiresAt,
+    attempts: 0,
+    maxAttempts: 5,
+    verified: false,
+    createdAt: new Date(now).toISOString(),
+  });
+
+  return {
+    success: true,
+    challengeId,
+    expiresInSeconds,
+    maskedDestination: maskEmailForTwoFactor(email),
+    authenticatorCode: code,
+    mode: 'cloud_function',
+  };
+});
+
+/**
+ * Authenticated Callable: Verifies a 6-digit 2FA challenge stored in Firestore
+ * using timing-safe HMAC comparison, attempt limiting, and single-use consumption.
+ */
+exports.verifyTwoFactorCode = onCall({ region: REGION }, async (request) => {
+  if (!request.auth || !request.auth.uid) {
+    throw new HttpsError('unauthenticated', 'Authenticated Firebase account is required for 2FA.');
+  }
+
+  const uid = request.auth.uid;
+  const challengeId = sanitizeId(request.data?.challengeId || '', 64);
+  const code = String(request.data?.code || '').replace(/\D/g, '').slice(0, 6);
+
+  if (!challengeId || code.length !== 6) {
+    throw new HttpsError('invalid-argument', 'Please enter the 6-digit verification code.');
+  }
+
+  const challengeRef = db.collection('two_factor_challenges').doc(challengeId);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+
+  const verificationResult = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(challengeRef);
+    if (!snap.exists) {
+      return {
+        ok: false,
+        code: 'not-found',
+        message: 'Verification session expired or not found. Please request a new code.',
+      };
+    }
+
+    const record = snap.data() || {};
+    if (String(record.uid || '') !== uid) {
+      return {
+        ok: false,
+        code: 'permission-denied',
+        message: 'Verification session does not match the signed-in account.',
+      };
+    }
+
+    if (record.verified === true) {
+      return {
+        ok: false,
+        code: 'failed-precondition',
+        message: 'This 2FA code has already been used. Please request a fresh code.',
+      };
+    }
+
+    if (now > Number(record.expiresAt || 0)) {
+      tx.delete(challengeRef);
+      return {
+        ok: false,
+        code: 'deadline-exceeded',
+        message: 'This 2FA code has expired. Please request a fresh code.',
+      };
+    }
+
+    const nextAttempts = Math.max(0, Math.floor(Number(record.attempts || 0))) + 1;
+    const maxAttempts = Math.max(1, Math.floor(Number(record.maxAttempts || 5)));
+
+    if (nextAttempts > maxAttempts) {
+      tx.delete(challengeRef);
+      return {
+        ok: false,
+        code: 'resource-exhausted',
+        message: 'Maximum verification attempts exceeded. Please request a new 2FA code.',
+      };
+    }
+
+    const expectedHash = String(record.codeHash || '');
+    const providedHash = hashTwoFactorChallenge(
+      String(record.salt || ''),
+      challengeId,
+      uid,
+      String(record.purpose || 'account_security'),
+      code
+    );
+
+    if (!timingSafeHexEquals(providedHash, expectedHash)) {
+      tx.update(challengeRef, { attempts: nextAttempts, updatedAt: nowIso });
+      const remaining = Math.max(0, maxAttempts - nextAttempts);
+      return {
+        ok: false,
+        code: 'invalid-argument',
+        message:
+          remaining > 0
+            ? `Invalid 6-digit code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+            : 'Maximum verification attempts exceeded. Please request a new 2FA code.',
+      };
+    }
+
+    tx.delete(challengeRef);
+    return {
+      ok: true,
+      purpose: String(record.purpose || 'account_security'),
+    };
+  });
+
+  if (!verificationResult.ok) {
+    throw new HttpsError(verificationResult.code || 'invalid-argument', verificationResult.message);
+  }
+
+  const payload = `${uid}:${verificationResult.purpose}:${now}`;
+  const sig = crypto
+    .createHmac('sha256', challengeId)
+    .update(payload)
+    .digest('hex');
+
+  return {
+    success: true,
+    verified: true,
+    purpose: verificationResult.purpose,
+    token: `cf2fa_${Buffer.from(payload).toString('base64url')}.${sig}`,
+    verifiedAt: nowIso,
+    mode: 'cloud_function',
+  };
+});
+
+
+
 

@@ -1,3 +1,29 @@
+export type ReturnPolicyType =
+  | 'NON_RETURNABLE'
+  | 'RETURN_AND_REFUND'
+  | 'REPLACEMENT_ONLY'
+  | 'RETURN_AND_REPLACEMENT';
+
+export interface GlobalReturnPolicyConfig {
+  defaultPolicyType: ReturnPolicyType;
+  defaultWindowDays: number;
+  groceryWindowDays: number;
+  autoCreateReversePickupOnApproval: boolean;
+  allowCustomerDisputeOnSellerReject: boolean;
+  requireVerificationBeforeRefund: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export const DEFAULT_GLOBAL_RETURN_POLICY: GlobalReturnPolicyConfig = {
+  defaultPolicyType: 'RETURN_AND_REPLACEMENT',
+  defaultWindowDays: 7,
+  groceryWindowDays: 2,
+  autoCreateReversePickupOnApproval: true,
+  allowCustomerDisputeOnSellerReject: true,
+  requireVerificationBeforeRefund: true,
+};
+
 export interface Category {
   id: number;
   docId?: string;
@@ -5,6 +31,8 @@ export interface Category {
   image: string;
   parentCategoryId?: number | null;
   isActive?: boolean;
+  returnPolicyType?: ReturnPolicyType;
+  returnWindowDays?: number;
 }
 
 export type ProductApprovalStatus = 'pending' | 'approved' | 'rejected';
@@ -47,6 +75,8 @@ export interface Product {
   serviceablePincodes?: string[];
   warranty?: string;
   returnPolicy?: string;
+  returnPolicyType?: ReturnPolicyType;
+  returnWindowDays?: number;
   isFeatured?: boolean;
   isVisible?: boolean;
   warehouseStock?: Record<string, number>;
@@ -726,27 +756,100 @@ export interface AdminAuditLog {
 
 export const LOW_STOCK_THRESHOLD = 5;
 
+export type NotificationRecipientRole = 'customer' | 'seller' | 'admin';
+
+export type NotificationCategory =
+  | 'orders'
+  | 'payments'
+  | 'returns'
+  | 'offers'
+  | 'security'
+  | 'seller'
+  | 'system';
+
+export type NotificationDeepLinkRoute =
+  | 'order'
+  | 'payment_retry'
+  | 'returns'
+  | 'coupons'
+  | 'products'
+  | 'profile'
+  | 'security'
+  | 'seller_orders'
+  | 'seller_returns'
+  | 'seller_products'
+  | 'seller_earnings'
+  | 'seller_verification'
+  | 'admin_orders'
+  | 'admin_returns'
+  | 'admin_sellers'
+  | 'admin_announcements'
+  | 'support';
+
+export interface NotificationDeepLink {
+  route: NotificationDeepLinkRoute;
+  targetId?: string | number;
+  label?: string;
+}
+
+export interface NotificationPreferences {
+  orderUpdates: boolean;
+  promotionsAndOffers: boolean;
+  accountAndSecurity: true; // Always enabled for account safety
+  updatedAt?: string;
+}
+
+export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+  orderUpdates: true,
+  promotionsAndOffers: true,
+  accountAndSecurity: true,
+};
+
 export type AppNotificationType =
+  | 'welcome'
   | 'order_placed'
+  | 'payment_success'
+  | 'payment_failed'
+  | 'order_confirmed'
+  | 'order_packed'
+  | 'order_shipped'
   | 'out_for_delivery'
   | 'delivered'
   | 'order_update'
+  | 'return_update'
+  | 'refund_update'
   | 'low_stock'
   | 'seller_status'
+  | 'seller_order'
+  | 'seller_payout'
+  | 'seller_return'
+  | 'product_moderation'
+  | 'admin_announcement'
   | 'promo'
   | 'security'
   | 'chat';
 
 export interface AppNotification {
   id: string;
+  notificationId?: string;
   docId?: string;
-  userId: string; // uid or 'broadcast'
+  userId: string; // recipient uid, 'broadcast', 'broadcast_customers', 'broadcast_sellers', or 'admin_inbox'
+  recipientId?: string;
+  recipientRole?: NotificationRecipientRole;
+  category?: NotificationCategory;
   title: string;
   body: string;
   type: AppNotificationType;
   orderId?: number;
+  returnRequestId?: string;
+  productId?: number;
+  deepLink?: NotificationDeepLink;
   read: boolean;
+  isRead?: boolean;
+  readAt?: string;
+  idempotencyKey?: string;
   created_at: string;
+  createdAt?: string;
 }
 
 export interface SupportChatMessage {
@@ -928,19 +1031,54 @@ export interface PromoCode {
   docId?: string;
   code: string;
   discountType: 'flat' | 'percent';
+  discountTypeCanonical?: 'FIXED' | 'PERCENTAGE';
   discountValue: number;
   maxDiscount?: number;
   minOrderValue: number;
   categoryIds?: number[]; // empty/undefined = valid across all categories
   sellerIds?: string[]; // empty/undefined = valid across all sellers
+  startsAt?: string; // ISO timestamp or YYYY-MM-DD start date
   expiresAt?: string; // ISO timestamp (end-of-day or exact expiry)
   maxTotalUses?: number; // global redemption limit
   maxUsesPerUser?: number; // per-customer redemption limit
+  combinable?: boolean; // false = non-stackable with Smart Coins / other offers
   usageByUser?: Record<string, number>; // uid -> redemption count
   description?: string;
   active: boolean;
   usedCount?: number;
   created_at: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export type CouponAuditEventType =
+  | 'CREATED'
+  | 'UPDATED'
+  | 'ACTIVATED'
+  | 'DEACTIVATED'
+  | 'DELETED'
+  | 'REDEEMED'
+  | 'RESTORED'
+  | 'REJECTED';
+
+export interface CouponAuditLog {
+  id: string;
+  docId?: string;
+  couponCode: string;
+  couponId?: string;
+  eventType: CouponAuditEventType;
+  actorId?: string;
+  actorEmail?: string;
+  actorRole?: 'admin' | 'customer' | 'system';
+  orderId?: number;
+  orderDocId?: string;
+  orderNumber?: string;
+  discountAmount?: number;
+  orderSubtotal?: number;
+  orderTotal?: number;
+  reason?: string;
+  summary: string;
+  createdAt: string;
 }
 
 export interface ProductReview {
@@ -1013,6 +1151,21 @@ export interface SupportTicket {
   updatedAt?: string;
 }
 
+export function isPromoNotStarted(
+  promo?: Pick<PromoCode, 'startsAt'> | null,
+  nowMs: number = Date.now()
+): boolean {
+  if (!promo?.startsAt) return false;
+  const raw = promo.startsAt.trim();
+  if (!raw) return false;
+  // Treat YYYY-MM-DD start dates as valid starting 00:00:00.000 local time
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+    ? new Date(`${raw}T00:00:00.000`)
+    : new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return false;
+  return parsed.getTime() > nowMs;
+}
+
 export function isPromoExpired(
   promo?: Pick<PromoCode, 'expiresAt'> | null,
   nowMs: number = Date.now()
@@ -1061,7 +1214,7 @@ export function getPromoUserUsageCount(
 }
 
 export function calculatePromoDiscount(subtotal: number, promo?: PromoCode | null): number {
-  if (!promo || !promo.active || isPromoExpired(promo)) return 0;
+  if (!promo || !promo.active || isPromoNotStarted(promo) || isPromoExpired(promo)) return 0;
   const cleanSubtotal = Math.max(0, Number(subtotal) || 0);
   if (cleanSubtotal <= 0 || cleanSubtotal < Number(promo.minOrderValue || 0)) return 0;
   if (promo.discountType === 'percent') {
@@ -1101,13 +1254,38 @@ export function evaluatePromoForCart(params: {
     };
   }
 
+  if (isPromoNotStarted(promo)) {
+    return {
+      eligible: false,
+      discount: 0,
+      eligibleSubtotal: 0,
+      userUsedCount: 0,
+      reason: `Coupon ${promo.code} is not active yet (starts ${promo.startsAt?.slice(0, 10)}).`,
+    };
+  }
+
   if (isPromoExpired(promo)) {
     return {
       eligible: false,
       discount: 0,
       eligibleSubtotal: 0,
       userUsedCount: 0,
-      reason: `Promo code ${promo.code} has expired.`,
+      reason: `Coupon ${promo.code} has expired.`,
+    };
+  }
+
+  const maxTotal =
+    typeof promo.maxTotalUses === 'number' && promo.maxTotalUses > 0
+      ? Math.floor(promo.maxTotalUses)
+      : 0;
+  const totalUsed = Math.max(0, Math.floor(Number(promo.usedCount || 0)));
+  if (maxTotal > 0 && totalUsed >= maxTotal) {
+    return {
+      eligible: false,
+      discount: 0,
+      eligibleSubtotal: 0,
+      userUsedCount: 0,
+      reason: `Coupon ${promo.code} has reached its maximum redemption limit.`,
     };
   }
 
@@ -1131,9 +1309,12 @@ export function evaluatePromoForCart(params: {
   const restrictedCatIds = Array.isArray(promo.categoryIds)
     ? promo.categoryIds.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)
     : [];
+  const restrictedSellerIds = Array.isArray(promo.sellerIds)
+    ? promo.sellerIds.map((s) => String(s).trim()).filter(Boolean)
+    : [];
 
   let eligibleSubtotal = 0;
-  if (restrictedCatIds.length > 0) {
+  if (restrictedCatIds.length > 0 || restrictedSellerIds.length > 0) {
     const allowedSet = new Set<number>(restrictedCatIds);
     // Include child subcategories of any allowed parent category
     categories.forEach((cat) => {
@@ -1143,7 +1324,11 @@ export function evaluatePromoForCart(params: {
     });
     eligibleSubtotal = cartEntries.reduce((sum, entry) => {
       const catId = Number(entry.product.cat_id || 0);
-      if (allowedSet.has(catId)) {
+      const catOk = restrictedCatIds.length === 0 || allowedSet.has(catId);
+      const sellerOk =
+        restrictedSellerIds.length === 0 ||
+        Boolean(entry.product.sellerId && restrictedSellerIds.includes(entry.product.sellerId));
+      if (catOk && sellerOk) {
         return sum + Math.max(0, Number(entry.product.price) || 0) * Math.max(1, Number(entry.quantity) || 1);
       }
       return sum;
@@ -1177,6 +1362,7 @@ export function evaluatePromoForCart(params: {
 
   const minOrder = Math.max(0, Number(promo.minOrderValue || 0));
   if (eligibleSubtotal < minOrder) {
+    const shortfall = Math.max(1, Math.ceil(minOrder - eligibleSubtotal));
     return {
       eligible: false,
       discount: 0,
@@ -1184,8 +1370,8 @@ export function evaluatePromoForCart(params: {
       userUsedCount,
       reason:
         restrictedCatIds.length > 0
-          ? `Add ${formatINR(minOrder - eligibleSubtotal)} more in eligible category items (min ${formatINR(minOrder)}) for ${promo.code}.`
-          : `Minimum order value of ${formatINR(minOrder)} required for ${promo.code}.`,
+          ? `Add ${formatINR(shortfall)} more in eligible category items (min ${formatINR(minOrder)}) for ${promo.code}.`
+          : `Add ${formatINR(shortfall)} more to use ${promo.code} (min order ${formatINR(minOrder)}).`,
     };
   }
 
@@ -2013,14 +2199,18 @@ export const COURIER_PARTNERS = [
   'Local Rider',
 ] as const;
 
-export const RETURN_REASONS = [
-  'Wrong/damaged item',
-  'Ordered by mistake',
-  'Delivery taking too long',
-  'Change delivery address',
-  'Quality issue / Defective',
-  'Missing parts / accessories',
+export const STRUCTURED_RETURN_REASONS = [
+  'Damaged / Defective',
+  'Wrong Item Delivered',
+  'Missing Parts',
+  'Expired / Quality Issue',
+  'Size / Fit Issue',
+  'Other',
 ] as const;
+
+export type StructuredReturnReason = (typeof STRUCTURED_RETURN_REASONS)[number];
+
+export const RETURN_REASONS = STRUCTURED_RETURN_REASONS;
 
 export const CANCEL_REASONS = [
   'Ordered by mistake',
@@ -2138,22 +2328,191 @@ export interface DeliveryAttemptLog {
   lng?: number;
 }
 
-export interface ReturnRequest {
+export type ReturnLifecycleStatus =
+  | 'Requested'
+  | 'Under Review'
+  | 'Approved'
+  | 'Rejected'
+  | 'Pickup Scheduled'
+  | 'Picked Up & Verified'
+  | 'Replacement Dispatched'
+  | 'Refund Initiated'
+  | 'Completed';
+
+export type LegacyReturnStatus = 'Pending' | 'Approved' | 'Refunded' | 'Rejected';
+
+export type CodRefundMethod = 'upi' | 'bank_transfer' | 'wallet';
+
+export interface CodRefundPayoutDetails {
+  method: CodRefundMethod;
+  upiId?: string;
+  accountHolderName?: string;
+  accountNumber?: string;
+  ifscCode?: string;
+  bankName?: string;
+}
+
+export interface ReturnRequestItem {
+  productId: number;
+  productDocId?: string;
+  productName: string;
+  productImage: string;
+  selectedVariant?: string;
+  sellerId?: string;
+  sellerEmail?: string;
+  sellerName?: string;
+  unitPrice: number;
+  orderedQuantity: number;
+  returnQuantity: number;
+  lineAmount: number;
+  policyType: ReturnPolicyType;
+  windowDays: number;
+}
+
+export interface ReturnTimelineEvent {
+  status: ReturnLifecycleStatus;
+  timestamp: string;
+  actor?: string;
+  actorRole?: 'customer' | 'seller' | 'rider' | 'admin' | 'system';
+  note?: string;
+}
+
+export interface ReturnAuditLogEntry {
+  id: string;
+  returnRequestId: string;
+  orderId: number;
+  actor: string;
+  actorRole: 'customer' | 'seller' | 'rider' | 'admin' | 'system';
+  action: string;
+  oldStatus: ReturnLifecycleStatus | 'None';
+  newStatus: ReturnLifecycleStatus;
+  timestamp: string;
+  notes?: string;
+}
+
+export type ReversePickupStatus =
+  | 'Scheduled'
+  | 'Picked Up'
+  | 'Returned to Seller/Hub'
+  | 'Cancelled';
+
+export interface ReversePickupTask {
   id: string;
   docId?: string;
+  returnRequestId: string;
   orderId: number;
   orderDocId?: string;
   userId?: string;
   customerName: string;
   customerPhone: string;
-  resolution: 'Return' | 'Replace';
-  reason: string;
-  proofPhoto?: string;
-  status: 'Pending' | 'Approved' | 'Refunded' | 'Rejected';
+  pickupAddress: string;
+  pincode?: string;
   sellerIds?: string[];
   sellerEmails?: string[];
+  sellerNames?: string[];
+  items: ReturnRequestItem[];
+  resolutionType: 'Refund' | 'Replacement';
+  returnReason: string;
+  status: ReversePickupStatus;
+  riderId?: string;
+  riderName?: string;
+  riderPhone?: string;
+  riderEmail?: string;
+  scheduledAt: string;
+  pickedUpAt?: string;
+  pickupVerificationNote?: string;
+  pickupProofPhoto?: string;
+  returnedToHubAt?: string;
+  hubHandoverNote?: string;
+  createdBy?: string;
+  updatedAt?: string;
+}
+
+export interface ReturnRequest {
+  id: string;
+  docId?: string;
+  orderId: number;
+  orderDocId?: string;
+  orderNumber?: string;
+  userId?: string;
+  customerEmail?: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress?: string;
+  customerPincode?: string;
+  /** Legacy resolution field ('Return' | 'Replace') kept synced for backward compatibility */
+  resolution: 'Return' | 'Replace';
+  /** Canonical resolution type for Policy Engine & Part 2 workflows */
+  resolutionType: 'Refund' | 'Replacement';
+  /** Structured reason category */
+  reasonCategory: StructuredReturnReason | string;
+  /** Combined human-readable reason string */
+  reason: string;
+  /** Detailed customer explanation */
+  description?: string;
+  /** Legacy primary photo URL kept synced with evidenceImages[0] */
+  proofPhoto?: string;
+  /** Supporting evidence photos uploaded by the customer */
+  evidenceImages?: string[];
+  /** Canonical real-time status (also accepts legacy values when reading older records) */
+  status: ReturnLifecycleStatus | LegacyReturnStatus;
+  rejectionReason?: string;
+  isCodOrder?: boolean;
+  paymentMethod?: string;
+  razorpayPaymentId?: string;
+  codRefundDetails?: CodRefundPayoutDetails;
+  sellerIds?: string[];
+  sellerEmails?: string[];
+  /** Legacy full order items array for backward compatibility */
   items: OrderItem[];
+  /** Structured selected items with per-item return quantities */
+  selectedItems?: ReturnRequestItem[];
   totalAmount: number;
+  deliveredAt?: string;
+  timeline?: ReturnTimelineEvent[];
+  auditLog?: ReturnAuditLogEntry[];
+  // Part 2 Seller, Reverse Pickup, Inventory QC, Replacement & Refund fields
+  sellerDecision?: 'pending' | 'approved' | 'rejected';
+  sellerNote?: string;
+  sellerCounterEvidenceImages?: string[];
+  sellerDecidedAt?: string;
+  sellerDecidedBy?: string;
+  pickupTaskId?: string;
+  pickupRiderId?: string;
+  pickupRiderName?: string;
+  pickupRiderPhone?: string;
+  pickupScheduledAt?: string;
+  pickedUpAt?: string;
+  pickupVerificationNote?: string;
+  pickupProofPhoto?: string;
+  hubHandoverAt?: string;
+  hubHandoverNote?: string;
+  qcStatus?: 'pending' | 'passed' | 'failed';
+  qcVerifiedAt?: string;
+  qcNote?: string;
+  inventoryCondition?: 'pending' | 'restockable' | 'damaged';
+  inventoryRestockedAt?: string;
+  replacementOrderId?: string;
+  replacementOrderNumericId?: number;
+  replacementDispatchedAt?: string;
+  replacementCompletedAt?: string;
+  refundGatewayId?: string;
+  refundMethodUsed?: string;
+  refundIdempotencyKey?: string;
+  refundPayoutReference?: string;
+  refundDeductionAmount?: number;
+  refundDeductionReason?: string;
+  refundNetAmount?: number;
+  refundAdminOverride?: boolean;
+  refundAdminOverrideReason?: string;
+  refundInitiatedAt?: string;
+  refundCompletedAt?: string;
+  disputeStatus?: 'none' | 'open' | 'resolved';
+  disputeReason?: string;
+  disputeRaisedAt?: string;
+  disputeResolvedAt?: string;
+  disputeResolvedBy?: string;
+  adminResolutionNote?: string;
   created_at: string;
   updatedAt?: string;
 }
@@ -2222,9 +2581,15 @@ export interface Order {
   razorpay_order_id?: string;
   idempotencyKey?: string;
   paymentVerifiedAt?: string;
+  paymentErrorDescription?: string;
+  paymentRetryCount?: number;
   refundStatus?: PaymentRefundStatus;
+  refundedAmount?: number;
   refundRequestedAt?: string;
   refundReason?: string;
+  isReplacementOrder?: boolean;
+  replacementForOrderId?: number;
+  replacementForReturnId?: string;
   status: OrderStatus;
   courierName?: string;
   trackingId?: string;
@@ -2580,23 +2945,29 @@ export function isOrderCancellable(order: Pick<Order, 'status'>): boolean {
 export const RETURN_WINDOW_DAYS = 7;
 
 export function getReturnWindowInfo(
-  order: Pick<Order, 'status' | 'deliveredAt' | 'created_at'>
-): { eligible: boolean; daysLeft: number; expiresAt: Date | null } {
-  if (order.status !== 'Delivered') {
-    return { eligible: false, daysLeft: 0, expiresAt: null };
+  order: Pick<Order, 'status' | 'deliveredAt' | 'created_at'>,
+  windowDays: number = RETURN_WINDOW_DAYS,
+  nowMs: number = Date.now()
+): { eligible: boolean; daysLeft: number; hoursLeft: number; expiresAt: Date | null } {
+  if (order.status !== 'Delivered' || windowDays <= 0) {
+    return { eligible: false, daysLeft: 0, hoursLeft: 0, expiresAt: null };
   }
-  const baseStr = order.deliveredAt || order.created_at;
-  const baseDate = new Date(baseStr);
+  // Strictly evaluate from actual deliveredAt timestamp (never order creation date)
+  if (!order.deliveredAt) {
+    return { eligible: false, daysLeft: 0, hoursLeft: 0, expiresAt: null };
+  }
+  const baseDate = new Date(order.deliveredAt);
   if (Number.isNaN(baseDate.getTime())) {
-    return { eligible: true, daysLeft: RETURN_WINDOW_DAYS, expiresAt: null };
+    return { eligible: false, daysLeft: 0, hoursLeft: 0, expiresAt: null };
   }
-  const expiresAt = new Date(baseDate.getTime() + RETURN_WINDOW_DAYS * 24 * 60 * 60 * 1000);
-  const diffMs = expiresAt.getTime() - Date.now();
+  const expiresAt = new Date(baseDate.getTime() + windowDays * 24 * 60 * 60 * 1000);
+  const diffMs = expiresAt.getTime() - nowMs;
   if (diffMs <= 0) {
-    return { eligible: false, daysLeft: 0, expiresAt };
+    return { eligible: false, daysLeft: 0, hoursLeft: 0, expiresAt };
   }
+  const hoursLeft = Math.max(1, Math.ceil(diffMs / (60 * 60 * 1000)));
   const daysLeft = Math.max(1, Math.ceil(diffMs / (24 * 60 * 60 * 1000)));
-  return { eligible: true, daysLeft, expiresAt };
+  return { eligible: true, daysLeft, hoursLeft, expiresAt };
 }
 
 export function buildWhatsAppOrderShareUrl(order: Order, recipientPhone?: string): string {
