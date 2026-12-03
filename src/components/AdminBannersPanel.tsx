@@ -21,9 +21,9 @@ const BANNER_PRESETS: {
   badge: string;
 }[] = [
   {
-    label: 'Bawana Express Delivery',
-    title: 'Bawana Express Delivery · Fresh Deals Daily',
-    subtitle: 'Same-day doorstep delivery across Bawana 110039 with Cash on Delivery & UPI',
+    label: 'Local Express Delivery',
+    title: 'Local Express Delivery · Fresh Deals Daily',
+    subtitle: 'Same-day doorstep delivery across your city & local delivery zones with Cash on Delivery & UPI',
     badge: 'FAST DELIVERY',
   },
   {
@@ -336,7 +336,7 @@ export const AdminBannersPanel: React.FC<AdminBannersPanelProps> = ({
               disabled={!isMasterAdmin}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. Bawana Super Saver Sale — Up to 40% OFF"
+              placeholder="e.g., Local Super Saver Sale — Up to 40% OFF"
               className="w-full h-10 px-3 rounded-lg bg-white border border-slate-200 text-sm text-slate-900 focus:border-[#2874F0] focus:outline-none disabled:opacity-60"
             />
           </div>

@@ -712,7 +712,7 @@ export const IndianPincodeField: React.FC<IndianPincodeFieldProps> = ({
           required={required}
           value={cleanPin}
           onChange={(e) => onPincodeChange(e.target.value.replace(/\D/g, '').slice(0, 6))}
-          placeholder="e.g., 110039"
+          placeholder="e.g., 100001"
           className={`w-full h-11 px-3.5 rounded-lg border text-sm font-mono font-bold tracking-wider focus:outline-none transition ${
             isValid
               ? 'bg-emerald-50/40 border-emerald-400 text-slate-900'

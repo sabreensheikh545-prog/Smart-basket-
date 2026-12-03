@@ -1,6 +1,17 @@
 import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
-import { Order, OrderStatus, normalizeOrderStatus } from '../types';
+import {
+  AppNotificationType,
+  NotificationDeepLink,
+  Order,
+  OrderStatus,
+  normalizeOrderStatus,
+} from '../types';
+import {
+  dispatchNotificationDeepLink,
+  emitForegroundNotificationBanner,
+  isNotificationTypeAllowedByPreferences,
+} from './pushNotificationService';
 
 export type UnifiedNotificationPermission = 'granted' | 'denied' | 'prompt' | 'unsupported';
 
@@ -195,19 +206,50 @@ export interface SystemNotificationPayload {
   title: string;
   body: string;
   tag: string;
+  type?: AppNotificationType;
   orderId?: number;
+  returnRequestId?: string;
+  pickupTaskId?: string;
+  deepLink?: NotificationDeepLink;
   status?: OrderStatus;
   deliveryOtp?: string;
   highPriority?: boolean;
+  skipForegroundBanner?: boolean;
 }
 
 /**
  * Dispatches an immediate system notification bar alert via @capacitor/local-notifications
  * on Android/iOS, or safely falls back to the browser Notification API on web.
+ * Also respects user NotificationPreferences (always allowing critical Delivery OTP & security alerts)
+ * and renders a foreground in-app banner when the app is active.
  */
 export async function sendSystemNotification(
   payload: SystemNotificationPayload
 ): Promise<boolean> {
+  const isCriticalSecurityOrOtp = Boolean(payload.deliveryOtp) || payload.type === 'security';
+  if (!isCriticalSecurityOrOtp && !isNotificationTypeAllowedByPreferences(payload.type)) {
+    return false;
+  }
+
+  // Emit foreground in-app toast banner + sound/vibration when app is visible
+  if (
+    !payload.skipForegroundBanner &&
+    typeof document !== 'undefined' &&
+    document.visibilityState === 'visible'
+  ) {
+    emitForegroundNotificationBanner({
+      id: payload.tag,
+      title: payload.title,
+      body: payload.body,
+      type: payload.type,
+      urgent: Boolean(payload.highPriority),
+      orderId: payload.orderId,
+      returnRequestId: payload.returnRequestId,
+      pickupTaskId: payload.pickupTaskId,
+      deepLink: payload.deepLink,
+    });
+  }
+
   const perm = await getNotificationPermissionStatus();
   if (perm !== 'granted') {
     return false;
@@ -224,12 +266,16 @@ export async function sendSystemNotification(
             title: payload.title,
             body: payload.body,
             largeBody: payload.body,
-            summaryText: 'Smart Basket · Bawana 110039',
+            summaryText: 'Smart Basket Alerts',
             channelId: isAndroidNativeApp() ? ANDROID_ORDER_CHANNEL_ID : undefined,
             schedule: { at: new Date(Date.now() + 250) },
             autoCancel: true,
             extra: {
               orderId: payload.orderId,
+              returnRequestId: payload.returnRequestId,
+              pickupTaskId: payload.pickupTaskId,
+              route: payload.deepLink?.route,
+              targetId: payload.deepLink?.targetId,
               status: payload.status,
               hasDeliveryOtp: Boolean(payload.deliveryOtp),
             },
@@ -252,7 +298,15 @@ export async function sendSystemNotification(
       notif.onclick = () => {
         try {
           window.focus();
-          if (payload.orderId) {
+          if (payload.deepLink) {
+            dispatchNotificationDeepLink({
+              route: payload.deepLink.route,
+              targetId: payload.deepLink.targetId,
+              orderId: payload.orderId,
+              returnRequestId: payload.returnRequestId,
+              pickupTaskId: payload.pickupTaskId,
+            });
+          } else if (payload.orderId) {
             window.dispatchEvent(
               new CustomEvent('smartbasket:open-order', {
                 detail: { orderId: payload.orderId },
@@ -275,7 +329,7 @@ export async function sendSystemNotification(
 
 /**
  * Registers tap handlers on both Capacitor native notifications and web Notification clicks
- * so tapping an order alert opens that order directly in My Orders.
+ * so tapping an order or deep-link alert opens that exact screen directly.
  */
 export function registerNotificationTapHandler(
   onOpenOrder: (orderId: number) => void
@@ -298,7 +352,25 @@ export function registerNotificationTapHandler(
     let active = true;
     let removeNativeListener: (() => Promise<void>) | null = null;
     LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
-      const extra = event.notification?.extra as { orderId?: number | string } | undefined;
+      const extra = event.notification?.extra as
+        | {
+            orderId?: number | string;
+            returnRequestId?: string;
+            pickupTaskId?: string;
+            route?: NotificationDeepLink['route'];
+            targetId?: string | number;
+          }
+        | undefined;
+      if (extra?.route) {
+        dispatchNotificationDeepLink({
+          route: extra.route,
+          targetId: extra.targetId,
+          orderId: extra.orderId ? Number(extra.orderId) : undefined,
+          returnRequestId: extra.returnRequestId,
+          pickupTaskId: extra.pickupTaskId,
+        });
+        return;
+      }
       const orderId = Number(extra?.orderId || 0);
       if (orderId > 0) {
         onOpenOrder(orderId);

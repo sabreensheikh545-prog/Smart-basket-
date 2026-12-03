@@ -100,7 +100,7 @@ export const ShippingLabelModal: React.FC<Props> = ({ order, storeSettings, onCl
   const customerPincode = extractPincodeFromAddress(order.address, order.pincode);
   const totalQty = order.items.reduce((sum, it) => sum + Math.max(1, Number(it.quantity || 1)), 0);
   const hubAddress =
-    resolvedSettings.businessAddress?.trim() || 'JJ Colony, Bawana, New Delhi - 110039, India';
+    resolvedSettings.businessAddress?.trim() || 'Main Fulfillment Hub, City/Local Store Address';
   const hubPhone = resolvedSettings.supportPhone?.trim() || '+91 9876543210';
 
   const handlePrint = () => {
@@ -176,13 +176,13 @@ export const ShippingLabelModal: React.FC<Props> = ({ order, storeSettings, onCl
                 SMART BASKET
               </p>
               <p className="text-[10px] font-bold uppercase tracking-widest mt-1">
-                EXPRESS SURFACE · BAWANA HUB
+                EXPRESS SURFACE · MAIN DISPATCH HUB
               </p>
             </div>
             <div className="text-right border-2 border-black px-2 py-1">
               <p className="text-[9px] font-bold uppercase leading-none">HUB ROUTING</p>
               <p className="text-xs font-black font-mono leading-tight mt-0.5">
-                DEL / {customerPincode || '110039'}
+                HUB / {customerPincode || '100001'}
               </p>
             </div>
           </div>
@@ -269,7 +269,7 @@ export const ShippingLabelModal: React.FC<Props> = ({ order, storeSettings, onCl
                 <div>
                   <span className="font-bold uppercase block text-[9px]">DISPATCH HUB</span>
                   <span className="font-bold truncate block">
-                    {order.fulfilledWarehouseName || 'Bawana Hub (110039)'}
+                    {order.fulfilledWarehouseName || 'Main Dispatch Hub'}
                   </span>
                 </div>
                 <div>
@@ -334,7 +334,7 @@ export const ShippingLabelModal: React.FC<Props> = ({ order, storeSettings, onCl
               IF UNDELIVERED, RETURN TO:
             </p>
             <p className="font-black uppercase text-[11px]">
-              Smart Basket Bawana Hub (110039)
+              Smart Basket Main Dispatch Hub
             </p>
             <p className="font-semibold">{hubAddress}</p>
             <p className="font-mono font-bold mt-0.5">

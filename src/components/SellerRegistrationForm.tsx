@@ -125,12 +125,12 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
   const [shopAddress, setShopAddress] = useState(
     () => existingRejectedProfile?.pickupAddress || currentUser.address || ''
   );
-  const [city, setCity] = useState(() => existingRejectedProfile?.city || 'Delhi');
+  const [city, setCity] = useState(() => existingRejectedProfile?.city || '');
   const [pincode, setPincode] = useState(() => {
     const savedPin = existingRejectedProfile?.pickupPincode?.replace(/\D/g, '').slice(0, 6);
     if (savedPin && savedPin.length === 6) return savedPin;
     const addrPin = (currentUser.address || '').match(/\b[1-9]\d{5}\b/)?.[0];
-    return addrPin || '110039';
+    return addrPin || '';
   });
   const [selectedCategories, setSelectedCategories] = useState<string[]>(() =>
     Array.isArray(existingRejectedProfile?.productCategories)
@@ -340,10 +340,10 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
       errors.shopAddress = 'Enter your complete shop address (building, street, landmark).';
     }
     if (cleanCity.length < 2) {
-      errors.city = 'Enter your city name (default: Delhi).';
+      errors.city = 'Enter your city name.';
     }
     if (!isValidIndianPincodeFormat(cleanPin)) {
-      errors.pincode = 'Enter a valid 6-digit Indian pincode (e.g., 110039).';
+      errors.pincode = 'Enter a valid 6-digit pincode (e.g., 100001).';
     }
     if (selectedCategories.length === 0) {
       errors.categories = 'Select at least one product category for your shop.';
@@ -395,7 +395,7 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
         whatsappNumber: cleanWhatsapp,
         storeName: shopName.trim(),
         pickupAddress: shopAddress.trim(),
-        city: city.trim() || 'Delhi',
+        city: city.trim() || 'Local City',
         pickupPincode: cleanPin,
         productCategories: selectedCategories,
         productDescription: productDescription.trim(),
@@ -436,14 +436,14 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
   return (
     <div className="min-h-screen bg-[#F1F3F6] flex flex-col">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 bg-[#2874F0] text-white shadow-sm">
+      <header className="sticky top-0 z-30 bg-[#2874F0] text-white shadow-sm pt-safe">
         <div className="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <span className="text-lg font-extrabold italic tracking-tight whitespace-nowrap shrink-0">
               Smart <span className="text-[#FFE500]">Basket</span>
             </span>
             <span className="hidden sm:inline text-xs text-blue-100 whitespace-nowrap truncate">
-              Sell on Smart Basket · Bawana, Delhi 110039
+              Sell on Smart Basket · Your City &amp; Local Delivery Zones
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -477,13 +477,13 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
       </header>
 
       {/* Main Responsive Container */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 py-6 lg:py-8">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 pt-6 lg:pt-8 pb-safe-8">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Primary Mobile-First Form Column */}
           <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="bg-gradient-to-r from-[#1854C6] to-[#2874F0] px-5 sm:px-6 py-5 text-white">
               <p className="text-xs font-medium text-blue-100">
-                Smart Basket Seller Partner Program · Bawana, Delhi 110039
+                Smart Basket Seller Partner Program · Your City &amp; Local Delivery Zones
               </p>
               <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight mt-1">
                 {isResubmitMode
@@ -711,7 +711,7 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
                 <div className="border-b border-slate-100 pb-2">
                   <h2 className="text-sm font-bold text-slate-900">2. Shop &amp; Location Details</h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Default service hub is Bawana, Delhi – 110039 (editable for your shop area).
+                    Enter your store pickup address, city, and local delivery zone pincode.
                   </p>
                 </div>
 
@@ -762,7 +762,7 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
                         setFieldErrors((p) => ({ ...p, shopAddress: '' }));
                       }
                     }}
-                    placeholder="Shop No., Main Market / Sector, Bawana, Landmark"
+                    placeholder="Shop No., Street / Market, City/Local store address"
                     maxLength={400}
                     className={`w-full p-3.5 rounded-xl bg-slate-50 border text-sm text-slate-900 focus:bg-white focus:outline-none transition ${
                       fieldErrors.shopAddress
@@ -795,7 +795,7 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
                           setFieldErrors((p) => ({ ...p, city: '' }));
                         }
                       }}
-                      placeholder="Delhi"
+                      placeholder="e.g., Your City"
                       maxLength={80}
                       className={`w-full min-h-[44px] px-3.5 rounded-xl bg-slate-50 border text-sm text-slate-900 focus:bg-white focus:outline-none transition ${
                         fieldErrors.city
@@ -827,7 +827,7 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
                           setFieldErrors((p) => ({ ...p, pincode: '' }));
                         }
                       }}
-                      placeholder="110039"
+                      placeholder="e.g., 100001"
                       className={`w-full min-h-[44px] px-3.5 rounded-xl bg-slate-50 border text-sm font-mono tabular-nums text-slate-900 focus:bg-white focus:outline-none transition ${
                         fieldErrors.pincode
                           ? 'border-rose-400 focus:border-rose-500'
@@ -840,7 +840,7 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
                       </p>
                     ) : (
                       <p className="mt-1 text-xs text-slate-500">
-                        Default: Delhi – 110039 (Bawana)
+                        Enter your 6-digit local store pincode (e.g., 100001)
                       </p>
                     )}
                   </div>
@@ -1236,7 +1236,7 @@ export const SellerRegistrationForm: React.FC<SellerRegistrationFormProps> = ({
               <div>
                 <h2 className="text-sm font-bold text-slate-900">How Seller Onboarding Works</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Fast local verification for Bawana &amp; Delhi NCR merchants
+                  Fast local verification for city &amp; regional merchants
                 </p>
               </div>
 

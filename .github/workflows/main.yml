@@ -41,10 +41,17 @@ jobs:
             "appName": "Smart Basket",
             "webDir": "dist",
             "plugins": {
+              "SystemBars": {
+                "insetsHandling": "css",
+                "style": "DARK"
+              },
               "StatusBar": {
-                "overlaysWebView": false,
+                "overlaysWebView": true,
                 "backgroundColor": "#2874F0",
                 "style": "DARK"
+              },
+              "PushNotifications": {
+                "presentationOptions": ["badge", "sound", "alert"]
               }
             }
           }

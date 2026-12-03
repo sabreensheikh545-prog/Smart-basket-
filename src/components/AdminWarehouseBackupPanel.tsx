@@ -58,7 +58,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
 }) => {
   const [hubName, setHubName] = useState('');
   const [hubPincode, setHubPincode] = useState('');
-  const [hubCity, setHubCity] = useState('New Delhi');
+  const [hubCity, setHubCity] = useState('');
   const [hubAddress, setHubAddress] = useState('');
   const [savingHubs, setSavingHubs] = useState(false);
 
@@ -78,7 +78,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
     const cleanName = hubName.trim();
     const cleanPin = hubPincode.replace(/\D/g, '').slice(0, 6);
     if (!cleanName || cleanPin.length !== 6) {
-      onToast('Enter a valid hub name and 6-digit Delhi NCR pincode.', 'error');
+      onToast('Enter a valid hub name and 6-digit pincode.', 'error');
       return;
     }
     const id = `wh_${cleanPin}_${Date.now().toString(36).slice(-4)}`;
@@ -86,8 +86,8 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
       id,
       name: cleanName.includes(cleanPin) ? cleanName : `${cleanName} - ${cleanPin}`,
       pincode: cleanPin,
-      city: hubCity.trim() || 'New Delhi',
-      address: hubAddress.trim() || `${cleanName}, ${hubCity.trim() || 'New Delhi'} - ${cleanPin}`,
+      city: hubCity.trim() || 'Local City',
+      address: hubAddress.trim() || `${cleanName}, ${hubCity.trim() || 'Local City'} - ${cleanPin}`,
       isDefault: warehouses.length === 0,
       active: true,
       created_at: new Date().toISOString(),
@@ -96,7 +96,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
     await persistHubs(next, `Warehouse hub "${newHub.name}" added.`);
     setHubName('');
     setHubPincode('');
-    setHubCity('New Delhi');
+    setHubCity('');
     setHubAddress('');
   };
 
@@ -123,7 +123,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
 
   const handleDeleteHub = async (hub: WarehouseHub) => {
     if (hub.isDefault || hub.id === DEFAULT_WAREHOUSE_HUB_ID) {
-      onToast('Bawana Main Hub / Default Hub cannot be removed.', 'error');
+      onToast('Default Main Hub cannot be removed.', 'error');
       return;
     }
     const next = warehouses.filter((w) => w.id !== hub.id);
@@ -149,7 +149,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
           <div>
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Building2 className="w-5 h-5 text-[#2874F0]" />
-              Multi-Warehouse &amp; Delhi NCR Dispatch Hubs
+              Multi-Warehouse &amp; Local Dispatch Hubs
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               Manage Smart Basket fulfillment hubs. Stock deducts atomically on order placement and automatically reconciles back on cancellation or return.
@@ -247,7 +247,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
           })}
         </div>
 
-        {/* Add New Delhi NCR Hub Form */}
+        {/* Add New Dispatch Hub Form */}
         <form
           onSubmit={handleAddHub}
           className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-12 gap-2.5"
@@ -260,7 +260,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
               type="text"
               value={hubName}
               onChange={(e) => setHubName(e.target.value)}
-              placeholder="e.g. Rohini Sector 18 Hub"
+              placeholder="e.g., Central City Hub"
               className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-none focus:border-[#2874F0]"
             />
           </div>
@@ -272,7 +272,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
               maxLength={6}
               value={hubPincode}
               onChange={(e) => setHubPincode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              placeholder="110089"
+              placeholder="e.g., 100001"
               className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 tabular-nums focus:outline-none focus:border-[#2874F0]"
             />
           </div>
@@ -282,7 +282,7 @@ export const AdminWarehouseBackupPanel: React.FC<AdminWarehouseBackupPanelProps>
               type="text"
               value={hubCity}
               onChange={(e) => setHubCity(e.target.value)}
-              placeholder="New Delhi"
+              placeholder="Your City"
               className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-none focus:border-[#2874F0]"
             />
           </div>

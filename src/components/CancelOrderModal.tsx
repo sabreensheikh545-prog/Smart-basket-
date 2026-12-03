@@ -42,7 +42,7 @@ export const CancelOrderModal: React.FC<Props> = ({ order, onClose, onConfirmCan
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-t-2xl sm:rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden max-h-[90vh] flex flex-col"
+        className="w-full max-w-md rounded-t-2xl sm:rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden max-h-[90vh] flex flex-col pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between shrink-0">

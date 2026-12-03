@@ -247,7 +247,7 @@ export const CategoriesView: React.FC<Props> = ({
   return (
     <div className="min-h-[calc(100vh-56px)] bg-white flex flex-col">
       {/* Sticky Top Header (Flipkart Categories Style) */}
-      <div className="sticky top-0 z-30 bg-[#2874F0] text-white border-b border-blue-600/40 shadow-xs pt-[max(env(safe-area-inset-top),34px)] md:pt-0">
+      <div className="sticky top-0 z-30 bg-[#2874F0] text-white border-b border-blue-600/40 shadow-xs pt-safe">
         <div className="max-w-7xl mx-auto px-3 sm:px-4 h-13 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -325,7 +325,7 @@ export const CategoriesView: React.FC<Props> = ({
         {/* Left Vertical Sidebar */}
         <aside
           aria-label="Product Categories"
-          className="w-[84px] sm:w-[116px] md:w-[152px] shrink-0 bg-[#F1F3F6] border-r border-slate-200 overflow-y-auto sticky top-[52px] self-start max-h-[calc(100vh-112px)] no-scrollbar"
+          className="w-[84px] sm:w-[116px] md:w-[152px] shrink-0 bg-[#F1F3F6] border-r border-slate-200 overflow-y-auto sticky top-[calc(52px+var(--sb-safe-top))] self-start max-h-[calc(100vh-112px-var(--sb-safe-top))] no-scrollbar"
         >
           <div className="divide-y divide-slate-200/70">
             {sidebarItems.map((item) => {

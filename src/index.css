@@ -5,7 +5,17 @@
   --font-mono: "JetBrains Mono", monospace;
 }
 
+:root {
+  --sb-safe-top-fallback: 0px;
+  --sb-safe-bottom-fallback: 0px;
+  --sb-safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px), var(--sb-safe-top-fallback, 0px));
+  --sb-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px), var(--sb-safe-bottom-fallback, 0px));
+  --sb-safe-left: max(env(safe-area-inset-left, 0px), var(--safe-area-inset-left, 0px));
+  --sb-safe-right: max(env(safe-area-inset-right, 0px), var(--safe-area-inset-right, 0px));
+}
+
 html, body {
+  min-height: 100dvh;
   overflow-x: clip;
   max-width: 100%;
   touch-action: manipulation;
@@ -16,12 +26,36 @@ html, body {
   -webkit-touch-callout: none;
 }
 
-.pb-safe {
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+.pt-safe {
+  padding-top: var(--sb-safe-top);
 }
 
-.pt-safe {
-  padding-top: env(safe-area-inset-top, 0px);
+.pb-safe {
+  padding-bottom: var(--sb-safe-bottom);
+}
+
+.pl-safe {
+  padding-left: var(--sb-safe-left);
+}
+
+.pr-safe {
+  padding-right: var(--sb-safe-right);
+}
+
+.pt-safe-4 {
+  padding-top: calc(1rem + var(--sb-safe-top));
+}
+
+.pb-safe-4 {
+  padding-bottom: calc(1rem + var(--sb-safe-bottom));
+}
+
+.pb-safe-6 {
+  padding-bottom: calc(1.5rem + var(--sb-safe-bottom));
+}
+
+.pb-safe-8 {
+  padding-bottom: calc(2rem + var(--sb-safe-bottom));
 }
 
 @keyframes sbShimmer {

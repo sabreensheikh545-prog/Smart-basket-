@@ -137,10 +137,10 @@ export const DEFAULT_WAREHOUSE_HUB_ID = 'wh_bawana_110039';
 export const DEFAULT_WAREHOUSES: WarehouseHub[] = [
   {
     id: DEFAULT_WAREHOUSE_HUB_ID,
-    name: 'Bawana Main Hub - 110039',
-    pincode: '110039',
-    city: 'New Delhi',
-    address: 'JJ Colony, Bawana, New Delhi - 110039',
+    name: 'Main Fulfillment Hub',
+    pincode: '100001',
+    city: 'Your City',
+    address: 'Main Fulfillment Hub, City/Local Store Address',
     isDefault: true,
     active: true,
     created_at: '2025-01-01T00:00:00.000Z',
@@ -682,7 +682,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   supportEmail: 'sabreensheikh545@gmail.com',
   supportPhone: '+91 9876543210',
   gstin: '',
-  businessAddress: 'JJ Colony, Bawana, New Delhi - 110039, India',
+  businessAddress: 'Main Fulfillment Hub · Your City & Local Delivery Zones',
   defaultSellerCommissionPercent: DEFAULT_SELLER_COMMISSION_PERCENT,
   categoryCommissions: {},
 };
@@ -756,7 +756,11 @@ export interface AdminAuditLog {
 
 export const LOW_STOCK_THRESHOLD = 5;
 
-export type NotificationRecipientRole = 'customer' | 'seller' | 'admin';
+export type NotificationRecipientRole = 'customer' | 'seller' | 'rider' | 'admin' | 'all';
+
+export type BroadcastAudience = 'all' | 'customers' | 'sellers' | 'riders' | 'specific_user';
+
+export type BroadcastCategory = 'Promo' | 'System Update' | 'Policy' | 'Offer';
 
 export type NotificationCategory =
   | 'orders'
@@ -765,9 +769,13 @@ export type NotificationCategory =
   | 'offers'
   | 'security'
   | 'seller'
+  | 'delivery'
+  | 'admin'
+  | 'policy'
   | 'system';
 
 export type NotificationDeepLinkRoute =
+  | 'home'
   | 'order'
   | 'payment_retry'
   | 'returns'
@@ -775,14 +783,21 @@ export type NotificationDeepLinkRoute =
   | 'products'
   | 'profile'
   | 'security'
+  | 'notification_settings'
   | 'seller_orders'
   | 'seller_returns'
   | 'seller_products'
   | 'seller_earnings'
   | 'seller_verification'
+  | 'rider_active'
+  | 'rider_pickups'
+  | 'rider_earnings'
   | 'admin_orders'
   | 'admin_returns'
   | 'admin_sellers'
+  | 'admin_riders'
+  | 'admin_finance'
+  | 'admin_products'
   | 'admin_announcements'
   | 'support';
 
@@ -794,16 +809,36 @@ export interface NotificationDeepLink {
 
 export interface NotificationPreferences {
   orderUpdates: boolean;
+  returnRefundAlerts: boolean;
+  paymentsPayouts: boolean;
   promotionsAndOffers: boolean;
-  accountAndSecurity: true; // Always enabled for account safety
+  inAppSoundVibration: boolean;
+  urgentDeliveryAlerts: boolean;
+  accountAndSecurity: true; // Always enabled for account safety & critical security alerts
   updatedAt?: string;
 }
 
 export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   orderUpdates: true,
+  returnRefundAlerts: true,
+  paymentsPayouts: true,
   promotionsAndOffers: true,
+  inAppSoundVibration: true,
+  urgentDeliveryAlerts: true,
   accountAndSecurity: true,
 };
+
+export interface FcmTokenRecord {
+  id: string;
+  token: string;
+  platform: 'android' | 'ios' | 'web';
+  role: NotificationRecipientRole;
+  deviceLabel?: string;
+  userId?: string;
+  riderId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export type AppNotificationType =
   | 'welcome'
@@ -816,6 +851,7 @@ export type AppNotificationType =
   | 'out_for_delivery'
   | 'delivered'
   | 'order_update'
+  | 'order_cancelled'
   | 'return_update'
   | 'refund_update'
   | 'low_stock'
@@ -824,7 +860,22 @@ export type AppNotificationType =
   | 'seller_payout'
   | 'seller_return'
   | 'product_moderation'
+  | 'delivery_assigned'
+  | 'ready_for_pickup'
+  | 'address_updated'
+  | 'return_pickup'
+  | 'rider_payout'
+  | 'cod_reminder'
+  | 'admin_seller_kyc'
+  | 'admin_rider_kyc'
+  | 'admin_high_value_order'
+  | 'admin_payment_issue'
+  | 'admin_return_escalation'
+  | 'admin_low_stock'
   | 'admin_announcement'
+  | 'system_update'
+  | 'policy'
+  | 'offer'
   | 'promo'
   | 'security'
   | 'chat';
@@ -833,17 +884,26 @@ export interface AppNotification {
   id: string;
   notificationId?: string;
   docId?: string;
-  userId: string; // recipient uid, 'broadcast', 'broadcast_customers', 'broadcast_sellers', or 'admin_inbox'
+  userId: string; // recipient uid, riderId, 'broadcast', 'broadcast_customers', 'broadcast_sellers', 'broadcast_riders', or 'admin_inbox'
   recipientId?: string;
   recipientRole?: NotificationRecipientRole;
   category?: NotificationCategory;
+  audience?: BroadcastAudience;
+  broadcastCategory?: BroadcastCategory;
+  targetUserId?: string;
   title: string;
   body: string;
   type: AppNotificationType;
   orderId?: number;
   returnRequestId?: string;
+  pickupTaskId?: string;
   productId?: number;
   deepLink?: NotificationDeepLink;
+  urgent?: boolean;
+  scheduledFor?: string;
+  sentCount?: number;
+  readCount?: number;
+  readBy?: string[];
   read: boolean;
   isRead?: boolean;
   readAt?: string;
@@ -1406,8 +1466,9 @@ export const SMART_BASKET_SERVICEABLE_PINCODES: Record<
   string,
   { zoneLabel: string; estimatedDelivery: string }
 > = {
-  '110039': { zoneLabel: 'Bawana Main Hub (Express Zone)', estimatedDelivery: 'Same-Day / Next-Day Delivery' },
-  '110040': { zoneLabel: 'Narela & Bawana Industrial Area', estimatedDelivery: '1–2 Business Days' },
+  '100001': { zoneLabel: 'Primary Local Delivery Zone (Express)', estimatedDelivery: 'Same-Day / Next-Day Delivery' },
+  '110039': { zoneLabel: 'Local Express Hub Zone', estimatedDelivery: 'Same-Day / Next-Day Delivery' },
+  '110040': { zoneLabel: 'Extended Local Delivery Zone', estimatedDelivery: '1–2 Business Days' },
   '110042': { zoneLabel: 'Samaypur Badli / Libaspur', estimatedDelivery: '1–2 Business Days' },
   '110036': { zoneLabel: 'Alipur & Bakhtawarpur', estimatedDelivery: '1–2 Business Days' },
   '110081': { zoneLabel: 'Kanjhawala & Karala', estimatedDelivery: '1–2 Business Days' },
@@ -1496,7 +1557,7 @@ export function checkPincodeServiceability(
     validFormat: true,
     serviceable: false,
     blocked: false,
-    warning: `PIN code ${pincode} is currently outside Smart Basket's serviceable delivery zones (Bawana 110039 & North-West Delhi). You can still save this address, but delivery is unavailable here right now.`,
+    warning: `PIN code ${pincode} is currently outside Smart Basket's active local delivery zones. You can still save this address, but delivery is unavailable here right now.`,
   };
 }
 
@@ -2270,7 +2331,7 @@ export const SELLER_REJECT_ORDER_REASONS = [
   'Unable to prepare within delivery timeline',
   'Item damaged during quality inspection',
   'Pricing or catalog listing discrepancy',
-  'Store temporarily closed / Bawana pickup unavailable',
+  'Store temporarily closed / local pickup unavailable',
 ] as const;
 
 export interface OrderActivityEntry {

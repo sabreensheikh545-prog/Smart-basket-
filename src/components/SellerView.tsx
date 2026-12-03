@@ -1451,14 +1451,14 @@ export const SellerView: React.FC<Props> = ({
 
     return (
       <div className="min-h-screen bg-[#F1F3F6] flex flex-col">
-        <header className="bg-[#2874F0] text-white shadow-sm">
+        <header className="sticky top-0 z-30 bg-[#2874F0] text-white shadow-sm pt-safe">
           <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">
               <span className="text-lg font-extrabold italic tracking-tight whitespace-nowrap shrink-0">
                 Smart <span className="text-[#FFE500]">Basket</span>
               </span>
               <span className="hidden sm:inline text-xs text-blue-100 whitespace-nowrap truncate">
-                Become a Seller · Bawana, Delhi 110039
+                Become a Seller · Your City &amp; Local Delivery Zones
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -1480,7 +1480,7 @@ export const SellerView: React.FC<Props> = ({
           </div>
         </header>
 
-        <main className="flex-1 flex items-center justify-center p-4">
+        <main className="flex-1 flex items-center justify-center px-4 pt-4 pb-safe-6">
           <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-lg overflow-hidden">
             <div className="bg-gradient-to-r from-[#1854C6] to-[#2874F0] px-6 py-6 text-white">
               <div className="flex items-center gap-3">
@@ -1794,9 +1794,9 @@ export const SellerView: React.FC<Props> = ({
       : earnings.withdrawableBalance;
 
   return (
-    <div className="min-h-screen bg-[#F1F3F6] pb-20 md:pb-10">
+    <div className="min-h-screen bg-[#F1F3F6] pb-[calc(5rem+var(--sb-safe-bottom))] md:pb-10">
       {/* Seller Top Header */}
-      <header className="sticky top-0 z-40 bg-[#2874F0] text-white shadow-sm">
+      <header className="sticky top-0 z-40 bg-[#2874F0] text-white shadow-sm pt-safe">
         <div className="max-w-7xl mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -1912,7 +1912,7 @@ export const SellerView: React.FC<Props> = ({
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="px-5 py-4 bg-[#2874F0] text-white flex items-start justify-between gap-2">
+        <div className="px-5 pt-safe-4 pb-4 bg-[#2874F0] text-white flex items-start justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-full bg-[#FFE500] text-[#2874F0] font-extrabold text-sm flex items-center justify-center shrink-0">
               {sellerProfile.storeName.charAt(0).toUpperCase()}
@@ -1931,7 +1931,7 @@ export const SellerView: React.FC<Props> = ({
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1">
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
           {(
             [
               { id: 'dashboard', label: 'Seller Dashboard', icon: 'fa-chart-line' },
@@ -1971,7 +1971,7 @@ export const SellerView: React.FC<Props> = ({
           ))}
         </nav>
 
-        <div className="p-4 border-t border-slate-100 space-y-2">
+        <div className="px-4 pt-4 pb-safe-4 border-t border-slate-100 space-y-2">
           <button
             type="button"
             onClick={() => {
@@ -3353,7 +3353,7 @@ export const SellerView: React.FC<Props> = ({
                     value={trackingNoteDraft}
                     onChange={(e) => setTrackingNoteDraft(e.target.value)}
                     disabled={!canActAsApprovedSeller || isDetailBusy}
-                    placeholder="e.g. Packed at Bawana Hub, Delhi 110039"
+                    placeholder="e.g., Packed at Local Dispatch Hub"
                     className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 disabled:opacity-60"
                   />
                 </div>
@@ -3662,7 +3662,7 @@ export const SellerView: React.FC<Props> = ({
       </main>
 
       {/* Seller Mobile Bottom Nav */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 pb-safe">
         <div className="grid grid-cols-5 h-14 items-center">
           {(
             [
@@ -4128,7 +4128,7 @@ export const SellerView: React.FC<Props> = ({
                   type="text"
                   value={trackingNoteDraft}
                   onChange={(e) => setTrackingNoteDraft(e.target.value)}
-                  placeholder="Dispatched from Bawana Warehouse, Delhi"
+                  placeholder="Dispatched from Local Warehouse Hub"
                   className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900"
                 />
               </div>

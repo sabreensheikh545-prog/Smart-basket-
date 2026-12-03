@@ -299,7 +299,7 @@ export const OrderDetailsView: React.FC<Props> = ({
                         : 'Master Admin has scheduled a fresh delivery re-attempt.'
                       : order.deliveryFailureNote
                       ? `Reason: ${order.deliveryFailureNote}`
-                      : 'Delivery attempt unsuccessful — Bawana Hub will coordinate a re-attempt.',
+                      : 'Delivery attempt unsuccessful — Dispatch Hub will coordinate a re-attempt.',
                   timestamp: formatDateTime(
                     order.deliveryAttemptState === 'reattempt_scheduled'
                       ? order.reattemptScheduledAt || order.lastFailedAttemptAt
@@ -922,7 +922,7 @@ export const OrderDetailsView: React.FC<Props> = ({
                 <p className="text-[11px] text-rose-800">{order.deliveryFailureNote}</p>
               )}
               <p className="text-[11px] text-rose-700">
-                Smart Basket Bawana Hub has been alerted to schedule a re-attempt or partner reassignment.
+                Smart Basket Dispatch Hub has been alerted to schedule a re-attempt or partner reassignment.
               </p>
             </div>
           )}

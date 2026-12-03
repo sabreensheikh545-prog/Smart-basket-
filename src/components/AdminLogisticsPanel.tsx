@@ -1522,7 +1522,7 @@ export const AdminLogisticsPanel: React.FC<Props> = ({
                     type="text"
                     value={bookingNote}
                     onChange={(e) => setBookingNote(e.target.value)}
-                    placeholder="e.g. Bawana Hub morning batch"
+                    placeholder="e.g., Main Dispatch Hub morning batch"
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#2874F0]"
                   />
                 </div>

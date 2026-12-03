@@ -1043,8 +1043,8 @@ export const ProductDetailsView: React.FC<Props> = ({
                       }
                       placeholder={
                         lang === 'hi'
-                          ? '6-अंकों का पिनकोड दर्ज करें (जैसे 110039)'
-                          : 'Enter 6-digit Indian pincode (e.g. 110039)'
+                          ? '6-अंकों का पिनकोड दर्ज करें (जैसे 100001)'
+                          : 'Enter 6-digit pincode (e.g., 100001)'
                       }
                       className="flex-1 h-9 px-3 rounded-md bg-slate-50 border border-slate-300 text-xs sm:text-sm font-mono focus:bg-white focus:border-[#2874F0] focus:outline-none"
                     />
@@ -1850,7 +1850,7 @@ export const ProductDetailsView: React.FC<Props> = ({
       </main>
 
       {/* Authentic Flipkart Fixed Full-Width Bottom Action Bar (Flush Two-Button Split) */}
-      <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-[0_-2px_10px_rgba(15,23,42,0.08)] pb-[env(safe-area-inset-bottom)]">
+      <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-[0_-2px_10px_rgba(15,23,42,0.08)] pb-safe">
         <div className="grid grid-cols-2 h-13">
           <button
             type="button"

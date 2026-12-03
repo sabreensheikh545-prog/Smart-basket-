@@ -97,7 +97,7 @@ export const SellerApplicationStatusTracker: React.FC<SellerApplicationStatusTra
   return (
     <div className="min-h-screen bg-[#F1F3F6] flex flex-col">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 bg-[#2874F0] text-white shadow-sm">
+      <header className="sticky top-0 z-30 bg-[#2874F0] text-white shadow-sm pt-safe">
         <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <span className="text-lg font-extrabold italic tracking-tight whitespace-nowrap shrink-0">
@@ -126,7 +126,7 @@ export const SellerApplicationStatusTracker: React.FC<SellerApplicationStatusTra
         </div>
       </header>
 
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 py-6 lg:py-8 space-y-6">
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 pt-6 lg:pt-8 pb-safe-8 space-y-6">
         {/* Status Hero Card */}
         <section className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
           <div className={`${statusMeta.headerClass} px-5 sm:px-6 py-6`}>
@@ -352,7 +352,7 @@ export const SellerApplicationStatusTracker: React.FC<SellerApplicationStatusTra
                     {sellerProfile.pickupAddress || 'Not specified'}
                   </p>
                   <p className="text-slate-600 mt-0.5 tabular-nums">
-                    {sellerProfile.city || 'Delhi'} – {sellerProfile.pickupPincode || '110039'}
+                    {sellerProfile.city || 'Your City'} – {sellerProfile.pickupPincode || '100001'}
                   </p>
                 </div>
 
@@ -405,7 +405,7 @@ export const SellerApplicationStatusTracker: React.FC<SellerApplicationStatusTra
                   <i className="fa-solid fa-envelope"></i>
                   <span>sabreensheikh545@gmail.com</span>
                 </a>
-                <p className="text-[11px] text-slate-500">Bawana, Delhi – 110039</p>
+                <p className="text-[11px] text-slate-500">Your City &amp; Local Delivery Zones</p>
               </div>
 
               <button

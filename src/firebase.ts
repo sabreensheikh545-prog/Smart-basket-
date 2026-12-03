@@ -13,7 +13,7 @@ const firebaseConfig = {
   measurementId: "G-8R8LGTXHK5",
 };
 
-const app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfig);
+export const app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app);
 export const RAZORPAY_FUNCTIONS_REGION = 'asia-south1';

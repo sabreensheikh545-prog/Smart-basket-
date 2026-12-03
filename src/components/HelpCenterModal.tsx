@@ -28,7 +28,7 @@ const HELP_FAQS: { id: string; question: string; answer: string; category: Suppo
     id: 'delivery-speed',
     question: 'Where does Smart Basket deliver and how fast is delivery?',
     answer:
-      'Smart Basket operates from JJ Colony, Bawana, Delhi - 110039. Express same-day or next-day delivery is available in Bawana (110039), with 1–2 business day delivery across nearby North & North-West Delhi serviceable PIN codes.',
+      'Smart Basket dispatches orders from our verified Main Fulfillment Hub and local partner stores. Express same-day or next-day delivery is available in primary local delivery zones, with 1–2 business day delivery across nearby serviceable postal codes.',
     category: 'Delivery Delay',
   },
   {
@@ -192,7 +192,7 @@ export const HelpCenterModal: React.FC<Props> = ({
   };
 
   const whatsappHelpUrl = `https://wa.me/${SMART_BASKET_SUPPORT_PHONE_RAW}?text=${encodeURIComponent(
-    `Hello Smart Basket Support (Bawana 110039), I need help with my account/order.${
+    `Hello Smart Basket Support, I need help with my account/order.${
       currentUser?.name ? ` Name: ${currentUser.name}.` : ''
     }`
   )}`;
@@ -203,7 +203,7 @@ export const HelpCenterModal: React.FC<Props> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 max-h-[92vh] flex flex-col overflow-hidden"
+        className="w-full max-w-xl bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 max-h-[92vh] flex flex-col overflow-hidden pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -217,7 +217,7 @@ export const HelpCenterModal: React.FC<Props> = ({
                 Help Center &amp; Contact Support
               </h2>
               <p className="text-[11px] text-blue-100 truncate">
-                Smart Basket Bawana (110039) · Support {SMART_BASKET_SUPPORT_PHONE}
+                Smart Basket · Support {SMART_BASKET_SUPPORT_PHONE}
               </p>
             </div>
           </div>
@@ -427,8 +427,8 @@ export const HelpCenterModal: React.FC<Props> = ({
                     {SMART_BASKET_SUPPORT_PHONE}
                   </span>
                 </p>
-                <p>Hub Address: JJ Colony, Bawana, New Delhi - 110039</p>
-                <p>Support Hours: Monday – Sunday, 9:00 AM – 9:00 PM IST</p>
+                <p>Hub Address: Main Fulfillment Hub · Your City &amp; Local Delivery Zones</p>
+                <p>Support Hours: Monday – Sunday, 9:00 AM – 9:00 PM</p>
               </div>
             </div>
           ) : activeTab === 'raise' ? (

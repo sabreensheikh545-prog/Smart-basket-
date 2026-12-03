@@ -446,6 +446,10 @@ service cloud.firestore {
         allow read, write: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isVerifiedAdmin());
       }
 
+      match /fcmTokens/{tokenId} {
+        allow read, write: if isValidId(userId) && isValidId(tokenId) && (isOwner(userId) || isVerifiedAdmin());
+      }
+
       match /two_factor_challenges/{challengeId} {
         allow get, delete: if isValidId(userId) && isValidId(challengeId) && isOwner(userId);
         allow list: if false;
@@ -1195,14 +1199,31 @@ service cloud.firestore {
     // ==================== NOTIFICATIONS & LIVE SUPPORT CHAT ====================
     match /notifications/{notifId} {
       allow read: if isVerifiedAdmin() ||
-        resource.data.userId == 'broadcast' ||
-        (isSignedIn() && resource.data.userId == request.auth.uid);
+        resource.data.userId in ['broadcast', 'broadcast_customers', 'broadcast_sellers', 'broadcast_riders'] ||
+        (isSignedIn() && (
+          resource.data.userId == request.auth.uid ||
+          resource.data.get('recipientId', '') == request.auth.uid ||
+          (isApprovedRider() && resource.data.get('recipientRole', '') == 'rider')
+        ));
       allow create: if isValidId(notifId) && (
         isVerifiedAdmin() || (
           isSignedIn() &&
-          request.resource.data.userId != 'broadcast' && (
+          !(request.resource.data.userId in ['broadcast', 'broadcast_customers', 'broadcast_sellers', 'broadcast_riders']) && (
             request.resource.data.userId == request.auth.uid ||
-            request.resource.data.type == 'low_stock' ||
+            request.resource.data.userId == 'admin_inbox' ||
+            request.resource.data.type in [
+              'low_stock',
+              'address_updated',
+              'order_cancelled',
+              'seller_order',
+              'seller_return',
+              'admin_seller_kyc',
+              'admin_rider_kyc',
+              'admin_high_value_order',
+              'admin_payment_issue',
+              'admin_return_escalation',
+              'admin_low_stock'
+            ] ||
             isApprovedRider() ||
             isApprovedSeller()
           )
@@ -1210,12 +1231,21 @@ service cloud.firestore {
       );
       allow update: if isValidId(notifId) && (
         isVerifiedAdmin() || (
-          isSignedIn() &&
-          resource.data.userId == request.auth.uid &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])
+          isSignedIn() && (
+            (
+              resource.data.userId == request.auth.uid &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'isRead', 'readAt'])
+            ) || (
+              resource.data.userId in ['broadcast', 'broadcast_customers', 'broadcast_sellers', 'broadcast_riders'] &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readCount', 'readBy', 'updatedAt'])
+            )
+          )
         )
       );
-      allow delete: if isValidId(notifId) && isVerifiedAdmin();
+      allow delete: if isValidId(notifId) && (
+        isVerifiedAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid)
+      );
     }
 
     match /support_chats/{chatUserId} {

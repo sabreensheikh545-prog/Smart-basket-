@@ -111,7 +111,7 @@ export function getCustomerAreaForSeller(address?: string, pincode?: string): st
     '';
 
   if (!cleanAddr) {
-    return cleanPin ? `Bawana, Delhi · PIN ${cleanPin}` : 'Bawana, Delhi · PIN 110039';
+    return cleanPin ? `Local Delivery Zone · PIN ${cleanPin}` : 'Local Delivery Zone';
   }
 
   const parts = cleanAddr

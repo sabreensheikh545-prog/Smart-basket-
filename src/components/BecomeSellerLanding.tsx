@@ -17,14 +17,14 @@ export const BecomeSellerLanding: React.FC<BecomeSellerLandingProps> = ({
   return (
     <div className="min-h-screen bg-[#F1F3F6] flex flex-col">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 bg-[#2874F0] text-white shadow-sm">
+      <header className="sticky top-0 z-30 bg-[#2874F0] text-white shadow-sm pt-safe">
         <div className="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <span className="text-lg font-extrabold italic tracking-tight whitespace-nowrap shrink-0">
               Smart <span className="text-[#FFE500]">Basket</span>
             </span>
             <span className="hidden sm:inline text-xs text-blue-100 whitespace-nowrap truncate">
-              Become a Seller · Bawana, Delhi 110039
+              Become a Seller · Your City &amp; Local Delivery Zones
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -49,19 +49,19 @@ export const BecomeSellerLanding: React.FC<BecomeSellerLandingProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 py-6 sm:py-10 space-y-8">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 pt-6 sm:pt-10 pb-safe-8 space-y-8">
         {/* Hero Card */}
         <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
           <div className="bg-gradient-to-br from-[#164EC0] via-[#2874F0] to-[#1E60D5] px-6 sm:px-10 py-10 sm:py-14 text-white">
             <div className="max-w-2xl space-y-4">
               <p className="text-xs sm:text-sm font-medium text-blue-100">
-                Smart Basket Seller Partner Program · Bawana, Delhi 110039
+                Smart Basket Seller Partner Program · Your City &amp; Local Delivery Zones
               </p>
               <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight leading-tight text-balance">
                 Grow your local shop online with Smart Basket
               </h1>
               <p className="text-sm sm:text-base text-blue-100/95 leading-relaxed">
-                Reach verified buyers across Bawana, Narela, Rohini, and North Delhi. Submit your
+                Reach verified buyers across your city and local delivery zones. Submit your
                 store details in under 3 minutes, receive a unique Application ID, and track your
                 approval live.
               </p>
@@ -99,7 +99,7 @@ export const BecomeSellerLanding: React.FC<BecomeSellerLandingProps> = ({
               <p className="text-xs font-bold text-[#2874F0] tabular-nums">01. Register Your Store</p>
               <h2 className="text-base font-bold text-slate-900">Submit shop &amp; category details</h2>
               <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                Fill in your shop name, mobile number, Bawana/Delhi address, and product categories
+                Fill in your shop name, mobile number, city/local store address, and product categories
                 to get an instant <span className="font-mono font-semibold text-slate-800">SB-APP-XXXXXX</span> ID.
               </p>
             </div>
@@ -131,7 +131,7 @@ export const BecomeSellerLanding: React.FC<BecomeSellerLandingProps> = ({
           <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-6">
             <div>
               <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
-                Built for Bawana &amp; Delhi 110039 merchants
+                Built for local &amp; regional merchants
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 mt-1">
                 Everything a local grocery, mobile, fashion, electronics, or home store needs to
@@ -142,11 +142,11 @@ export const BecomeSellerLanding: React.FC<BecomeSellerLandingProps> = ({
             <div className="space-y-5 divide-y divide-slate-100">
               <div className="pt-0">
                 <h3 className="text-sm font-bold text-slate-900">
-                  Hyperlocal Reach Across North Delhi
+                  Hyperlocal Reach Across Your Delivery Zones
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed">
                   Connect directly with neighborhood shoppers searching for fast delivery across
-                  Bawana (110039) and surrounding Delhi pincodes.
+                  your city and surrounding serviceable postal codes.
                 </p>
               </div>
               <div className="pt-4">

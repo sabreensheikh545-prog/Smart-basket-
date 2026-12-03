@@ -18,7 +18,7 @@ export const FirstLaunchAuthScreen: React.FC<FirstLaunchAuthScreenProps> = ({
   return (
     <div className="min-h-screen bg-white text-slate-900 flex flex-col justify-between">
       {/* Minimal Top Bar with Subtle Top-Right Skip Link */}
-      <header className="w-full max-w-5xl mx-auto px-4 sm:px-8 pt-4 pb-2 flex items-center justify-end">
+      <header className="w-full max-w-5xl mx-auto px-4 sm:px-8 pt-safe-4 pb-2 flex items-center justify-end">
         <button
           type="button"
           onClick={onSkip}
@@ -79,7 +79,7 @@ export const FirstLaunchAuthScreen: React.FC<FirstLaunchAuthScreenProps> = ({
       </main>
 
       {/* Quiet Legal Footer */}
-      <footer className="w-full max-w-md mx-auto px-6 pb-8 pt-4 text-center">
+      <footer className="w-full max-w-md mx-auto px-6 pb-safe-8 pt-4 text-center">
         <p className="text-[11px] text-slate-400 leading-relaxed">
           By continuing, you agree to Smart Basket&apos;s{' '}
           <button

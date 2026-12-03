@@ -318,9 +318,9 @@ export const ShopSortFilterBar: React.FC<Props> = ({
   orderCounts,
   searchQuery = '',
   maxPrice = 0,
-  stickyTopClass = 'top-[96px] md:top-[56px]',
+  stickyTopClass = 'top-[calc(96px+var(--sb-safe-top))] md:top-[56px]',
   hideCategoryFilter = false,
-  defaultDeliveryPincode = '110039',
+  defaultDeliveryPincode = '100001',
   extraServiceablePincodes = [],
   blockedPincodes = [],
   lang = 'en',
@@ -550,7 +550,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
     setFilterSheetOpen(true);
   };
 
-  const quickPinCode = /^\d{6}$/.test(defaultDeliveryPincode) ? defaultDeliveryPincode : '110039';
+  const quickPinCode = /^\d{6}$/.test(defaultDeliveryPincode) ? defaultDeliveryPincode : '100001';
 
   return (
     <>
@@ -1585,7 +1585,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                             const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
                             setDraftFilters((prev) => ({ ...prev, deliveryPincode: digits }));
                           }}
-                          placeholder="e.g. 110039"
+                          placeholder="e.g., 100001"
                           className="flex-1 h-10 px-3 rounded-lg border border-slate-300 text-sm font-mono font-bold text-slate-900 focus:outline-none focus:border-[#2874F0]"
                         />
                         {draftPinClean && (
@@ -1605,13 +1605,13 @@ export const ShopSortFilterBar: React.FC<Props> = ({
                         <button
                           type="button"
                           onClick={() =>
-                            setDraftFilters((prev) => ({ ...prev, deliveryPincode: '110039' }))
+                            setDraftFilters((prev) => ({ ...prev, deliveryPincode: '100001' }))
                           }
                           className="px-2.5 py-1.5 rounded-md bg-blue-50 text-[#2874F0] text-xs font-bold hover:bg-blue-100 transition"
                         >
-                          Use 110039 (Bawana, Delhi)
+                          Use 100001 (Local Delivery Zone)
                         </button>
-                        {quickPinCode !== '110039' && (
+                        {quickPinCode !== '100001' && (
                           <button
                             type="button"
                             onClick={() =>
@@ -1659,8 +1659,8 @@ export const ShopSortFilterBar: React.FC<Props> = ({
 
                     <p className="text-[11px] text-slate-500 leading-relaxed">
                       {lang === 'hi'
-                        ? 'अपना 6-अंकीय पिनकोड दर्ज करें (जैसे बवाना, दिल्ली के लिए 110039) ताकि केवल डिलीवर होने योग्य उत्पाद दिखाई दें।'
-                        : 'Enter a 6-digit Indian PIN code (e.g. 110039 for Bawana, Delhi) to verify delivery serviceability and filter deliverable items.'}
+                        ? 'अपना 6-अंकीय पिनकोड दर्ज करें (जैसे 100001) ताकि केवल डिलीवर होने योग्य उत्पाद दिखाई दें।'
+                        : 'Enter a 6-digit PIN code (e.g., 100001) to verify delivery serviceability and filter deliverable items.'}
                     </p>
                   </div>
                 )}
@@ -1668,7 +1668,7 @@ export const ShopSortFilterBar: React.FC<Props> = ({
             </div>
 
             {/* Filter Sheet Sticky Footer with Product Count & Apply Button */}
-            <div className="px-4 py-3 border-t border-slate-200 bg-white flex items-center justify-between gap-3 shrink-0">
+            <div className="px-4 pt-3 pb-safe-4 border-t border-slate-200 bg-white flex items-center justify-between gap-3 shrink-0">
               <div>
                 <p className="text-sm font-extrabold text-slate-900 tabular-nums">
                   {draftMatchCount.toLocaleString('en-IN')}

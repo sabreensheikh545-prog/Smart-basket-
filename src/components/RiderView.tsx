@@ -39,15 +39,18 @@ import {
   X,
 } from 'lucide-react';
 import { RiderReversePickupsPanel } from './RiderReversePickupsPanel';
+import { NotificationBell } from './NotificationBell';
 import { signInWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
 import { auth, getFirebaseAuthErrorMessage, googleProvider } from '../firebase';
 import {
+  AppNotification,
   DEFAULT_RIDER_PER_ORDER_PAYOUT,
   DEFAULT_STORE_SETTINGS,
   DeliveryBoy,
   FAILED_DELIVERY_REASONS,
   FailedDeliveryReason,
   Order,
+  ReversePickupTask,
   StoreSettings,
   extractPincodeFromAddress,
   formatINR,
@@ -63,11 +66,13 @@ import {
   sendDeliveryOtpAlertFirestore,
   submitRiderKycApplicationFirestore,
   subscribeDeliveryBoysFirestore,
+  subscribeRiderNotificationsFirestore,
   subscribeRiderOrdersFirestore,
   updateOrderRiderLocationFirestore,
   updateRiderDutyStatusFirestore,
   verifyAndDeliverOrderFirestore,
 } from '../services/firestoreService';
+import { subscribeReversePickups } from '../services/returnRequestService';
 import { setStoredCurrentRider } from '../store/localStore';
 import {
   EmailVerificationField,
@@ -203,11 +208,17 @@ export const RiderView: React.FC<RiderViewProps> = ({
   // Authenticated Rider dashboard state
   const [liveRiderProfile, setLiveRiderProfile] = useState<DeliveryBoy | null>(rider);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [reversePickups, setReversePickups] = useState<ReversePickupTask[]>([]);
+  const [firestoreNotifications, setFirestoreNotifications] = useState<AppNotification[]>([]);
+  const [readNotifIds, setReadNotifIds] = useState<string[]>([]);
+  const [highlightedOrderId, setHighlightedOrderId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<'active' | 'pickups' | 'history' | 'earnings'>('active');
   const [openReversePickupsCount, setOpenReversePickupsCount] = useState<number>(0);
   const [togglingDuty, setTogglingDuty] = useState(false);
   const [busyOrderId, setBusyOrderId] = useState<number | null>(null);
   const [gpsBusyOrderId, setGpsBusyOrderId] = useState<number | null>(null);
+  const seenRiderNotifIdsRef = useRef<Set<string>>(new Set());
+  const riderNotifsInitializedRef = useRef<boolean>(false);
 
   // Stage 1: Hub Pickup QR Scanner target
   const [pickupScanOrder, setPickupScanOrder] = useState<Order | null>(null);
@@ -339,6 +350,253 @@ export const RiderView: React.FC<RiderViewProps> = ({
 
   const effectiveRider = liveRiderProfile || rider;
   const perOrderPayout = effectiveRider?.perOrderPayout || DEFAULT_RIDER_PER_ORDER_PAYOUT;
+
+  const riderReadStorageKey = effectiveRider
+    ? `sb_rider_read_notifs_${effectiveRider.docId || effectiveRider.id || effectiveRider.riderId}`
+    : '';
+
+  // Load rider-scoped locally read notification IDs
+  useEffect(() => {
+    if (!riderReadStorageKey) {
+      setReadNotifIds([]);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(riderReadStorageKey);
+      if (!raw) {
+        setReadNotifIds([]);
+        return;
+      }
+      const parsed = JSON.parse(raw);
+      setReadNotifIds(
+        Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : []
+      );
+    } catch {
+      setReadNotifIds([]);
+    }
+  }, [riderReadStorageKey]);
+
+  const persistRiderReadIds = (nextIds: string[]) => {
+    const unique = Array.from(new Set(nextIds)).slice(-200);
+    setReadNotifIds(unique);
+    if (!riderReadStorageKey) return;
+    try {
+      localStorage.setItem(riderReadStorageKey, JSON.stringify(unique));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  // Subscribe to Firestore notifications targeted at this Delivery Partner
+  useEffect(() => {
+    if (!effectiveRider) {
+      setFirestoreNotifications([]);
+      riderNotifsInitializedRef.current = false;
+      seenRiderNotifIdsRef.current.clear();
+      return;
+    }
+    const unsub = subscribeRiderNotificationsFirestore(effectiveRider, (items) => {
+      setFirestoreNotifications(items);
+    });
+    return () => unsub();
+  }, [effectiveRider?.id, effectiveRider?.docId, effectiveRider?.uid, effectiveRider?.riderId]);
+
+  // Subscribe to reverse pickup tasks assigned to this Delivery Partner (keeps notifications & badge live)
+  useEffect(() => {
+    if (!effectiveRider) {
+      setReversePickups([]);
+      setOpenReversePickupsCount(0);
+      return;
+    }
+    const unsub = subscribeReversePickups(
+      {
+        role: 'rider',
+        riderId: effectiveRider.docId || effectiveRider.id,
+        riderEmail: effectiveRider.email,
+        riderPhone: effectiveRider.phone,
+      },
+      (list) => {
+        setReversePickups(list);
+        const openCount = list.filter(
+          (t) => t.status === 'Scheduled' || t.status === 'Picked Up'
+        ).length;
+        setOpenReversePickupsCount(openCount);
+      }
+    );
+    return () => unsub();
+  }, [effectiveRider?.id, effectiveRider?.docId, effectiveRider?.email, effectiveRider?.phone]);
+
+  // Build unified Delivery Partner notifications for:
+  // 1. New delivery task assigned
+  // 2. Order Ready for Pickup
+  // 3. Return pickup assigned or order cancelled
+  const riderNotifications = useMemo<AppNotification[]>(() => {
+    if (!effectiveRider) return [];
+    const riderKey = effectiveRider.uid || effectiveRider.docId || effectiveRider.id;
+    const readSet = new Set(readNotifIds);
+    const allowedTypes = new Set<AppNotification['type']>([
+      'delivery_assigned',
+      'ready_for_pickup',
+      'return_pickup',
+      'order_cancelled',
+    ]);
+
+    const fromFirestore = firestoreNotifications
+      .filter((n) => allowedTypes.has(n.type))
+      .map((n) => ({
+        ...n,
+        read: n.read || readSet.has(n.id),
+      }));
+
+    const hasNotif = (type: AppNotification['type'], orderId?: number, pickupTaskId?: string) =>
+      fromFirestore.some(
+        (n) =>
+          n.type === type &&
+          ((pickupTaskId && n.pickupTaskId === pickupTaskId) ||
+            (orderId !== undefined && n.orderId === orderId))
+      );
+
+    const derived: AppNotification[] = [];
+
+    // 1. New delivery task assigned & 2. Order Ready for Pickup
+    activeDeliveries.forEach((ord) => {
+      if (!hasNotif('delivery_assigned', ord.id)) {
+        const id = `rider_task_assigned_${ord.id}`;
+        derived.push({
+          id,
+          userId: riderKey,
+          recipientRole: 'rider',
+          type: 'delivery_assigned',
+          title: `New Delivery Task Assigned — #${ord.id}`,
+          body: `${getOrderParcelCode(ord)} for ${ord.name} (${ord.address}). Tap to open Active Deliveries.`,
+          orderId: ord.id,
+          urgent: true,
+          deepLink: { route: 'rider_active', targetId: ord.id, label: 'Open Active Delivery' },
+          read: readSet.has(id),
+          created_at: ord.deliveryAssignedAt || ord.created_at,
+        });
+      }
+
+      if (ord.status === 'Packed' && !hasNotif('ready_for_pickup', ord.id)) {
+        const id = `rider_ready_pickup_${ord.id}`;
+        derived.push({
+          id,
+          userId: riderKey,
+          recipientRole: 'rider',
+          type: 'ready_for_pickup',
+          title: `Order Ready for Pickup — #${ord.id}`,
+          body: `Order #${ord.id} (${ord.name}) is packed and ready for hub pickup. Tap to open Active Deliveries.`,
+          orderId: ord.id,
+          urgent: true,
+          deepLink: { route: 'rider_active', targetId: ord.id, label: 'Open Active Delivery' },
+          read: readSet.has(id),
+          created_at: ord.readyForPickupAt || ord.created_at,
+        });
+      }
+    });
+
+    // 3a. Order cancelled
+    orders
+      .filter((ord) => ord.status === 'Cancelled')
+      .forEach((ord) => {
+        if (!hasNotif('order_cancelled', ord.id)) {
+          const id = `rider_order_cancelled_${ord.id}`;
+          derived.push({
+            id,
+            userId: riderKey,
+            recipientRole: 'rider',
+            type: 'order_cancelled',
+            title: `Order Cancelled — #${ord.id}`,
+            body: ord.cancelReason
+              ? `Order #${ord.id} (${ord.name}) was cancelled (${ord.cancelReason}). Do not deliver.`
+              : `Order #${ord.id} (${ord.name}) has been cancelled. Do not deliver.`,
+            orderId: ord.id,
+            urgent: true,
+            deepLink: { route: 'rider_active', targetId: ord.id, label: 'Open Active Deliveries' },
+            read: readSet.has(id),
+            created_at: ord.cancelledAt || ord.created_at,
+          });
+        }
+      });
+
+    // 3b. Return pickup assigned
+    reversePickups
+      .filter((task) => task.status === 'Scheduled' || task.status === 'Picked Up')
+      .forEach((task) => {
+        if (!hasNotif('return_pickup', task.orderId, task.id)) {
+          const id = `rider_return_pickup_${task.id}`;
+          derived.push({
+            id,
+            userId: riderKey,
+            recipientRole: 'rider',
+            type: 'return_pickup',
+            title: `Return Pickup Assigned — Order #${task.orderId}`,
+            body: `Reverse pickup #${task.id} from ${task.customerName} (${task.pickupAddress}). Tap to open Active Deliveries.`,
+            orderId: task.orderId,
+            returnRequestId: task.returnRequestId,
+            pickupTaskId: task.id,
+            urgent: true,
+            deepLink: { route: 'rider_active', targetId: task.orderId, label: 'Open Active Deliveries' },
+            read: readSet.has(id),
+            created_at: task.updatedAt || task.scheduledAt,
+          });
+        }
+      });
+
+    return [...fromFirestore, ...derived].sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+  }, [effectiveRider, firestoreNotifications, activeDeliveries, orders, reversePickups, readNotifIds]);
+
+  // Show live in-app alert toast when a brand-new rider notification arrives
+  useEffect(() => {
+    if (!effectiveRider) return;
+    if (!riderNotifsInitializedRef.current) {
+      riderNotifications.forEach((n) => seenRiderNotifIdsRef.current.add(n.id));
+      riderNotifsInitializedRef.current = true;
+      return;
+    }
+    const freshUnread = riderNotifications.filter(
+      (n) => !n.read && !seenRiderNotifIdsRef.current.has(n.id)
+    );
+    freshUnread.forEach((n) => {
+      seenRiderNotifIdsRef.current.add(n.id);
+      showToast(n.title, n.type === 'order_cancelled' ? 'error' : 'info');
+    });
+  }, [effectiveRider, riderNotifications, showToast]);
+
+  const handleMarkRiderNotifRead = (item: AppNotification) => {
+    if (!readNotifIds.includes(item.id)) {
+      persistRiderReadIds([...readNotifIds, item.id]);
+    }
+  };
+
+  const handleMarkAllRiderNotifsRead = () => {
+    const allIds = riderNotifications.map((n) => n.id);
+    if (allIds.length > 0) {
+      persistRiderReadIds([...readNotifIds, ...allIds]);
+    }
+  };
+
+  const handleNotificationClick = (item: AppNotification) => {
+    handleMarkRiderNotifRead(item);
+    setPickupScanOrder(null);
+    setOtpModalOrder(null);
+    setFailedAttemptOrder(null);
+    setActiveTab('active');
+    if (item.orderId && activeDeliveries.some((o) => o.id === item.orderId)) {
+      setHighlightedOrderId(item.orderId);
+      window.setTimeout(() => {
+        const el = document.getElementById(`rider-order-card-${item.orderId}`);
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+      window.setTimeout(() => {
+        setHighlightedOrderId((curr) => (curr === item.orderId ? null : curr));
+      }, 3500);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
 
   const earningsSummary = useMemo(() => {
     const todayKey = new Date().toISOString().slice(0, 10);
@@ -679,7 +937,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
       return;
     }
     if (otpAttemptsUsed >= 3) {
-      setOtpError('Max 3 OTP attempts reached. Log a failed attempt or contact Bawana Hub.');
+      setOtpError('Max 3 OTP attempts reached. Log a failed attempt or contact Dispatch Hub.');
       return;
     }
     setOtpError('');
@@ -695,7 +953,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
       setOtpAttemptsUsed(nextAttempts);
       setOtpError(
         nextAttempts >= 3
-          ? 'Incorrect OTP (3/3 attempts exhausted). Delivery locked — contact Bawana Hub or mark attempt failed.'
+          ? 'Incorrect OTP (3/3 attempts exhausted). Delivery locked — contact Dispatch Hub or mark attempt failed.'
           : `${res.message} (${3 - nextAttempts} attempt${3 - nextAttempts === 1 ? '' : 's'} remaining)`
       );
       return;
@@ -744,7 +1002,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
     return (
       <div className="min-h-screen bg-[#F1F3F6] flex flex-col">
         {/* Top Bar */}
-        <header className="bg-[#0F172A] text-white sticky top-0 z-30 shadow-md">
+        <header className="bg-[#0F172A] text-white sticky top-0 z-30 shadow-md pt-safe">
           <div className="max-w-3xl mx-auto px-4 h-14 flex items-center justify-between">
             <button
               onClick={onExit}
@@ -760,7 +1018,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
           </div>
         </header>
 
-        <main className="flex-1 px-4 py-6 max-w-xl w-full mx-auto">
+        <main className="flex-1 px-4 pt-6 pb-safe-8 max-w-xl w-full mx-auto">
           {/* Tab Switcher */}
           <div className="bg-white rounded-2xl p-1.5 shadow-sm border border-gray-200 grid grid-cols-2 gap-1.5 mb-5">
             <button
@@ -1419,9 +1677,9 @@ export const RiderView: React.FC<RiderViewProps> = ({
     : 0;
 
   return (
-    <div className="min-h-screen bg-[#F1F3F6] pb-12">
+    <div className="min-h-screen bg-[#F1F3F6] pb-[calc(3rem+var(--sb-safe-bottom))]">
       {/* Rider Sticky Header with Online / Offline Duty Toggle */}
-      <header className="bg-[#0F172A] text-white sticky top-0 z-30 shadow-md">
+      <header className="bg-[#0F172A] text-white sticky top-0 z-30 shadow-md pt-safe">
         <div className="max-w-4xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-[#2874F0] flex items-center justify-center shrink-0 overflow-hidden relative">
@@ -1450,6 +1708,18 @@ export const RiderView: React.FC<RiderViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {/* Delivery Partner Notifications */}
+            <NotificationBell
+              notifications={riderNotifications}
+              activePromos={[]}
+              lang="en"
+              isSignedIn={true}
+              onNotificationClick={handleNotificationClick}
+              onMarkRead={handleMarkRiderNotifRead}
+              onMarkAllRead={handleMarkAllRiderNotifsRead}
+              onNotify={showToast}
+            />
+
             {/* Live Online / Offline Duty Toggle */}
             <button
               type="button"
@@ -1852,7 +2122,12 @@ export const RiderView: React.FC<RiderViewProps> = ({
               return (
                 <article
                   key={order.docId || order.id}
-                  className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden"
+                  id={`rider-order-card-${order.id}`}
+                  className={`bg-white rounded-xl border shadow-xs overflow-hidden transition ${
+                    highlightedOrderId === order.id
+                      ? 'border-[#2874F0] ring-2 ring-[#2874F0]/40'
+                      : 'border-slate-200'
+                  }`}
                 >
                   {/* Top Operational Strip: Parcel ID + Stage + Timestamp */}
                   <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
@@ -1989,7 +2264,7 @@ export const RiderView: React.FC<RiderViewProps> = ({
                         <div>
                           <p className="font-extrabold">Stage 1: Hub Pickup Verification Required</p>
                           <p className="text-[11px] text-amber-900 mt-0.5">
-                            Scan the printed shipping label QR ({parcelCode}) at Bawana Hub before dispatching on route.
+                            Scan the printed shipping label QR ({parcelCode}) at the Dispatch Hub before dispatching on route.
                           </p>
                         </div>
                       </div>

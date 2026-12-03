@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Capacitor } from '@capacitor/core';
-import { StatusBar, Style } from '@capacitor/status-bar';
+import { applySystemBarsAppearance, initMobileSafeArea } from './utils/safeArea';
 import {
   ConfirmationResult,
   EmailAuthProvider,
@@ -256,8 +255,8 @@ type LegalPolicyKey = 'privacy' | 'terms' | 'refund' | 'contact';
 // Razorpay publishable keyId is provided exclusively by backend Cloud Functions (`createCheckoutOrder` / `retryOrderPayment`).
 // Secret keys (`RAZORPAY_KEY_SECRET` / `RAZORPAY_WEBHOOK_SECRET`) are NEVER stored or accessed on the client.
 const ONBOARDED_STORAGE_KEY = 'smart_basket_onboarded';
-const DEFAULT_DELIVERY_PINCODE = '110039';
-const DEFAULT_DELIVERY_LABEL = 'Bawana, Delhi - 110039';
+const DEFAULT_DELIVERY_PINCODE = '100001';
+const DEFAULT_DELIVERY_LABEL = 'Your City & Local Delivery Zones';
 
 interface RazorpayCheckoutInstance {
   open: () => void;
@@ -1441,11 +1440,21 @@ export default function App() {
   }, [activeSearchUserScope]);
 
   useEffect(() => {
-    if (!Capacitor.isNativePlatform()) return;
-    StatusBar.setOverlaysWebView({ overlay: false }).catch(() => {});
-    StatusBar.setBackgroundColor({ color: '#2874F0' }).catch(() => {});
-    StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+    return initMobileSafeArea();
   }, []);
+
+  useEffect(() => {
+    if (mode === 'rider') {
+      applySystemBarsAppearance('dark-bg', '#0F172A');
+    } else if (
+      mode === 'user' &&
+      (page === 'cart' || (!hasCompletedOnboarding && !currentUser && !currentRider))
+    ) {
+      applySystemBarsAppearance('light-bg', '#FFFFFF');
+    } else {
+      applySystemBarsAppearance('dark-bg', '#2874F0');
+    }
+  }, [mode, page, hasCompletedOnboarding, currentUser, currentRider]);
 
   useEffect(() => {
     if (currentUser?.uid) {
@@ -1677,7 +1686,7 @@ export default function App() {
       {
         id: 'standard',
         label: 'Standard Delivery',
-        description: 'Regular Bawana Hub dispatch',
+        description: 'Regular Main Hub dispatch',
         charge: Math.max(0, Number(deliverySettings.deliveryCharge ?? 40)),
         freeAbove: Math.max(0, Number(deliverySettings.freeDeliveryThreshold ?? 499)),
         estimatedWindow: '2-4 business days',
@@ -3499,7 +3508,7 @@ export default function App() {
 
     if (!isValidIndianPincodeFormat(checkoutPincode)) {
       const msg =
-        'Please include a valid 6-digit Indian pincode in your delivery address (for example, 110039 for Bawana, Delhi).';
+        'Please include a valid 6-digit pincode in your delivery address (for example, 100001).';
       logCheckoutFailure('validation', msg);
       showModal({ title: 'Valid 6-Digit Pincode Required', message: msg, type: 'error' });
       return;
@@ -6077,7 +6086,7 @@ export default function App() {
           />
           {riderToast && (
             <div
-              className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl shadow-xl text-xs font-bold text-white max-w-[90vw] text-center ${
+              className={`fixed bottom-[calc(1.25rem+var(--sb-safe-bottom))] left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl shadow-xl text-xs font-bold text-white max-w-[90vw] text-center ${
                 riderToast.type === 'error'
                   ? 'bg-rose-600'
                   : riderToast.type === 'success'
@@ -6126,17 +6135,17 @@ export default function App() {
         <div
           className={
             page === 'categories'
-              ? 'pb-[calc(4rem+env(safe-area-inset-bottom))] md:pb-0'
+              ? 'pb-[calc(4rem+var(--sb-safe-bottom))] md:pb-0'
               : page === 'cart'
-              ? 'pb-[calc(9rem+env(safe-area-inset-bottom))] md:pb-28'
+              ? 'pb-[calc(9.5rem+var(--sb-safe-bottom))] md:pb-28'
               : page === 'detail'
-              ? 'pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-10'
-              : 'pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-10'
+              ? 'pb-[calc(5rem+var(--sb-safe-bottom))] md:pb-10'
+              : 'pb-[calc(4.5rem+var(--sb-safe-bottom))] md:pb-10'
           }
         >
           {/* Flipkart Royal Blue Header (#2874F0) — hidden on Split-Screen All Categories & Flipkart-style Cart which render their own clean white sticky headers */}
           {page !== 'categories' && page !== 'cart' && (
-          <header className="sticky top-0 z-40 bg-[#2874F0] text-white shadow-sm pt-[max(env(safe-area-inset-top),34px)] md:pt-0">
+          <header className="sticky top-0 z-40 bg-[#2874F0] text-white shadow-sm pt-safe">
             <div className="max-w-7xl mx-auto px-3 sm:px-4 h-12 sm:h-14 flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
                 <button
@@ -6348,7 +6357,7 @@ export default function App() {
           {/* Sliding Mobile Sidebar Drawer */}
           {sidebarOpen && <div onClick={() => setSidebarOpen(false)} className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs" />}
           <aside className={`fixed top-0 left-0 bottom-0 z-50 w-72 bg-white border-r border-slate-200 shadow-2xl transform transition-transform duration-200 flex flex-col ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}>
-            <div className="px-5 py-4 bg-[#2874F0] text-white flex items-center justify-between">
+            <div className="px-5 pt-safe-4 pb-4 bg-[#2874F0] text-white flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <span className="text-lg font-extrabold italic">
                   Smart <span className="text-[#FFE500]">Basket</span>
@@ -6484,7 +6493,7 @@ export default function App() {
               </div>
             </nav>
 
-            <div className="p-4 border-t border-slate-100">
+            <div className="px-4 pt-4 pb-safe-4 border-t border-slate-100">
               {currentUser ? (
                 <button
                   type="button"
@@ -7165,7 +7174,7 @@ export default function App() {
                 orderCounts={productOrderCounts}
                 searchQuery={searchQuery}
                 maxPrice={maxPrice}
-                stickyTopClass="top-[96px] md:top-[56px]"
+                stickyTopClass="top-[calc(96px+var(--sb-safe-top))] md:top-[56px]"
                 defaultDeliveryPincode={deliveryPincode}
                 extraServiceablePincodes={extraServiceablePincodes}
                 blockedPincodes={securitySettings.blockedPincodes}
@@ -7229,8 +7238,8 @@ export default function App() {
                           blockedPincodes: securitySettings.blockedPincodes,
                         }).serviceable
                           ? lang === 'hi'
-                            ? `पिनकोड ${effectiveCatalogFilters.deliveryPincode} पर अभी डिलीवरी उपलब्ध नहीं है। बवाना (110039) चुनें या पिन फ़िल्टर हटाएं।`
-                            : `Delivery is currently unavailable for PIN ${effectiveCatalogFilters.deliveryPincode}. Try PIN 110039 (Bawana, Delhi) or clear the PIN filter.`
+                            ? `पिनकोड ${effectiveCatalogFilters.deliveryPincode} पर अभी डिलीवरी उपलब्ध नहीं है। स्थानीय पिनकोड (जैसे 100001) चुनें या पिन फ़िल्टर हटाएं।`
+                            : `Delivery is currently unavailable for PIN ${effectiveCatalogFilters.deliveryPincode}. Try PIN 100001 or clear the PIN filter.`
                           : lang === 'hi'
                           ? 'कृपया वर्तनी जांचें, अलग ब्रांड/कैटेगरी/SKU आज़माएं या सक्रिय फ़िल्टर हटाएं।'
                           : 'Try checking your spelling, searching by Brand, Category, SKU, or Product ID, or loosening your active filters.'}
@@ -7275,11 +7284,11 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() =>
-                            setCatalogFilters((prev) => ({ ...prev, deliveryPincode: '110039' }))
+                            setCatalogFilters((prev) => ({ ...prev, deliveryPincode: '100001' }))
                           }
                           className="px-4 h-9 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-bold transition"
                         >
-                          Check PIN 110039
+                          Check PIN 100001
                         </button>
                       )}
                     </div>
@@ -7429,7 +7438,7 @@ export default function App() {
           {page === 'cart' && (
             <div className="min-h-screen bg-[#F1F3F6]">
               {/* Top White Sticky Pill Tabs Header */}
-              <header className="sticky top-0 z-30 bg-white border-b border-slate-200/90 shadow-2xs pt-[max(env(safe-area-inset-top),34px)] md:pt-0">
+              <header className="sticky top-0 z-30 bg-white border-b border-slate-200/90 shadow-2xs pt-safe">
                 <div className="max-w-4xl mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <button
@@ -8135,7 +8144,7 @@ export default function App() {
 
               {/* Floating White Rounded Sticky Checkout Bar above Bottom Nav */}
               {displayedCartEntries.length > 0 && (
-                <div className="fixed bottom-[64px] md:bottom-4 left-2.5 right-2.5 z-30 pointer-events-none">
+                <div className="fixed bottom-[calc(64px+var(--sb-safe-bottom))] md:bottom-4 left-2.5 right-2.5 z-30 pointer-events-none">
                   <div className="max-w-4xl mx-auto bg-white rounded-2xl shadow-xl border border-slate-200/90 overflow-hidden pointer-events-auto">
                     <div className="bg-emerald-50 px-4 py-1.5 text-center text-[11px] sm:text-xs font-bold text-[#1B5E20] border-b border-emerald-100 tabular-nums">
                       {lang === 'hi'
@@ -9596,7 +9605,7 @@ export default function App() {
                       <span>{t(lang, 'savedAddresses')} ({savedAddresses.length})</span>
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Save Home, Work &amp; Other addresses with Bawana (110039) &amp; Delhi PIN code check
+                      Save Home, Work &amp; Other addresses with instant local PIN code check
                     </p>
                   </div>
                   <button
@@ -9609,7 +9618,7 @@ export default function App() {
                 </div>
                 {savedAddresses.length === 0 ? (
                   <div className="p-3.5 rounded-lg bg-slate-50 border border-dashed border-slate-300 text-xs text-slate-600 flex items-center justify-between gap-3">
-                    <span>No saved delivery addresses yet. Add your default Bawana or Delhi address for faster checkout.</span>
+                    <span>No saved delivery addresses yet. Add your default city/local address for faster checkout.</span>
                     <button
                       type="button"
                       onClick={() => openAddressBook('manage')}
@@ -9828,7 +9837,7 @@ export default function App() {
                     rows={3}
                     value={profAddress}
                     onChange={(e) => setProfAddress(e.target.value)}
-                    placeholder="House No., Street, Landmark, Bawana, Delhi - 110039"
+                    placeholder="House No., Street, Landmark, City/Local address - 100001"
                     className="w-full p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
                   />
                 </div>
@@ -10078,7 +10087,7 @@ export default function App() {
                       {
                         key: 'contact' as LegalPolicyKey,
                         label: t(lang, 'contactUsSupport'),
-                        sub: 'sabreensheikh545@gmail.com · Bawana, Delhi · 9 AM – 8 PM IST',
+                        sub: 'sabreensheikh545@gmail.com · Your City & Local Delivery Zones · 9 AM – 8 PM',
                         icon: 'fa-headset',
                       },
                     ] as const
@@ -10730,13 +10739,13 @@ export default function App() {
                       {lang === 'hi' ? 'स्मार्ट बास्केट' : 'Smart Basket'}
                     </span>
                     <span className="text-[10px] font-bold text-[#2874F0] bg-blue-50 px-2 py-0.5 rounded">
-                      {lang === 'hi' ? 'बवाना मुख्य हब · 110039' : 'Bawana Main Hub · 110039'}
+                      {lang === 'hi' ? 'मुख्य डिस्पैच हब' : 'Main Dispatch Hub'}
                     </span>
                   </div>
                   <p className="text-xs text-slate-500">
                     {lang === 'hi'
-                      ? 'जेजे कॉलोनी, बवाना, नई दिल्ली - 110039 · Razorpay सत्यापित और कैश ऑन डिलीवरी'
-                      : 'JJ Colony, Bawana, New Delhi - 110039 · Razorpay Verified & Cash on Delivery'}
+                      ? 'आपका शहर और स्थानीय डिलीवरी ज़ोन · Razorpay सत्यापित और कैश ऑन डिलीवरी'
+                      : 'Your City & Local Delivery Zones · Razorpay Verified & Cash on Delivery'}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-semibold">
@@ -10769,7 +10778,7 @@ export default function App() {
               onClick={() => setHelpSheetOpen(true)}
               aria-label={t(lang, 'helpSheetTitle')}
               title={t(lang, 'helpSheetTitle')}
-              className="fixed bottom-[calc(76px+env(safe-area-inset-bottom))] right-4 md:bottom-6 md:right-5 z-40 w-11 h-11 rounded-full bg-[#2874F0] hover:bg-[#1e60d5] active:scale-95 text-white shadow-md hover:shadow-lg ring-2 ring-white/90 flex items-center justify-center transition"
+              className="fixed bottom-[calc(76px+var(--sb-safe-bottom))] right-4 md:bottom-6 md:right-5 z-40 w-11 h-11 rounded-full bg-[#2874F0] hover:bg-[#1e60d5] active:scale-95 text-white shadow-md hover:shadow-lg ring-2 ring-white/90 flex items-center justify-center transition"
             >
               <i className="fa-solid fa-headset text-base"></i>
               <span
@@ -10786,7 +10795,7 @@ export default function App() {
               onClick={() => setHelpSheetOpen(false)}
             >
               <div
-                className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl bg-white shadow-2xl border border-slate-200/90 overflow-hidden pb-[env(safe-area-inset-bottom)]"
+                className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl bg-white shadow-2xl border border-slate-200/90 overflow-hidden pb-safe"
                 onClick={(e) => e.stopPropagation()}
               >
                 {/* Mobile Drag Handle */}
@@ -10899,7 +10908,7 @@ export default function App() {
 
           {/* Authentic Flipkart 4-Tab Bottom Navigation (Home, Categories, Account, Cart) */}
           {page !== 'detail' && (
-          <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-xs pb-[env(safe-area-inset-bottom)]">
+          <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-xs pb-safe">
             <div className="grid grid-cols-4 h-14 items-center">
               <button
                 type="button"
@@ -11658,16 +11667,16 @@ export default function App() {
                     </div>
                     <p className="font-bold text-slate-900 text-sm">Smart Basket Customer Care &amp; Fulfillment Desk</p>
                     <p className="text-xs sm:text-sm text-slate-700">
-                      JJ Colony, Bawana, Delhi - 110039, India
+                      Main Fulfillment Hub · Your City &amp; Local Delivery Zones
                     </p>
                   </div>
                 </>
               )}
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-between shrink-0">
+            <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-between shrink-0 pb-safe-4">
               <span className="text-[11px] font-semibold text-slate-500">
-                Smart Basket · JJ Colony, Bawana, Delhi - 110039
+                Smart Basket · Your City &amp; Local Delivery Zones
               </span>
               <button
                 type="button"
@@ -11804,7 +11813,7 @@ export default function App() {
 
       {/* Floating Compare Products Bar */}
       {compareProducts.length > 0 && page !== 'checkout' && (
-        <div className="fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-[80] w-[calc(100%-1.5rem)] max-w-md bg-slate-900 text-white rounded-2xl shadow-2xl border border-slate-700 px-3.5 py-2.5 flex items-center justify-between gap-3">
+        <div className="fixed bottom-[calc(4rem+var(--sb-safe-bottom))] md:bottom-5 left-1/2 -translate-x-1/2 z-[80] w-[calc(100%-1.5rem)] max-w-md bg-slate-900 text-white rounded-2xl shadow-2xl border border-slate-700 px-3.5 py-2.5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <div className="flex -space-x-2 shrink-0">
               {compareProducts.slice(0, 4).map((cp) => (

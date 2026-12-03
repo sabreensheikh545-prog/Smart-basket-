@@ -117,6 +117,8 @@ import {
   FailedDeliveryReason,
   FraudReviewStatus,
   LOW_STOCK_THRESHOLD,
+  NotificationDeepLink,
+  NotificationRecipientRole,
   Order,
   OrderActivityEntry,
   OrderAddressSnapshot,
@@ -2706,7 +2708,7 @@ export async function placeOrderFirestore(payload: {
     return {
       success: false,
       message:
-        'Please include a valid 6-digit Indian pincode in your delivery address (e.g. 110039 for Bawana, Delhi).',
+        'Please include a valid 6-digit pincode in your delivery address (e.g., 100001).',
     };
   }
 
@@ -3363,65 +3365,108 @@ function notifyOrderStatusChangeFirestore(
   status: OrderStatus,
   extra?: { trackingInfo?: string; cancelReason?: string; returnResolution?: 'Return' | 'Replace' }
 ): void {
-  if (!order.userId) return;
-  const notifType: AppNotificationType =
-    status === 'Out for Delivery'
-      ? 'out_for_delivery'
-      : status === 'Delivered'
-      ? 'delivered'
-      : 'order_update';
+  if (order.userId) {
+    const notifType: AppNotificationType =
+      status === 'Out for Delivery'
+        ? 'out_for_delivery'
+        : status === 'Delivered'
+        ? 'delivered'
+        : 'order_update';
 
-  let body = `Order #${order.id} status updated to ${status}.`;
-  switch (status) {
-    case 'Pending':
-      body = `Order #${order.id} is pending confirmation from Smart Basket.`;
-      break;
-    case 'Confirmed':
-      body = `Order #${order.id} has been confirmed and queued for fulfillment.`;
-      break;
-    case 'Processing':
-      body = `Seller is preparing and verifying items for Order #${order.id}.`;
-      break;
-    case 'Packed':
-      body = `Order #${order.id} has been packed and is ready for dispatch from our Bawana hub.`;
-      break;
-    case 'Shipped':
-    case 'Dispatched':
-      body = extra?.trackingInfo
-        ? `Order #${order.id} has been shipped (${extra.trackingInfo}).`
-        : `Order #${order.id} has been shipped and is on its way to your area.`;
-      break;
-    case 'Out for Delivery':
-      body = `Your order #${order.id} is Out for Delivery! Keep your 4-digit OTP (${order.deliveryOtp || ''}) ready for doorstep handover.`;
-      break;
-    case 'Delivered':
-      body = `Your order #${order.id} has been delivered. Smart Coins have been credited to your wallet!`;
-      break;
-    case 'Cancelled':
-      body = extra?.cancelReason
-        ? `Order #${order.id} was cancelled (${extra.cancelReason}).`
-        : `Order #${order.id} has been cancelled.`;
-      break;
-    case 'Return Requested':
-      body = `${extra?.returnResolution || 'Return'} request submitted for Order #${order.id}. Our team will review it within 24 hours.`;
-      break;
-    case 'Return Approved':
-      body = `Your return/replacement for Order #${order.id} has been approved.`;
-      break;
-    case 'Refunded':
-      body = `Refund for Order #${order.id} has been completed to your original payment source.`;
-      break;
-    default:
-      break;
+    let body = `Order #${order.id} status updated to ${status}.`;
+    switch (status) {
+      case 'Pending':
+        body = `Order #${order.id} is pending confirmation from Smart Basket.`;
+        break;
+      case 'Confirmed':
+        body = `Order #${order.id} has been confirmed and queued for fulfillment.`;
+        break;
+      case 'Processing':
+        body = `Seller is preparing and verifying items for Order #${order.id}.`;
+        break;
+      case 'Packed':
+        body = `Order #${order.id} has been packed and is ready for dispatch from our Main Fulfillment Hub.`;
+        break;
+      case 'Shipped':
+      case 'Dispatched':
+        body = extra?.trackingInfo
+          ? `Order #${order.id} has been shipped (${extra.trackingInfo}).`
+          : `Order #${order.id} has been shipped and is on its way to your area.`;
+        break;
+      case 'Out for Delivery':
+        body = `Your order #${order.id} is Out for Delivery! Keep your 4-digit OTP (${order.deliveryOtp || ''}) ready for doorstep handover.`;
+        break;
+      case 'Delivered':
+        body = `Your order #${order.id} has been delivered. Smart Coins have been credited to your wallet!`;
+        break;
+      case 'Cancelled':
+        body = extra?.cancelReason
+          ? `Order #${order.id} was cancelled (${extra.cancelReason}).`
+          : `Order #${order.id} has been cancelled.`;
+        break;
+      case 'Return Requested':
+        body = `${extra?.returnResolution || 'Return'} request submitted for Order #${order.id}. Our team will review it within 24 hours.`;
+        break;
+      case 'Return Approved':
+        body = `Your return/replacement for Order #${order.id} has been approved.`;
+        break;
+      case 'Refunded':
+        body = `Refund for Order #${order.id} has been completed to your original payment source.`;
+        break;
+      default:
+        break;
+    }
+
+    createNotificationFirestore({
+      userId: order.userId,
+      type: notifType,
+      title: `Order #${order.id} — ${status}`,
+      body,
+      orderId: order.id,
+    }).catch(() => {});
   }
 
-  createNotificationFirestore({
-    userId: order.userId,
-    type: notifType,
-    title: `Order #${order.id} — ${status}`,
-    body,
-    orderId: order.id,
-  }).catch(() => {});
+  // Notify assigned Delivery Partner for Ready for Pickup and Order Cancelled
+  const assignedRiderId = (order.deliveryBoyId || '').trim();
+  if (assignedRiderId) {
+    if (status === 'Packed') {
+      createNotificationFirestore({
+        userId: assignedRiderId,
+        recipientId: assignedRiderId,
+        recipientRole: 'rider',
+        type: 'ready_for_pickup',
+        title: `Order Ready for Pickup — #${order.id}`,
+        body: `Order #${order.id} (${order.name}) is packed and ready for pickup. Tap to open Active Deliveries.`,
+        orderId: order.id,
+        urgent: true,
+        deepLink: {
+          route: 'rider_active',
+          targetId: order.id,
+          label: 'Open Active Delivery',
+        },
+        deterministicId: `rider_ready_pickup_${order.id}_${assignedRiderId}`,
+      }).catch(() => {});
+    } else if (status === 'Cancelled') {
+      createNotificationFirestore({
+        userId: assignedRiderId,
+        recipientId: assignedRiderId,
+        recipientRole: 'rider',
+        type: 'order_cancelled',
+        title: `Order Cancelled — #${order.id}`,
+        body: extra?.cancelReason
+          ? `Order #${order.id} (${order.name}) was cancelled (${extra.cancelReason}). Do not attempt delivery.`
+          : `Order #${order.id} (${order.name}) has been cancelled. Do not attempt delivery.`,
+        orderId: order.id,
+        urgent: true,
+        deepLink: {
+          route: 'rider_active',
+          targetId: order.id,
+          label: 'Open Active Deliveries',
+        },
+        deterministicId: `rider_cancelled_${order.id}_${assignedRiderId}`,
+      }).catch(() => {});
+    }
+  }
 }
 
 function buildAppendedOrderActivity(
@@ -4821,12 +4866,12 @@ export async function registerOrUpdateSellerFirestore(payload: {
     return { success: false, message: 'Please enter your complete Shop Address (at least 5 characters).' };
   }
   if (cleanCity.length < 2 || cleanCity.length > 80) {
-    return { success: false, message: 'Please enter a valid City name (e.g., Delhi).' };
+    return { success: false, message: 'Please enter a valid City name.' };
   }
   if (!isValidIndianPincodeFormat(cleanPincode)) {
     return {
       success: false,
-      message: 'Please enter a valid 6-digit Indian Pincode (e.g., 110039 for Bawana, Delhi).',
+      message: 'Please enter a valid 6-digit Pincode (e.g., 100001).',
     };
   }
   if (payload.isNewRegistration) {
@@ -6176,6 +6221,48 @@ export async function assignOrderRiderFirestore(
       deliveryActivityHistory: updatedDeliveryHistory,
       updatedAt: nowIso,
     });
+
+    const riderTargetId = (rider.uid || rider.docId || rider.id).trim();
+    if (riderTargetId) {
+      createNotificationFirestore({
+        userId: riderTargetId,
+        recipientId: rider.docId || rider.id,
+        recipientRole: 'rider',
+        type: 'delivery_assigned',
+        title: `New Delivery Task Assigned — #${order.id}`,
+        body: `Order #${order.id} for ${order.name} (${order.address}) has been assigned to you.${
+          order.status === 'Packed' ? ' Ready for pickup now.' : ''
+        }`,
+        orderId: order.id,
+        urgent: true,
+        deepLink: {
+          route: 'rider_active',
+          targetId: order.id,
+          label: 'Open Active Delivery',
+        },
+        deterministicId: `rider_assigned_${order.id}_${riderTargetId}`,
+      }).catch(() => {});
+
+      if (order.status === 'Packed') {
+        createNotificationFirestore({
+          userId: riderTargetId,
+          recipientId: rider.docId || rider.id,
+          recipientRole: 'rider',
+          type: 'ready_for_pickup',
+          title: `Order Ready for Pickup — #${order.id}`,
+          body: `Order #${order.id} (${order.name}) is packed and ready for pickup. Tap to open Active Deliveries.`,
+          orderId: order.id,
+          urgent: true,
+          deepLink: {
+            route: 'rider_active',
+            targetId: order.id,
+            label: 'Open Active Delivery',
+          },
+          deterministicId: `rider_ready_pickup_${order.id}_${riderTargetId}`,
+        }).catch(() => {});
+      }
+    }
+
     return {
       success: true,
       message: `Order #${order.id} assigned to ${rider.name}. Delivery OTP: ${otpToUse}`,
@@ -10378,22 +10465,38 @@ function mapNotificationDoc(id: string, data: Record<string, unknown>): AppNotif
     'out_for_delivery',
     'delivered',
     'order_update',
+    'order_cancelled',
+    'delivery_assigned',
+    'ready_for_pickup',
+    'return_pickup',
     'low_stock',
     'seller_status',
     'promo',
     'security',
     'chat',
   ];
+  const rawDeepLink =
+    data.deepLink && typeof data.deepLink === 'object'
+      ? (data.deepLink as NotificationDeepLink)
+      : undefined;
   return {
     id: typeof data.id === 'string' && data.id ? data.id : id,
     docId: id,
     userId: String(data.userId || 'broadcast'),
+    recipientId: typeof data.recipientId === 'string' ? data.recipientId : undefined,
+    recipientRole: typeof data.recipientRole === 'string'
+      ? (data.recipientRole as NotificationRecipientRole)
+      : undefined,
     title: String(data.title || 'Smart Basket Update'),
-    body: String(data.body || ''),
+    body: String(data.body || data.message || ''),
     type: validTypes.includes(rawType as AppNotificationType)
       ? (rawType as AppNotificationType)
       : 'order_update',
     orderId: typeof data.orderId === 'number' ? data.orderId : undefined,
+    returnRequestId: typeof data.returnRequestId === 'string' ? data.returnRequestId : undefined,
+    pickupTaskId: typeof data.pickupTaskId === 'string' ? data.pickupTaskId : undefined,
+    deepLink: rawDeepLink,
+    urgent: typeof data.urgent === 'boolean' ? data.urgent : undefined,
     read: Boolean(data.read),
     created_at: String(data.created_at || data.createdAt || new Date().toISOString()),
   };
@@ -10401,10 +10504,16 @@ function mapNotificationDoc(id: string, data: Record<string, unknown>): AppNotif
 
 export async function createNotificationFirestore(input: {
   userId: string;
+  recipientId?: string;
+  recipientRole?: NotificationRecipientRole;
   title: string;
   body: string;
   type: AppNotificationType;
   orderId?: number;
+  returnRequestId?: string;
+  pickupTaskId?: string;
+  deepLink?: NotificationDeepLink;
+  urgent?: boolean;
   deterministicId?: string;
 }): Promise<{ success: boolean; notification?: AppNotification }> {
   const nowIso = new Date().toISOString();
@@ -10418,10 +10527,16 @@ export async function createNotificationFirestore(input: {
     id: docId,
     docId,
     userId: input.userId,
+    recipientId: input.recipientId,
+    recipientRole: input.recipientRole,
     title: input.title.trim(),
     body: input.body.trim(),
     type: input.type,
     orderId: input.orderId,
+    returnRequestId: input.returnRequestId,
+    pickupTaskId: input.pickupTaskId,
+    deepLink: input.deepLink,
+    urgent: input.urgent,
     read: false,
     created_at: nowIso,
   };
@@ -10436,7 +10551,13 @@ export async function createNotificationFirestore(input: {
       created_at: nowIso,
       createdAt: nowIso,
     };
+    if (record.recipientId !== undefined) clean.recipientId = record.recipientId;
+    if (record.recipientRole !== undefined) clean.recipientRole = record.recipientRole;
     if (record.orderId !== undefined) clean.orderId = record.orderId;
+    if (record.returnRequestId !== undefined) clean.returnRequestId = record.returnRequestId;
+    if (record.pickupTaskId !== undefined) clean.pickupTaskId = record.pickupTaskId;
+    if (record.deepLink !== undefined) clean.deepLink = record.deepLink;
+    if (record.urgent !== undefined) clean.urgent = record.urgent;
     await setDoc(doc(db, 'notifications', docId), clean);
     return { success: true, notification: record };
   } catch {
@@ -10464,6 +10585,90 @@ export function subscribeUserNotificationsFirestore(
       onData([]);
     }
   );
+}
+
+export function subscribeRiderNotificationsFirestore(
+  rider: DeliveryBoy,
+  onData: (items: AppNotification[]) => void
+): () => void {
+  const riderUid = (auth.currentUser?.uid || rider.uid || '').trim();
+  const riderKeys = new Set(
+    [riderUid, rider.uid, rider.docId, rider.id, rider.riderId]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => v.trim())
+  );
+
+  if (riderKeys.size === 0 || !auth.currentUser) {
+    onData([]);
+    return () => {};
+  }
+
+  const buckets = new Map<string, AppNotification[]>();
+  let disposed = false;
+
+  const flush = () => {
+    if (disposed) return;
+    const deduped = new Map<string, AppNotification>();
+    buckets.forEach((items) => {
+      items.forEach((n) => {
+        const matchesThisRider =
+          riderKeys.has(n.userId) ||
+          (n.recipientId ? riderKeys.has(n.recipientId) : false);
+        if (!matchesThisRider) return;
+        const key = n.docId || n.id;
+        if (!deduped.has(key)) {
+          deduped.set(key, n);
+        }
+      });
+    });
+    const merged = Array.from(deduped.values())
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .slice(0, 40);
+    onData(merged);
+  };
+
+  const unsubs: Array<() => void> = [];
+
+  if (riderUid) {
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'notifications'), where('userId', '==', riderUid)),
+        (snapshot) => {
+          buckets.set(
+            'uid',
+            snapshot.docs.map((d) => mapNotificationDoc(d.id, d.data() as Record<string, unknown>))
+          );
+          flush();
+        },
+        () => {
+          buckets.set('uid', []);
+          flush();
+        }
+      )
+    );
+  }
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'notifications'), where('recipientRole', '==', 'rider')),
+      (snapshot) => {
+        buckets.set(
+          'riderRole',
+          snapshot.docs.map((d) => mapNotificationDoc(d.id, d.data() as Record<string, unknown>))
+        );
+        flush();
+      },
+      () => {
+        buckets.set('riderRole', []);
+        flush();
+      }
+    )
+  );
+
+  return () => {
+    disposed = true;
+    unsubs.forEach((fn) => fn());
+  };
 }
 
 export function subscribeBroadcastNotificationsFirestore(

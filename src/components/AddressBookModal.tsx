@@ -53,9 +53,9 @@ export const AddressBookModal: React.FC<Props> = ({
   const [houseStreet, setHouseStreet] = useState('');
   const [landmark, setLandmark] = useState('');
   const [area, setArea] = useState('');
-  const [city, setCity] = useState('New Delhi');
-  const [stateName, setStateName] = useState('Delhi');
-  const [pincode, setPincode] = useState('110039');
+  const [city, setCity] = useState('');
+  const [stateName, setStateName] = useState('');
+  const [pincode, setPincode] = useState('');
   const [isDefault, setIsDefault] = useState(true);
 
   const [pinLoading, setPinLoading] = useState(false);
@@ -85,9 +85,9 @@ export const AddressBookModal: React.FC<Props> = ({
       setHouseStreet('');
       setLandmark('');
       setArea('');
-      setCity('New Delhi');
-      setStateName('Delhi');
-      setPincode('110039');
+      setCity('');
+      setStateName('');
+      setPincode('');
       setIsDefault(true);
     } else {
       setShowForm(false);
@@ -105,9 +105,9 @@ export const AddressBookModal: React.FC<Props> = ({
     setHouseStreet('');
     setLandmark('');
     setArea('');
-    setCity('New Delhi');
-    setStateName('Delhi');
-    setPincode('110039');
+    setCity('');
+    setStateName('');
+    setPincode('');
     setIsDefault(addresses.length === 0);
     setPinInfo('');
     setFormError('');
@@ -124,7 +124,7 @@ export const AddressBookModal: React.FC<Props> = ({
     setArea(addr.area || '');
     setCity(addr.city || '');
     setStateName(addr.state || '');
-    setPincode(addr.pincode || '110039');
+    setPincode(addr.pincode || '');
     setIsDefault(Boolean(addr.isDefault));
     setPinInfo('');
     setFormError('');
@@ -243,7 +243,7 @@ export const AddressBookModal: React.FC<Props> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 max-h-[90vh] flex flex-col overflow-hidden"
+        className="w-full max-w-lg bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 max-h-[90vh] flex flex-col overflow-hidden pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 bg-[#2874F0] text-white flex items-center justify-between shrink-0">
@@ -344,7 +344,7 @@ export const AddressBookModal: React.FC<Props> = ({
                       required
                       value={pincode}
                       onChange={(e) => handlePincodeChange(e.target.value)}
-                      placeholder="110039"
+                      placeholder="e.g., 100001"
                       className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-mono font-semibold tabular-nums focus:bg-white focus:border-[#2874F0] focus:outline-none"
                     />
                     {pinLoading && (
@@ -359,7 +359,7 @@ export const AddressBookModal: React.FC<Props> = ({
                     required
                     value={city}
                     onChange={(e) => setCity(e.target.value)}
-                    placeholder="New Delhi"
+                    placeholder="e.g., Your City"
                     className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
                   />
                 </div>
@@ -422,7 +422,7 @@ export const AddressBookModal: React.FC<Props> = ({
                   required
                   value={houseStreet}
                   onChange={(e) => setHouseStreet(e.target.value)}
-                  placeholder="House No. 42, JJ Colony, Main Market Road"
+                  placeholder="House / Flat No., Street Name, City/Local address"
                   className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
                 />
               </div>
@@ -436,7 +436,7 @@ export const AddressBookModal: React.FC<Props> = ({
                     type="text"
                     value={landmark}
                     onChange={(e) => setLandmark(e.target.value)}
-                    placeholder="Near Metro Pillar / School / Temple"
+                    placeholder="Near Transit Station / School / Park"
                     className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
                   />
                 </div>
@@ -448,19 +448,19 @@ export const AddressBookModal: React.FC<Props> = ({
                     type="text"
                     value={area}
                     onChange={(e) => setArea(e.target.value)}
-                    placeholder="Bawana"
+                    placeholder="Neighborhood / Local Area"
                     className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">State</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">State / Province</label>
                 <input
                   type="text"
                   value={stateName}
                   onChange={(e) => setStateName(e.target.value)}
-                  placeholder="Delhi"
+                  placeholder="e.g., State / Region"
                   className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:border-[#2874F0] focus:outline-none"
                 />
               </div>
@@ -568,7 +568,7 @@ export const AddressBookModal: React.FC<Props> = ({
                                 ? `Serviceable (${addr.pincode}) · ${pinCheck.estimatedDelivery}`
                                 : pinCheck.blocked
                                   ? `Delivery suspended for PIN ${addr.pincode}`
-                                  : `Unserviceable PIN (${addr.pincode}) · Currently outside Bawana & Delhi delivery zones`}
+                                  : `Unserviceable PIN (${addr.pincode}) · Currently outside active local delivery zones`}
                             </span>
                           </p>
                         </div>

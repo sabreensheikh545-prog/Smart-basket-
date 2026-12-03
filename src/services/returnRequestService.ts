@@ -637,20 +637,62 @@ async function sendReturnNotification(params: {
   message: string;
   orderId: number;
   returnRequestId: string;
+  pickupTaskId?: string;
+  type?: string;
+  recipientRole?: 'customer' | 'seller' | 'rider' | 'admin';
+  urgent?: boolean;
+  deepLink?: { route: string; targetId?: string | number; label?: string };
+  deterministicId?: string;
 }): Promise<void> {
   if (!auth.currentUser || !params.userId) return;
   const nowIso = new Date().toISOString();
-  const notifId = `notif_ret_${params.returnRequestId}_${Date.now().toString(36)}`;
-  await setDoc(doc(db, 'notifications', notifId), {
-    userId: params.userId,
-    title: params.title,
-    message: params.message,
-    type: 'order',
-    orderId: params.orderId,
-    returnRequestId: params.returnRequestId,
-    read: false,
-    createdAt: nowIso,
-  }).catch(() => {});
+  const safeDeterministic = (params.deterministicId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_.-]/g, '_')
+    .slice(0, 120);
+  const notifId =
+    safeDeterministic ||
+    `notif_ret_${params.returnRequestId}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+  const resolvedType = params.type || 'return_update';
+  await setDoc(
+    doc(db, 'notifications', notifId),
+    stripUndefined({
+      id: notifId,
+      userId: params.userId,
+      recipientId: params.userId,
+      recipientRole: params.recipientRole || 'customer',
+      category: params.recipientRole === 'rider' ? 'delivery' : 'returns',
+      title: params.title,
+      body: params.message,
+      message: params.message,
+      type: resolvedType,
+      orderId: params.orderId,
+      returnRequestId: params.returnRequestId,
+      pickupTaskId: params.pickupTaskId,
+      urgent: params.urgent ? true : undefined,
+      deepLink: params.deepLink || {
+        route:
+          params.recipientRole === 'rider'
+            ? 'rider_pickups'
+            : params.recipientRole === 'admin'
+            ? 'admin_returns'
+            : params.recipientRole === 'seller'
+            ? 'seller_returns'
+            : 'order',
+        targetId: params.pickupTaskId || params.returnRequestId || params.orderId,
+        label:
+          params.recipientRole === 'rider'
+            ? 'Open Return Pickup'
+            : params.recipientRole === 'admin'
+            ? 'Review Return'
+            : 'Track Return',
+      },
+      read: false,
+      isRead: false,
+      created_at: nowIso,
+      createdAt: nowIso,
+    })
+  ).catch(() => {});
 }
 
 function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
@@ -1199,7 +1241,45 @@ export async function submitCustomerReturnRequest(
         message: `Request #${returnRequestId} for Order #${order.id} (${resolvedReturnItems.length} item${resolvedReturnItems.length > 1 ? 's' : ''}) has been received and is queued for review.`,
         orderId: order.id,
         returnRequestId,
+        type: 'return_update',
+        recipientRole: 'customer',
+        deterministicId: `ret_sub_cust_${returnRequestId}`,
       });
+
+      // Notify each involved seller about the new return/replacement request
+      for (const sId of returnRecord.sellerIds || []) {
+        if (!sId) continue;
+        await sendReturnNotification({
+          userId: sId,
+          title: `New ${resolutionType} Request — Order #${order.id}`,
+          message: `${returnRecord.customerName} requested a ${resolutionType.toLowerCase()} (#${returnRequestId}) for ₹${Math.round(returnRecord.totalAmount).toLocaleString('en-IN')}. Review within 24 hrs.`,
+          orderId: order.id,
+          returnRequestId,
+          type: 'seller_return',
+          recipientRole: 'seller',
+          deterministicId: `ret_sub_seller_${returnRequestId}_${sId}`,
+        });
+      }
+
+      // Notify Admin inbox for high-value return requests (>= ₹2,000) or monitoring
+      if (returnRecord.totalAmount >= 2000) {
+        await sendReturnNotification({
+          userId: 'admin_inbox',
+          title: `High-Value ${resolutionType} Request — Order #${order.id}`,
+          message: `Request #${returnRequestId} worth ₹${Math.round(returnRecord.totalAmount).toLocaleString('en-IN')} submitted by ${returnRecord.customerName} (${returnRecord.reasonCategory}).`,
+          orderId: order.id,
+          returnRequestId,
+          type: 'admin_return_escalation',
+          recipientRole: 'admin',
+          urgent: true,
+          deepLink: {
+            route: 'admin_returns',
+            targetId: returnRequestId,
+            label: 'Review Return',
+          },
+          deterministicId: `ret_sub_admin_${returnRequestId}`,
+        });
+      }
 
       return {
         success: true,
@@ -1375,7 +1455,31 @@ export async function createReversePickupTaskForReturn(params: {
       message: `Pickup task #${pickupId} has been created for your ${request.resolutionType.toLowerCase()} request #${request.id}.`,
       orderId: request.orderId,
       returnRequestId: request.id,
+      pickupTaskId: pickupId,
+      type: 'return_update',
+      recipientRole: 'customer',
+      deterministicId: `ret_pickup_cust_${pickupId}`,
     });
+
+    if (rider?.id) {
+      await sendReturnNotification({
+        userId: rider.id,
+        title: `Return Pickup Assigned — Order #${request.orderId}`,
+        message: `Reverse pickup #${pickupId} from ${request.customerName} (${request.customerAddress || 'Customer doorstep'}). Tap to view pickup details.`,
+        orderId: request.orderId,
+        returnRequestId: request.id,
+        pickupTaskId: pickupId,
+        type: 'return_pickup',
+        recipientRole: 'rider',
+        urgent: true,
+        deepLink: {
+          route: 'rider_pickups',
+          targetId: pickupId,
+          label: 'Open Return Pickup',
+        },
+        deterministicId: `ret_pickup_rider_${pickupId}_${rider.id}`,
+      });
+    }
   }
 
   return {
@@ -1459,6 +1563,25 @@ export async function assignRiderToReversePickup(params: {
       }),
       { merge: true }
     ).catch(() => {});
+
+    // Notify Delivery Partner immediately about assigned reverse pickup task
+    await sendReturnNotification({
+      userId: rider.id,
+      title: `Return Pickup Assigned — Order #${pickupTask.orderId}`,
+      message: `Collect ${pickupTask.items?.length || 1} return item(s) from ${pickupTask.customerName} (${pickupTask.pickupAddress}). Tap to open Return Pickups.`,
+      orderId: pickupTask.orderId,
+      returnRequestId: pickupTask.returnRequestId,
+      pickupTaskId: pickupTask.id,
+      type: 'return_pickup',
+      recipientRole: 'rider',
+      urgent: true,
+      deepLink: {
+        route: 'rider_pickups',
+        targetId: pickupTask.id,
+        label: 'Open Return Pickup',
+      },
+      deterministicId: `ret_assign_rider_${pickupTask.id}_${rider.id}`,
+    });
   }
 
   return {
@@ -1908,6 +2031,26 @@ export async function raiseCustomerReturnDispute(params: {
       message: `Your dispute for request #${request.id} is now Under Review by Smart Basket Admin.`,
       orderId: request.orderId,
       returnRequestId: request.id,
+      type: 'return_update',
+      recipientRole: 'customer',
+      deterministicId: `ret_dispute_cust_${request.id}`,
+    });
+
+    await sendReturnNotification({
+      userId: 'admin_inbox',
+      title: `Escalated Return Dispute — Order #${request.orderId}`,
+      message: `${request.customerName} disputed Seller rejection on Return #${request.id} (₹${Math.round(request.totalAmount).toLocaleString('en-IN')}): "${cleanReason.slice(0, 110)}"`,
+      orderId: request.orderId,
+      returnRequestId: request.id,
+      type: 'admin_return_escalation',
+      recipientRole: 'admin',
+      urgent: true,
+      deepLink: {
+        route: 'admin_returns',
+        targetId: request.id,
+        label: 'Resolve Dispute',
+      },
+      deterministicId: `ret_dispute_admin_${request.id}`,
     });
   }
 

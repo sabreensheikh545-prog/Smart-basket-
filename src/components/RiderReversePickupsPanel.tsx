@@ -394,7 +394,7 @@ export const RiderReversePickupsPanel: React.FC<Props> = ({
                     type="text"
                     value={hubNote}
                     onChange={(e) => setHubNote(e.target.value)}
-                    placeholder="e.g., Received by Bawana Hub supervisor."
+                    placeholder="e.g., Received by Dispatch Hub supervisor."
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#2874F0]"
                   />
                   <div className="flex items-center justify-end gap-2">

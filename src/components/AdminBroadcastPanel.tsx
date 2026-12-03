@@ -17,13 +17,13 @@ const QUICK_TEMPLATES: { label: string; title: string; body: string; type: AppNo
   {
     label: 'Flash Sale Offer',
     title: 'Smart Basket Flash Sale Live!',
-    body: 'Save big on daily essentials & top picks delivered fast across Bawana & Delhi NCR. Tap Coupons to claim your offer!',
+    body: 'Save big on daily essentials & top picks delivered fast across your city and local delivery zones. Tap Coupons to claim your offer!',
     type: 'promo',
   },
   {
     label: 'Free Express Delivery',
-    title: 'Free Express Delivery Today in Bawana (110039)',
-    body: 'Order now for same-day / next-day dispatch from our Bawana Main Hub with zero delivery fees on eligible baskets.',
+    title: 'Free Express Delivery Today in Your Area',
+    body: 'Order now for same-day / next-day dispatch from our Main Dispatch Hub with zero delivery fees on eligible baskets.',
     type: 'promo',
   },
   {

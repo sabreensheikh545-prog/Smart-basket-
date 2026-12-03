@@ -4,13 +4,16 @@ import {
   Bell,
   BellRing,
   CheckCheck,
+  Package,
   PackageCheck,
+  RotateCcw,
   ShieldAlert,
   Sparkles,
   Store,
   Tag,
   Truck,
   X,
+  XCircle,
 } from 'lucide-react';
 import { AppNotification, PromoCode } from '../types';
 import {
@@ -33,6 +36,9 @@ interface NotificationBellProps {
   onOpenOrder?: (orderId: number) => void;
   onOpenCoupons?: () => void;
   onOpenProducts?: () => void;
+  onNotificationClick?: (item: AppNotification) => void;
+  onMarkRead?: (item: AppNotification) => void;
+  onMarkAllRead?: () => void;
   onNotify?: (text: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -57,6 +63,9 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   onOpenOrder,
   onOpenCoupons,
   onOpenProducts,
+  onNotificationClick,
+  onMarkRead,
+  onMarkAllRead,
   onNotify,
 }) => {
   const [open, setOpen] = useState(false);
@@ -196,14 +205,21 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
     if (broadcastIds.length > 0) {
       persistReadBroadcastIds([...readBroadcastIds, ...broadcastIds]);
     }
+    onMarkAllRead?.();
     await markAllNotificationsReadFirestore(notifications);
   };
 
   const handleItemClick = async (item: AppNotification) => {
+    onMarkRead?.(item);
     if (item.userId === 'broadcast') {
       persistReadBroadcastIds([...readBroadcastIds, item.id]);
     } else if (item.docId && !item.read) {
       await markNotificationReadFirestore(item.docId);
+    }
+    if (onNotificationClick) {
+      setOpen(false);
+      onNotificationClick(item);
+      return;
     }
     if (item.type === 'promo') {
       if (item.id.startsWith('promo_')) {
@@ -226,6 +242,14 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
 
   const renderIcon = (type: AppNotification['type']) => {
     switch (type) {
+      case 'delivery_assigned':
+        return <Truck className="w-4 h-4 text-[#2874F0]" />;
+      case 'ready_for_pickup':
+        return <Package className="w-4 h-4 text-amber-600" />;
+      case 'return_pickup':
+        return <RotateCcw className="w-4 h-4 text-purple-600" />;
+      case 'order_cancelled':
+        return <XCircle className="w-4 h-4 text-rose-600" />;
       case 'out_for_delivery':
         return <Truck className="w-4 h-4 text-orange-600" />;
       case 'delivered':
@@ -260,7 +284,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
       </button>
 
       {open && (
-        <div className="fixed sm:absolute right-2 left-2 sm:left-auto sm:right-0 top-14 sm:top-12 sm:w-96 bg-white rounded-2xl border border-slate-200 shadow-2xl z-50 overflow-hidden text-slate-900">
+        <div className="fixed sm:absolute right-2 left-2 sm:left-auto sm:right-0 top-[calc(3.5rem+var(--sb-safe-top))] sm:top-12 sm:w-96 bg-white rounded-2xl border border-slate-200 shadow-2xl z-50 overflow-hidden text-slate-900">
           <div className="px-4 py-3 bg-[#0F172A] text-white flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <BellRing className="w-4 h-4 text-[#FFE500]" />

@@ -203,7 +203,7 @@ export const ParcelQrScannerModal: React.FC<ParcelQrScannerModalProps> = ({
       : 'Doorstep Check — Scan Parcel QR';
   const subtitle =
     stage === 'hub_pickup'
-      ? 'Scan the printed shipping label at Bawana Hub to mark Out for Delivery.'
+      ? 'Scan the printed shipping label at the Dispatch Hub to mark Out for Delivery.'
       : 'Re-scan the physical parcel label at customer doorstep to confirm right package.';
 
   return (
