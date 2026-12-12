@@ -4094,6 +4094,10 @@ export async function updateSellerStatusFirestore(
       }).catch(() => {});
     }
 
+    if (status !== 'pending') {
+      void markNotificationReadFirestore(buildAdminSellerVerificationAlertId(docId));
+    }
+
     return {
       success: true,
       message: `${seller.storeName}${appIdRef} is now ${statusLabel}, and an in-app notification has been sent to the seller.`,
@@ -5079,6 +5083,20 @@ export async function registerOrUpdateSellerFirestore(payload: {
         { merge: true }
       ).catch(() => {});
     }
+
+    if (fsStatus === 'pending') {
+      void notifyAdminSellerVerificationFirestore({
+        sellerId: docId,
+        storeName: cleanStore,
+        ownerName: cleanOwner,
+        city: cleanCity,
+        email: cleanEmail,
+        phone: cleanPhone,
+        applicationId: resolvedApplicationId,
+        isResubmission: existingFsStatus === 'rejected',
+        createdAt: nowIso,
+      });
+    }
   } catch {
     // Already persisted in localStore; keep UX seamless
   }
@@ -5217,21 +5235,6 @@ export async function requestSellerPayoutFirestore(
   const authUid = auth.currentUser?.uid || docId || localRes.payoutRequest?.sellerId || '';
 
   try {
-    if (docId) {
-      await setDoc(
-        doc(db, 'sellers', docId),
-        {
-          payoutAccount: localRes.seller.payoutAccount,
-          pendingPayoutAmount: localRes.seller.pendingPayoutAmount ?? 0,
-          payoutStatus: 'requested',
-          payoutRequestedAt: localRes.seller.payoutRequestedAt,
-          payoutHistory: localRes.seller.payoutHistory ?? [],
-          updatedAt: nowIso,
-        },
-        { merge: true }
-      );
-    }
-
     if (localRes.payoutRequest) {
       const syncedReq: PayoutRequest = {
         ...localRes.payoutRequest,
@@ -5255,6 +5258,17 @@ export async function requestSellerPayoutFirestore(
         { merge: true }
       );
       localRes.payoutRequest = syncedReq;
+    }
+
+    if (docId && localRes.seller.payoutAccount) {
+      await setDoc(
+        doc(db, 'sellers', docId),
+        {
+          payoutAccount: localRes.seller.payoutAccount,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      ).catch(() => {});
     }
   } catch {
     // Already persisted in localStore; keep UX seamless
@@ -5701,7 +5715,6 @@ export async function saveDeliveryBoyFirestore(payload: {
     name: rider.name,
     phone: rider.phone,
     email: rider.email,
-    password: rider.password,
     vehicleType: rider.vehicleType || '',
     vehicleNumber: rider.vehicleNumber || '',
     areaPincode: rider.areaPincode || '',
@@ -5771,7 +5784,6 @@ export async function submitRiderKycApplicationFirestore(payload: {
         name: rider.name,
         phone: rider.phone,
         email: rider.email,
-        password: rider.password,
         vehicleType: rider.vehicleType || '',
         vehicleNumber: rider.vehicleNumber || '',
         areaPincode: rider.areaPincode || '',
@@ -5795,6 +5807,16 @@ export async function submitRiderKycApplicationFirestore(payload: {
   } catch {
     // Persisted locally; keep UI seamless
   }
+
+  void notifyAdminDeliveryVerificationFirestore({
+    riderId: docId,
+    name: rider.name,
+    phone: rider.phone,
+    vehicleType: rider.vehicleType,
+    areaPincode: rider.areaPincode,
+    vehicleArea: rider.vehicleArea,
+    createdAt: rider.kycSubmittedAt || rider.created_at,
+  });
 
   return localRes;
 }
@@ -5826,6 +5848,7 @@ export async function reviewRiderKycFirestore(
   } catch {
     // Local fallback already applied
   }
+  void markNotificationReadFirestore(buildAdminDeliveryVerificationAlertId(docId));
   return localRes;
 }
 
@@ -5951,8 +5974,8 @@ export async function authenticateRiderWithFirebaseFirestore(params: {
   if (!matched) {
     try {
       const [boySnap, riderSnap] = await Promise.all([
-        getDocs(collection(db, 'deliveryBoys')),
-        getDocs(collection(db, 'riders')),
+        getDocs(query(collection(db, 'deliveryBoys'), where('email', '==', cleanEmail))),
+        getDocs(query(collection(db, 'riders'), where('email', '==', cleanEmail))),
       ]);
       const allRemote: DeliveryBoy[] = [
         ...boySnap.docs.map((d) => mapDeliveryBoyDoc(d.id, d.data() as Record<string, unknown>)),
@@ -6093,8 +6116,10 @@ export async function authenticateRiderWithFirebaseFirestore(params: {
     cacheDeliveryBoysLocal([autoRider]);
     setStoredCurrentRider(autoRider);
     try {
-      await setDoc(doc(db, 'deliveryBoys', uid), { ...autoRider, updatedAt: nowIso }, { merge: true });
-      await setDoc(doc(db, 'riders', uid), { ...autoRider, updatedAt: nowIso }, { merge: true });
+      const { password: _omittedPassword, ...firestoreAutoRider } = autoRider;
+      void _omittedPassword;
+      await setDoc(doc(db, 'deliveryBoys', uid), { ...firestoreAutoRider, updatedAt: nowIso }, { merge: true });
+      await setDoc(doc(db, 'riders', uid), { ...firestoreAutoRider, updatedAt: nowIso }, { merge: true });
     } catch {
       // non-blocking
     }
@@ -9992,6 +10017,22 @@ export async function recordPaymentAuditLogFirestore(
     if (log.verifiedAt) cleanDoc.verifiedAt = log.verifiedAt;
 
     await setDoc(doc(db, 'payment_audit_logs', docId), cleanDoc, { merge: true });
+    if (log.verificationStatus === 'FAILED') {
+      void notifyAdminFailedPaymentFirestore({
+        paymentKey: resolveFailedPaymentAlertKey({
+          razorpayPaymentId: log.razorpayPaymentId,
+          razorpayOrderId: log.razorpayOrderId,
+          orderDocId: log.orderDocId,
+          orderId: log.orderId,
+          fallbackId: docId,
+        }),
+        orderId: log.orderId,
+        amount: log.amount,
+        customerLabel: log.userEmail || log.userId,
+        reason: log.verificationMessage,
+        createdAt: log.created_at,
+      });
+    }
     return { success: true, log };
   } catch {
     return { success: false, log };
@@ -10297,6 +10338,22 @@ export async function recordPaymentLedgerFirestore(input: {
     if (record.failureReason) cleanDoc.failureReason = record.failureReason;
 
     await setDoc(doc(db, 'payments', docId), cleanDoc);
+    if (record.status === 'FAILED') {
+      void notifyAdminFailedPaymentFirestore({
+        paymentKey: resolveFailedPaymentAlertKey({
+          razorpayPaymentId: record.razorpay_payment_id,
+          razorpayOrderId: record.razorpay_order_id,
+          orderDocId: record.orderDocId,
+          orderId: record.orderId,
+          fallbackId: docId,
+        }),
+        orderId: record.orderId,
+        amount: record.amount,
+        customerLabel: record.userEmail || record.userId,
+        reason: record.failureReason,
+        createdAt: record.timestamp,
+      });
+    }
     return { success: true, record };
   } catch {
     return { success: false, record };
@@ -10515,8 +10572,12 @@ export async function createNotificationFirestore(input: {
   deepLink?: NotificationDeepLink;
   urgent?: boolean;
   deterministicId?: string;
+  createdAt?: string;
 }): Promise<{ success: boolean; notification?: AppNotification }> {
-  const nowIso = new Date().toISOString();
+  const nowIso =
+    typeof input.createdAt === 'string' && input.createdAt.trim()
+      ? input.createdAt.trim()
+      : new Date().toISOString();
   const cleanDeterministic = (input.deterministicId || '')
     .trim()
     .replace(/[^a-zA-Z0-9_.-]/g, '_')
@@ -10744,6 +10805,9 @@ export async function deleteNotificationFirestore(docId: string): Promise<{ succ
 
 export async function markNotificationReadFirestore(docId: string): Promise<void> {
   if (!docId) return;
+  if (docId.startsWith(ADMIN_ALERT_DOC_PREFIX)) {
+    markLocallyReadAdminAlertIds([docId]);
+  }
   try {
     await updateDoc(doc(db, 'notifications', docId), {
       read: true,
@@ -10757,10 +10821,27 @@ export async function markNotificationReadFirestore(docId: string): Promise<void
 export async function markAllNotificationsReadFirestore(items: AppNotification[]): Promise<void> {
   const unread = items.filter((n) => !n.read && n.docId && n.userId !== 'broadcast');
   if (unread.length === 0) return;
+
+  const adminUnread = unread.filter((n) => Boolean(n.docId?.startsWith(ADMIN_ALERT_DOC_PREFIX)));
+  const regularUnread = unread.filter((n) => !n.docId?.startsWith(ADMIN_ALERT_DOC_PREFIX));
+  const nowIso = new Date().toISOString();
+
+  if (adminUnread.length > 0) {
+    const adminIds = adminUnread
+      .map((n) => n.docId)
+      .filter((id): id is string => Boolean(id));
+    markLocallyReadAdminAlertIds(adminIds);
+    await Promise.all(
+      adminIds.slice(0, 40).map((id) =>
+        updateDoc(doc(db, 'notifications', id), { read: true, readAt: nowIso }).catch(() => {})
+      )
+    );
+  }
+
+  if (regularUnread.length === 0) return;
   try {
     const batch = writeBatch(db);
-    const nowIso = new Date().toISOString();
-    unread.slice(0, 40).forEach((n) => {
+    regularUnread.slice(0, 40).forEach((n) => {
       if (n.docId) {
         batch.update(doc(db, 'notifications', n.docId), { read: true, readAt: nowIso });
       }
@@ -10769,6 +10850,602 @@ export async function markAllNotificationsReadFirestore(items: AppNotification[]
   } catch {
     // ignore
   }
+}
+
+// ==================== ADMIN ALERTS (Verification Requests, Failed Payments, Escalated Returns) ====================
+
+const ADMIN_ALERTS_USER_ID = 'admin_alerts';
+const ADMIN_ALERT_DOC_PREFIX = 'admin_alert_';
+const ADMIN_ALERTS_READ_STORAGE_KEY = 'sb_admin_alerts_read_v1';
+const adminAlertReadListeners = new Set<() => void>();
+
+function sanitizeAdminAlertKey(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_.-]/g, '_')
+    .slice(0, 80);
+}
+
+function buildAdminSellerVerificationAlertId(sellerId: string): string {
+  return `${ADMIN_ALERT_DOC_PREFIX}seller_verify_${sanitizeAdminAlertKey(sellerId)}`;
+}
+
+function buildAdminDeliveryVerificationAlertId(riderId: string): string {
+  return `${ADMIN_ALERT_DOC_PREFIX}delivery_verify_${sanitizeAdminAlertKey(riderId)}`;
+}
+
+function resolveFailedPaymentAlertKey(input: {
+  razorpayPaymentId?: string;
+  razorpayOrderId?: string;
+  orderDocId?: string;
+  orderId?: number;
+  fallbackId?: string;
+}): string {
+  const cleanPayId = String(input.razorpayPaymentId || '').trim();
+  if (cleanPayId) return cleanPayId.replace(/_failed$/i, '');
+  const cleanRzpOrd = String(input.razorpayOrderId || '').trim();
+  if (cleanRzpOrd) return cleanRzpOrd;
+  const cleanOrderDoc = String(input.orderDocId || '').trim();
+  if (cleanOrderDoc) return `ord_${cleanOrderDoc}`;
+  if (typeof input.orderId === 'number' && Number.isFinite(input.orderId) && input.orderId > 0) {
+    return `ord_${input.orderId}`;
+  }
+  return String(input.fallbackId || `fail_${Date.now()}`).trim().replace(/_failed$/i, '');
+}
+
+function buildAdminFailedPaymentAlertId(paymentKey: string): string {
+  return `${ADMIN_ALERT_DOC_PREFIX}failed_payment_${sanitizeAdminAlertKey(paymentKey)}`;
+}
+
+function buildAdminEscalatedReturnAlertId(returnRequestId: string): string {
+  return `${ADMIN_ALERT_DOC_PREFIX}escalated_return_${sanitizeAdminAlertKey(returnRequestId)}`;
+}
+
+function getLocallyReadAdminAlertIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(ADMIN_ALERTS_READ_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function markLocallyReadAdminAlertIds(ids: string[]): void {
+  if (ids.length === 0) return;
+  try {
+    const current = getLocallyReadAdminAlertIds();
+    let changed = false;
+    ids.forEach((id) => {
+      if (id && !current.has(id)) {
+        current.add(id);
+        changed = true;
+      }
+    });
+    if (changed) {
+      const trimmed = Array.from(current).slice(-300);
+      localStorage.setItem(ADMIN_ALERTS_READ_STORAGE_KEY, JSON.stringify(trimmed));
+      adminAlertReadListeners.forEach((cb) => cb());
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function unmarkLocallyReadAdminAlertId(id: string): void {
+  if (!id) return;
+  try {
+    const current = getLocallyReadAdminAlertIds();
+    if (current.delete(id)) {
+      localStorage.setItem(ADMIN_ALERTS_READ_STORAGE_KEY, JSON.stringify(Array.from(current)));
+      adminAlertReadListeners.forEach((cb) => cb());
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function notifyAdminSellerVerificationFirestore(input: {
+  sellerId: string;
+  storeName: string;
+  ownerName?: string;
+  city?: string;
+  email?: string;
+  phone?: string;
+  applicationId?: string;
+  isResubmission?: boolean;
+  createdAt?: string;
+}): Promise<void> {
+  const alertId = buildAdminSellerVerificationAlertId(input.sellerId);
+  if (input.isResubmission) {
+    unmarkLocallyReadAdminAlertId(alertId);
+  }
+  const ownerRef = input.ownerName || input.email || input.phone || 'Seller';
+  const appRef = input.applicationId ? ` [${input.applicationId}]` : '';
+  const cityRef = input.city ? ` · ${input.city}` : '';
+  await createNotificationFirestore({
+    userId: ADMIN_ALERTS_USER_ID,
+    type: 'seller_status',
+    title: input.isResubmission
+      ? 'Resubmitted Seller Verification Request'
+      : 'New Seller Verification Request',
+    body: `${input.storeName}${appRef} (${ownerRef}${cityRef}) is awaiting Admin KYC verification.`,
+    urgent: true,
+    deterministicId: alertId,
+    createdAt: input.createdAt,
+  }).catch(() => {});
+}
+
+export async function notifyAdminDeliveryVerificationFirestore(input: {
+  riderId: string;
+  name: string;
+  phone?: string;
+  vehicleType?: string;
+  areaPincode?: string;
+  vehicleArea?: string;
+  createdAt?: string;
+}): Promise<void> {
+  const alertId = buildAdminDeliveryVerificationAlertId(input.riderId);
+  const details = [input.vehicleType, input.areaPincode || input.vehicleArea]
+    .filter((v): v is string => Boolean(v && v.trim()))
+    .join(' · ');
+  await createNotificationFirestore({
+    userId: ADMIN_ALERTS_USER_ID,
+    type: 'delivery_assigned',
+    title: 'New Delivery Verification Request',
+    body: `${input.name}${input.phone ? ` (${input.phone})` : ''} submitted delivery partner KYC${
+      details ? ` (${details})` : ''
+    } for Admin approval.`,
+    urgent: true,
+    deterministicId: alertId,
+    createdAt: input.createdAt,
+  }).catch(() => {});
+}
+
+export async function notifyAdminFailedPaymentFirestore(input: {
+  paymentKey: string;
+  orderId?: number;
+  orderNumber?: string;
+  amount: number;
+  customerLabel?: string;
+  reason?: string;
+  createdAt?: string;
+}): Promise<void> {
+  const alertId = buildAdminFailedPaymentAlertId(input.paymentKey);
+  const orderLabel = input.orderNumber
+    ? input.orderNumber
+    : input.orderId
+    ? `#${input.orderId}`
+    : '';
+  const amountLabel = `₹${Math.max(0, Math.round(Number(input.amount) || 0)).toLocaleString('en-IN')}`;
+  const cleanReason = (input.reason || '').trim().slice(0, 140);
+  await createNotificationFirestore({
+    userId: ADMIN_ALERTS_USER_ID,
+    type: 'security',
+    title: `Failed Payment Alert${orderLabel ? ` — ${orderLabel}` : ''}`,
+    body: `${amountLabel} payment failed${input.customerLabel ? ` for ${input.customerLabel}` : ''}${
+      cleanReason ? `: ${cleanReason}` : '.'
+    }`,
+    orderId: typeof input.orderId === 'number' && Number.isFinite(input.orderId) ? input.orderId : undefined,
+    urgent: true,
+    deterministicId: alertId,
+    createdAt: input.createdAt,
+  }).catch(() => {});
+}
+
+export async function notifyAdminEscalatedReturnFirestore(input: {
+  returnRequestId: string;
+  orderId?: number;
+  customerName?: string;
+  reason?: string;
+  createdAt?: string;
+}): Promise<void> {
+  const alertId = buildAdminEscalatedReturnAlertId(input.returnRequestId);
+  const cleanReason = (input.reason || '').trim().slice(0, 150);
+  const orderLabel =
+    typeof input.orderId === 'number' && Number.isFinite(input.orderId) ? ` — Order #${input.orderId}` : '';
+  await createNotificationFirestore({
+    userId: ADMIN_ALERTS_USER_ID,
+    type: 'return_pickup',
+    title: `Escalated Return Alert${orderLabel}`,
+    body: `${input.customerName || 'Customer'} escalated return ${input.returnRequestId}${
+      cleanReason ? `: "${cleanReason}"` : ' for Admin review.'
+    }`,
+    orderId: typeof input.orderId === 'number' && Number.isFinite(input.orderId) ? input.orderId : undefined,
+    returnRequestId: input.returnRequestId,
+    urgent: true,
+    deterministicId: alertId,
+    createdAt: input.createdAt,
+  }).catch(() => {});
+}
+
+function isEscalatedReturnRequestData(data: Record<string, unknown>): boolean {
+  const statusLower = String(data.status || '').trim().toLowerCase();
+  const disputeStatusLower = String(data.disputeStatus || '').trim().toLowerCase();
+
+  const isResolved =
+    Boolean(data.disputeResolvedAt) ||
+    disputeStatusLower === 'resolved' ||
+    disputeStatusLower === 'closed' ||
+    statusLower === 'refunded' ||
+    statusLower === 'completed' ||
+    statusLower === 'closed' ||
+    statusLower === 'resolved';
+  if (isResolved) return false;
+
+  return (
+    data.disputeRaised === true ||
+    data.isDisputed === true ||
+    data.escalated === true ||
+    data.escalatedToAdmin === true ||
+    statusLower.includes('escalat') ||
+    statusLower.includes('disput') ||
+    statusLower === 'admin_review' ||
+    (disputeStatusLower.length > 0 &&
+      disputeStatusLower !== 'none' &&
+      disputeStatusLower !== 'resolved' &&
+      disputeStatusLower !== 'closed') ||
+    (typeof data.disputeReason === 'string' && data.disputeReason.trim().length > 0) ||
+    (typeof data.disputeRaisedAt === 'string' && data.disputeRaisedAt.trim().length > 0)
+  );
+}
+
+export function subscribeAdminAlertsFirestore(
+  onData: (items: AppNotification[]) => void
+): () => void {
+  if (!auth.currentUser) {
+    onData([]);
+    return () => {};
+  }
+
+  let disposed = false;
+  let persistedLoaded = false;
+  const persistedMap = new Map<string, AppNotification>();
+  const seededIds = new Set<string>();
+  const liveBuckets: Record<
+    'sellers' | 'delivery' | 'payments' | 'paymentLogs' | 'failedOrders' | 'returns',
+    AppNotification[]
+  > = {
+    sellers: [],
+    delivery: [],
+    payments: [],
+    paymentLogs: [],
+    failedOrders: [],
+    returns: [],
+  };
+
+  const flush = () => {
+    if (disposed) return;
+    const locallyRead = getLocallyReadAdminAlertIds();
+    const merged = new Map<string, AppNotification>();
+
+    // Live operational items first
+    (
+      [
+        ...liveBuckets.sellers,
+        ...liveBuckets.delivery,
+        ...liveBuckets.payments,
+        ...liveBuckets.paymentLogs,
+        ...liveBuckets.failedOrders,
+        ...liveBuckets.returns,
+      ] as AppNotification[]
+    ).forEach((item) => {
+      const key = item.docId || item.id;
+      if (!merged.has(key)) {
+        merged.set(key, {
+          ...item,
+          read: item.read || locallyRead.has(key),
+        });
+      }
+      // Persist missing live alerts once initial persisted notifications snapshot has arrived
+      if (persistedLoaded && !persistedMap.has(key) && !seededIds.has(key)) {
+        seededIds.add(key);
+        void createNotificationFirestore({
+          userId: ADMIN_ALERTS_USER_ID,
+          type: item.type,
+          title: item.title,
+          body: item.body,
+          orderId: item.orderId,
+          returnRequestId: item.returnRequestId,
+          urgent: true,
+          deterministicId: key,
+          createdAt: item.created_at,
+        });
+      }
+    });
+
+    // Persisted Firestore admin_alerts take precedence so Firestore `read` state is authoritative
+    persistedMap.forEach((docItem, key) => {
+      merged.set(key, {
+        ...docItem,
+        read: docItem.read || locallyRead.has(key),
+      });
+    });
+
+    const sorted = Array.from(merged.values())
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .slice(0, 50);
+
+    onData(sorted);
+  };
+
+  adminAlertReadListeners.add(flush);
+
+  const unsubs: Array<() => void> = [];
+
+  // 1. Persisted admin_alerts notifications
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'notifications'), where('userId', '==', ADMIN_ALERTS_USER_ID)),
+      (snapshot) => {
+        persistedMap.clear();
+        snapshot.docs.forEach((d) => {
+          const mapped = mapNotificationDoc(d.id, d.data() as Record<string, unknown>);
+          persistedMap.set(mapped.docId || mapped.id, mapped);
+        });
+        persistedLoaded = true;
+        flush();
+      },
+      () => {
+        persistedLoaded = true;
+        flush();
+      }
+    )
+  );
+
+  // 2. Pending Seller verification requests
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'sellers'),
+      (snapshot) => {
+        liveBuckets.sellers = snapshot.docs
+          .map((d) => mapSellerDoc(d.id, d.data() as Record<string, unknown>))
+          .filter((seller) => normalizeSellerStatus(seller.status) === 'pending')
+          .map((seller) => {
+            const alertId = buildAdminSellerVerificationAlertId(seller.docId || seller.id);
+            const appRef = seller.applicationId ? ` [${seller.applicationId}]` : '';
+            const ownerRef = seller.ownerName || seller.email || seller.phone || 'Seller';
+            const cityRef = seller.city ? ` · ${seller.city}` : '';
+            return {
+              id: alertId,
+              docId: alertId,
+              userId: ADMIN_ALERTS_USER_ID,
+              title: 'New Seller Verification Request',
+              body: `${seller.storeName}${appRef} (${ownerRef}${cityRef}) is awaiting Admin KYC verification.`,
+              type: 'seller_status' as AppNotificationType,
+              urgent: true,
+              read: false,
+              created_at: seller.updatedAt || seller.created_at || new Date().toISOString(),
+            };
+          });
+        flush();
+      },
+      () => {
+        liveBuckets.sellers = [];
+        flush();
+      }
+    )
+  );
+
+  // 3. Pending Delivery partner KYC verification requests
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'deliveryBoys'),
+      (snapshot) => {
+        liveBuckets.delivery = snapshot.docs
+          .map((d) => mapDeliveryBoyDoc(d.id, d.data() as Record<string, unknown>))
+          .filter((rider) => rider.kycStatus === 'pending_kyc')
+          .map((rider) => {
+            const alertId = buildAdminDeliveryVerificationAlertId(rider.docId || rider.id);
+            const details = [rider.vehicleType, rider.areaPincode || rider.vehicleArea]
+              .filter((v): v is string => Boolean(v && v.trim()))
+              .join(' · ');
+            return {
+              id: alertId,
+              docId: alertId,
+              userId: ADMIN_ALERTS_USER_ID,
+              title: 'New Delivery Verification Request',
+              body: `${rider.name}${rider.phone ? ` (${rider.phone})` : ''} submitted delivery partner KYC${
+                details ? ` (${details})` : ''
+              } for Admin approval.`,
+              type: 'delivery_assigned' as AppNotificationType,
+              urgent: true,
+              read: false,
+              created_at: rider.kycSubmittedAt || rider.created_at || new Date().toISOString(),
+            };
+          });
+        flush();
+      },
+      () => {
+        liveBuckets.delivery = [];
+        flush();
+      }
+    )
+  );
+
+  // 4. Failed Payments (payments ledger)
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'payments'), where('status', '==', 'FAILED')),
+      (snapshot) => {
+        liveBuckets.payments = snapshot.docs.map((d) => {
+          const rec = mapPaymentLedgerDoc(d.id, d.data() as Record<string, unknown>);
+          const key = resolveFailedPaymentAlertKey({
+            razorpayPaymentId: rec.razorpay_payment_id,
+            razorpayOrderId: rec.razorpay_order_id,
+            orderDocId: rec.orderDocId,
+            orderId: rec.orderId,
+            fallbackId: d.id,
+          });
+          const alertId = buildAdminFailedPaymentAlertId(key);
+          const orderLabel = rec.orderId ? ` — #${rec.orderId}` : '';
+          const amountLabel = `₹${Math.max(0, Math.round(rec.amount)).toLocaleString('en-IN')}`;
+          const reason = (rec.failureReason || '').trim().slice(0, 140);
+          return {
+            id: alertId,
+            docId: alertId,
+            userId: ADMIN_ALERTS_USER_ID,
+            title: `Failed Payment Alert${orderLabel}`,
+            body: `${amountLabel} payment failed${rec.userEmail ? ` for ${rec.userEmail}` : ''}${
+              reason ? `: ${reason}` : '.'
+            }`,
+            type: 'security' as AppNotificationType,
+            orderId: rec.orderId,
+            urgent: true,
+            read: false,
+            created_at: rec.timestamp || new Date().toISOString(),
+          };
+        });
+        flush();
+      },
+      () => {
+        liveBuckets.payments = [];
+        flush();
+      }
+    )
+  );
+
+  // 5. Failed Payments (payment_audit_logs)
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'payment_audit_logs'), where('verificationStatus', '==', 'FAILED')),
+      (snapshot) => {
+        liveBuckets.paymentLogs = snapshot.docs.map((d) => {
+          const log = mapPaymentAuditLogDoc(d.id, d.data() as Record<string, unknown>);
+          const key = resolveFailedPaymentAlertKey({
+            razorpayPaymentId: log.razorpayPaymentId,
+            razorpayOrderId: log.razorpayOrderId,
+            orderDocId: log.orderDocId,
+            orderId: log.orderId,
+            fallbackId: d.id,
+          });
+          const alertId = buildAdminFailedPaymentAlertId(key);
+          const orderLabel = log.orderId ? ` — #${log.orderId}` : '';
+          const amountLabel = `₹${Math.max(0, Math.round(log.amount)).toLocaleString('en-IN')}`;
+          const reason = (log.verificationMessage || '').trim().slice(0, 140);
+          return {
+            id: alertId,
+            docId: alertId,
+            userId: ADMIN_ALERTS_USER_ID,
+            title: `Failed Payment Alert${orderLabel}`,
+            body: `${amountLabel} payment failed${log.userEmail ? ` for ${log.userEmail}` : ''}${
+              reason ? `: ${reason}` : '.'
+            }`,
+            type: 'security' as AppNotificationType,
+            orderId: log.orderId,
+            urgent: true,
+            read: false,
+            created_at: log.created_at || new Date().toISOString(),
+          };
+        });
+        flush();
+      },
+      () => {
+        liveBuckets.paymentLogs = [];
+        flush();
+      }
+    )
+  );
+
+  // 6. Failed Payments (orders with paymentStatus === 'FAILED')
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'orders'), where('paymentStatus', '==', 'FAILED')),
+      (snapshot) => {
+        liveBuckets.failedOrders = snapshot.docs.map((d) => {
+          const ord = mapOrderDoc(d.id, d.data() as Record<string, unknown>);
+          const key = resolveFailedPaymentAlertKey({
+            razorpayPaymentId: ord.razorpayPaymentId,
+            razorpayOrderId: ord.razorpayOrderId,
+            orderDocId: ord.docId,
+            orderId: ord.id,
+            fallbackId: d.id,
+          });
+          const alertId = buildAdminFailedPaymentAlertId(key);
+          const orderLabel = ord.orderNumber ? ` — ${ord.orderNumber}` : ` — #${ord.id}`;
+          const amountLabel = `₹${Math.max(0, Math.round(Number(ord.total_amount ?? ord.total ?? 0))).toLocaleString('en-IN')}`;
+          const reason = (ord.paymentErrorDescription || '').trim().slice(0, 140);
+          return {
+            id: alertId,
+            docId: alertId,
+            userId: ADMIN_ALERTS_USER_ID,
+            title: `Failed Payment Alert${orderLabel}`,
+            body: `${amountLabel} payment failed for ${ord.name || ord.email || 'Customer'}${
+              reason ? `: ${reason}` : '.'
+            }`,
+            type: 'security' as AppNotificationType,
+            orderId: ord.id,
+            urgent: true,
+            read: false,
+            created_at: ord.createdAt || ord.created_at || new Date().toISOString(),
+          };
+        });
+        flush();
+      },
+      () => {
+        liveBuckets.failedOrders = [];
+        flush();
+      }
+    )
+  );
+
+  // 7. Escalated Return Disputes (return_requests)
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'return_requests'),
+      (snapshot) => {
+        liveBuckets.returns = snapshot.docs
+          .map((d) => ({ id: d.id, data: d.data() as Record<string, unknown> }))
+          .filter(({ data }) => isEscalatedReturnRequestData(data))
+          .map(({ id, data }) => {
+            const reqId = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : id;
+            const alertId = buildAdminEscalatedReturnAlertId(reqId);
+            const rawOrderId = Number(data.orderId);
+            const numericOrderId =
+              Number.isFinite(rawOrderId) && rawOrderId > 0 ? Math.floor(rawOrderId) : undefined;
+            const customerName =
+              typeof data.customerName === 'string' && data.customerName.trim()
+                ? data.customerName.trim()
+                : 'Customer';
+            const reason = String(
+              data.disputeReason || data.escalationReason || data.reason || ''
+            )
+              .trim()
+              .slice(0, 150);
+            const timestamp = toIsoTimestampString(
+              data.disputeRaisedAt ?? data.escalatedAt ?? data.updatedAt ?? data.created_at ?? data.createdAt
+            );
+            return {
+              id: alertId,
+              docId: alertId,
+              userId: ADMIN_ALERTS_USER_ID,
+              title: `Escalated Return Alert${numericOrderId ? ` — Order #${numericOrderId}` : ''}`,
+              body: `${customerName} escalated return ${reqId}${
+                reason ? `: "${reason}"` : ' for Admin review.'
+              }`,
+              type: 'return_pickup' as AppNotificationType,
+              orderId: numericOrderId,
+              returnRequestId: reqId,
+              urgent: true,
+              read: false,
+              created_at: timestamp,
+            };
+          });
+        flush();
+      },
+      () => {
+        liveBuckets.returns = [];
+        flush();
+      }
+    )
+  );
+
+  return () => {
+    disposed = true;
+    adminAlertReadListeners.delete(flush);
+    unsubs.forEach((fn) => fn());
+  };
 }
 
 // ==================== LIVE CUSTOMER-ADMIN SUPPORT CHAT (support_chats) ====================
@@ -11600,6 +12277,7 @@ export async function togglePriceDropAlertFirestore(
       userId: cleanUid,
       productId: product.id,
       productDocId: product.docId || String(product.id),
+      sellerId: product.sellerId || '',
       productName: product.name,
       subscribedPrice: product.price,
       active: true,

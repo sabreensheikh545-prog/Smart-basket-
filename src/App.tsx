@@ -18,6 +18,16 @@ import {
   updatePassword,
   updateProfile,
 } from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  where,
+} from 'firebase/firestore';
 import { AddressBookModal } from './components/AddressBookModal';
 import { AdminView } from './components/AdminView';
 import { AiShoppingAssistant } from './components/AiShoppingAssistant';
@@ -49,10 +59,12 @@ import { ShopSortFilterBar, applyCatalogFiltersAndSort } from './components/Shop
 import { SmartBasketPlusBadge, SmartBasketPlusCard } from './components/SmartBasketPlusCard';
 import { SmartCoinsWalletCard } from './components/SmartCoinsWalletCard';
 import { SmartSearchBar } from './components/SmartSearchBar';
-import { TaxInvoiceModal } from './components/TaxInvoiceModal';
+import { CustomerInvoiceModal, InvoiceModule } from './components/InvoiceModule';
+import { SellerPayoutModule } from './components/SellerPayoutModule';
+import { SupportTicketModule } from './components/SupportTicketModule';
 import { TwoFactorModal } from './components/TwoFactorModal';
 import { VerifiedReviewModal } from './components/VerifiedReviewModal';
-import { auth, getFirebaseAuthErrorMessage, googleProvider } from './firebase';
+import { auth, db, getFirebaseAuthErrorMessage, getFirestoreErrorMessage, googleProvider } from './firebase';
 import {
   PRIMARY_STORE_OWNER_EMAIL,
   answerProductQuestionFirestore,
@@ -67,6 +79,8 @@ import {
   fetchOrderByDocIdFirestore,
   getOrderCreatedTimeMs,
   incrementPromoCodeUsageFirestore,
+  notifyAdminEscalatedReturnFirestore,
+  notifyAdminFailedPaymentFirestore,
   placeOrderFirestore,
   recordPaymentAuditLogFirestore,
   recordPaymentLedgerFirestore,
@@ -79,6 +93,7 @@ import {
   saveUserRecentSearchesFirestore,
   submitProductQuestionFirestore,
   submitProductReviewFirestore,
+  subscribeAdminAlertsFirestore,
   subscribeAdminStatusFirestore,
   PublicSellerDirectoryItem,
   subscribePublicSellersFirestore,
@@ -249,6 +264,391 @@ import {
 } from './utils/productSearch';
 
 const SHOP_PAGE_SIZE = 12;
+
+type BroadcastTargetValue = 'All Users' | 'Customers' | 'Sellers' | 'Delivery Partners';
+
+interface AdminBroadcastRecord {
+  id: string;
+  title: string;
+  message: string;
+  target: BroadcastTargetValue;
+  sentBy: string;
+  createdAtLabel: string;
+  createdAtMs: number;
+}
+
+const BROADCAST_TARGET_OPTIONS: ReadonlyArray<{
+  label: BroadcastTargetValue;
+  userId: string;
+  role: string;
+  badgeClass: string;
+}> = [
+  {
+    label: 'All Users',
+    userId: 'broadcast',
+    role: 'all',
+    badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+  },
+  {
+    label: 'Customers',
+    userId: 'broadcast_customers',
+    role: 'customer',
+    badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  },
+  {
+    label: 'Sellers',
+    userId: 'broadcast_sellers',
+    role: 'seller',
+    badgeClass: 'bg-amber-50 text-amber-700 border-amber-200',
+  },
+  {
+    label: 'Delivery Partners',
+    userId: 'broadcast_riders',
+    role: 'rider',
+    badgeClass: 'bg-sky-50 text-sky-700 border-sky-200',
+  },
+];
+
+const BROADCAST_USER_IDS = BROADCAST_TARGET_OPTIONS.map((opt) => opt.userId);
+
+function resolveBroadcastTargetLabel(
+  userId?: unknown,
+  targetAudience?: unknown
+): BroadcastTargetValue {
+  if (
+    targetAudience === 'All Users' ||
+    targetAudience === 'Customers' ||
+    targetAudience === 'Sellers' ||
+    targetAudience === 'Delivery Partners'
+  ) {
+    return targetAudience;
+  }
+  const matched = BROADCAST_TARGET_OPTIONS.find((opt) => opt.userId === userId);
+  return matched ? matched.label : 'All Users';
+}
+
+function getBroadcastTimestampMs(data: Record<string, unknown>): number {
+  if (typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)) {
+    return data.createdAtMs;
+  }
+  const ts = data.createdAt as { toMillis?: () => number } | null | undefined;
+  if (ts && typeof ts.toMillis === 'function') {
+    return ts.toMillis();
+  }
+  if (typeof data.created_at === 'string') {
+    const parsed = Date.parse(data.created_at);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+const AdminBroadcastComposer: React.FC<{ adminName?: string }> = ({ adminName }) => {
+  const [title, setTitle] = useState('');
+  const [message, setMessage] = useState('');
+  const [target, setTarget] = useState<BroadcastTargetValue>('All Users');
+  const [sending, setSending] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [broadcasts, setBroadcasts] = useState<AdminBroadcastRecord[]>([]);
+  const [loadingList, setLoadingList] = useState(true);
+  const [statusMessage, setStatusMessage] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setLoadingList(true);
+    const q = query(
+      collection(db, 'notifications'),
+      where('userId', 'in', BROADCAST_USER_IDS)
+    );
+
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const items: AdminBroadcastRecord[] = snapshot.docs
+          .map((snap) => {
+            const data = snap.data() as Record<string, unknown>;
+            const createdAtMs = getBroadcastTimestampMs(data);
+            return {
+              id: snap.id,
+              title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Announcement',
+              message: typeof data.message === 'string' ? data.message : '',
+              target: resolveBroadcastTargetLabel(data.userId, data.targetAudience),
+              sentBy:
+                typeof data.sentBy === 'string' && data.sentBy.trim()
+                  ? data.sentBy.trim()
+                  : 'Admin',
+              createdAtMs,
+              createdAtLabel: createdAtMs
+                ? new Date(createdAtMs).toLocaleString('en-IN', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                : 'Just now',
+            };
+          })
+          .sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+        setBroadcasts(items);
+        setLoadingList(false);
+      },
+      (err) => {
+        setLoadingList(false);
+        setStatusMessage({
+          type: 'error',
+          text: getFirestoreErrorMessage(err),
+        });
+      }
+    );
+
+    return () => unsubscribe();
+  }, []);
+
+  const handleSendBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanTitle = title.trim();
+    const cleanMessage = message.trim();
+
+    if (!cleanTitle || !cleanMessage) {
+      setStatusMessage({
+        type: 'error',
+        text: 'Please enter both a broadcast title and message.',
+      });
+      return;
+    }
+
+    const selectedTarget =
+      BROADCAST_TARGET_OPTIONS.find((opt) => opt.label === target) ||
+      BROADCAST_TARGET_OPTIONS[0];
+
+    setSending(true);
+    setStatusMessage(null);
+    try {
+      const nowMs = Date.now();
+      await addDoc(collection(db, 'notifications'), {
+        userId: selectedTarget.userId,
+        title: cleanTitle.slice(0, 120),
+        message: cleanMessage.slice(0, 1000),
+        type: 'broadcast',
+        category: 'broadcast',
+        targetAudience: selectedTarget.label,
+        targetRole: selectedTarget.role,
+        recipientRole: selectedTarget.role,
+        sentBy: adminName?.trim() || 'Smart Basket Admin',
+        sentByEmail: auth.currentUser?.email || '',
+        read: false,
+        isRead: false,
+        readCount: 0,
+        created_at: new Date(nowMs).toISOString(),
+        createdAt: serverTimestamp(),
+        createdAtMs: nowMs,
+      });
+
+      setTitle('');
+      setMessage('');
+      setTarget('All Users');
+      setStatusMessage({
+        type: 'success',
+        text: `Broadcast sent to ${selectedTarget.label}.`,
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: getFirestoreErrorMessage(err),
+      });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleDeleteBroadcast = async (broadcastId: string) => {
+    setDeletingId(broadcastId);
+    setStatusMessage(null);
+    try {
+      await deleteDoc(doc(db, 'notifications', broadcastId));
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: getFirestoreErrorMessage(err),
+      });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  return (
+    <section
+      aria-label="Broadcast Composer"
+      className="max-w-6xl mx-auto px-4 sm:px-6 pb-10 pt-2 select-text"
+    >
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+              Broadcast Composer
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Publish announcements to Firestore for customers, sellers, delivery partners, or everyone.
+            </p>
+          </div>
+          <span className="text-xs font-semibold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-lg">
+            {broadcasts.length} Sent
+          </span>
+        </div>
+
+        <form onSubmit={handleSendBroadcast} className="p-5 space-y-4">
+          {statusMessage && (
+            <div
+              className={`rounded-xl px-3.5 py-2.5 text-xs font-semibold border ${
+                statusMessage.type === 'success'
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-rose-50 text-rose-800 border-rose-200'
+              }`}
+            >
+              {statusMessage.text}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="md:col-span-2">
+              <label
+                htmlFor="admin-broadcast-title"
+                className="block text-xs font-bold text-slate-700 mb-1.5"
+              >
+                Title
+              </label>
+              <input
+                id="admin-broadcast-title"
+                type="text"
+                maxLength={120}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Enter announcement title"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                required
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-broadcast-target"
+                className="block text-xs font-bold text-slate-700 mb-1.5"
+              >
+                Target Audience
+              </label>
+              <select
+                id="admin-broadcast-target"
+                value={target}
+                onChange={(e) => setTarget(e.target.value as BroadcastTargetValue)}
+                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100"
+              >
+                {BROADCAST_TARGET_OPTIONS.map((opt) => (
+                  <option key={opt.userId} value={opt.label}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label
+                htmlFor="admin-broadcast-message"
+                className="block text-xs font-bold text-slate-700"
+              >
+                Message
+              </label>
+              <span className="text-[11px] text-slate-400">{message.length}/1000</span>
+            </div>
+            <textarea
+              id="admin-broadcast-message"
+              rows={3}
+              maxLength={1000}
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              placeholder="Write your announcement message..."
+              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100 resize-y"
+              required
+            />
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={sending || !title.trim() || !message.trim()}
+              className="inline-flex items-center justify-center rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              {sending ? 'Sending...' : 'Send Broadcast'}
+            </button>
+          </div>
+        </form>
+
+        <div className="border-t border-slate-100 bg-slate-50/70 px-5 py-4">
+          <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-600 mb-3">
+            Sent Broadcasts
+          </h3>
+
+          {loadingList ? (
+            <p className="text-xs text-slate-500 py-4 text-center">
+              Loading sent broadcasts...
+            </p>
+          ) : broadcasts.length === 0 ? (
+            <p className="text-xs text-slate-500 py-4 text-center">
+              No broadcasts sent yet.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {broadcasts.map((item) => {
+                const targetStyle =
+                  BROADCAST_TARGET_OPTIONS.find((opt) => opt.label === item.target)?.badgeClass ||
+                  'bg-slate-100 text-slate-700 border-slate-200';
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="text-sm font-bold text-slate-900 break-words">
+                            {item.title}
+                          </h4>
+                          <span
+                            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-bold ${targetStyle}`}
+                          >
+                            {item.target}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-xs sm:text-sm text-slate-700 whitespace-pre-wrap break-words">
+                          {item.message}
+                        </p>
+                        <p className="mt-2 text-[11px] text-slate-400">
+                          Sent by {item.sentBy} · {item.createdAtLabel}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={deletingId === item.id}
+                        onClick={() => handleDeleteBroadcast(item.id)}
+                        className="text-xs font-semibold text-rose-600 hover:text-rose-700 hover:bg-rose-50 px-2.5 py-1 rounded-lg disabled:opacity-50 transition-colors cursor-pointer"
+                      >
+                        {deletingId === item.id ? 'Removing...' : 'Delete'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+};
 
 type LegalPolicyKey = 'privacy' | 'terms' | 'refund' | 'contact';
 
@@ -452,9 +852,11 @@ export default function App() {
   const [lang, setLang] = useState<AppLanguage>(() => getStoredLanguage());
   const [theme, setTheme] = useState<AppTheme>(() => getStoredTheme());
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [adminAlerts, setAdminAlerts] = useState<AppNotification[]>([]);
   const [liveChatOpen, setLiveChatOpen] = useState<boolean>(false);
   const [aiAssistantOpen, setAiAssistantOpen] = useState<boolean>(false);
   const [helpSheetOpen, setHelpSheetOpen] = useState<boolean>(false);
+  const [supportModuleOpen, setSupportModuleOpen] = useState<boolean>(false);
   const [twoFactorPrompt, setTwoFactorPrompt] = useState<{
     title: string;
     subtitle?: string;
@@ -1138,6 +1540,36 @@ export default function App() {
     activeCustomerNumericId,
     showModal,
   ]);
+
+  // Real-time Admin alerts (Seller/Delivery verification requests, failed payments, escalated returns)
+  useEffect(() => {
+    if (!canAccessAdminPortal) {
+      setAdminAlerts([]);
+      return;
+    }
+    const unsubAdminAlerts = subscribeAdminAlertsFirestore((alerts) => {
+      setAdminAlerts(alerts);
+    });
+    return () => {
+      unsubAdminAlerts();
+    };
+  }, [canAccessAdminPortal]);
+
+  const bellNotifications = useMemo(() => {
+    if (!canAccessAdminPortal || adminAlerts.length === 0) {
+      return notifications;
+    }
+    const merged = new Map<string, AppNotification>();
+    notifications.forEach((n) => {
+      merged.set(n.docId || n.id, n);
+    });
+    adminAlerts.forEach((a) => {
+      merged.set(a.docId || a.id, a);
+    });
+    return Array.from(merged.values())
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .slice(0, 60);
+  }, [canAccessAdminPortal, adminAlerts, notifications]);
 
   // Live Firestore products & Admin-controlled banner sync handle Home Screen state (no fake auto-sliding ads)
 
@@ -4538,6 +4970,14 @@ export default function App() {
         releaseCheckoutLock();
 
         if (cfVerifyResult.status === 'rejected') {
+          void notifyAdminFailedPaymentFirestore({
+            paymentKey: paymentId || rzpOrderId || currentServerOrder.orderDocId,
+            orderId: currentServerOrder.orderNumericId,
+            orderNumber: currentServerOrder.orderNumber,
+            amount: currentServerOrder.amountInr,
+            customerLabel: buyerEmail || buyerUid,
+            reason: cfVerifyResult.message,
+          });
           setPendingRetryOrder((prev) =>
             prev && prev.orderDocId === currentServerOrder.orderDocId
               ? {
@@ -5339,6 +5779,12 @@ export default function App() {
     hideLoader();
     if (res.success && res.updatedRequest) {
       const updated = res.updatedRequest;
+      void notifyAdminEscalatedReturnFirestore({
+        returnRequestId: updated.id,
+        orderId: updated.orderId,
+        customerName: updated.customerName || currentUser?.name || request.customerName || 'Customer',
+        reason: disputeReason,
+      });
       setCustomerReturnRequests((prev) =>
         prev.map((r) => (r.id === updated.id ? updated : r))
       );
@@ -6042,34 +6488,94 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F1F3F6] text-slate-900 font-sans select-none overflow-x-hidden">
       {mode === 'admin' ? (
-        <AdminView
-          categories={categories}
-          products={products}
-          orders={orders}
-          users={users}
-          adminUsername={verifiedAdminRecord?.name || currentUser?.name}
-          onRefresh={refreshLocalSession}
-          onExitAdmin={() => setMode('user')}
-          showLoader={showLoader}
-          hideLoader={hideLoader}
-          showModal={showModal}
-        />
+        <>
+          <AdminView
+            categories={categories}
+            products={products}
+            orders={orders}
+            users={users}
+            adminUsername={verifiedAdminRecord?.name || currentUser?.name}
+            onRefresh={refreshLocalSession}
+            onExitAdmin={() => setMode('user')}
+            showLoader={showLoader}
+            hideLoader={hideLoader}
+            showModal={showModal}
+          />
+          <AdminBroadcastComposer
+            adminName={verifiedAdminRecord?.name || currentUser?.name}
+          />
+          <SellerPayoutModule
+            role="admin"
+            currentUser={currentUser}
+            orders={orders}
+            products={products}
+            categories={categories}
+            storeSettings={storeSettings}
+            securitySettings={securitySettings}
+            isVerifiedAdmin={isVerifiedAdmin}
+            adminName={verifiedAdminRecord?.name || currentUser?.name}
+          />
+          <InvoiceModule
+            role="admin"
+            currentUser={currentUser}
+            orders={orders}
+            products={products}
+            categories={categories}
+            storeSettings={storeSettings}
+            publicSellers={publicSellers}
+          />
+          <SupportTicketModule
+            role="admin"
+            currentUser={currentUser}
+            orders={orders}
+            storeSettings={storeSettings}
+            isVerifiedAdmin={isVerifiedAdmin}
+            adminName={verifiedAdminRecord?.name || currentUser?.name}
+            onNotify={showRiderToast}
+          />
+        </>
       ) : mode === 'seller' ? (
-        <SellerView
-          currentUser={currentUser}
-          categories={categories}
-          products={products}
-          allReviews={allReviews}
-          onUserSignedIn={(user) => {
-            refreshLocalSession();
-            setCurrentUser(user);
-          }}
-          onRefresh={refreshLocalSession}
-          onExitSeller={() => setMode('user')}
-          showLoader={showLoader}
-          hideLoader={hideLoader}
-          showModal={showModal}
-        />
+        <>
+          <SellerView
+            currentUser={currentUser}
+            categories={categories}
+            products={products}
+            allReviews={allReviews}
+            onUserSignedIn={(user) => {
+              refreshLocalSession();
+              setCurrentUser(user);
+            }}
+            onRefresh={refreshLocalSession}
+            onExitSeller={() => setMode('user')}
+            showLoader={showLoader}
+            hideLoader={hideLoader}
+            showModal={showModal}
+          />
+          <SellerPayoutModule
+            role="seller"
+            currentUser={currentUser}
+            products={products}
+            categories={categories}
+            storeSettings={storeSettings}
+            securitySettings={securitySettings}
+          />
+          <InvoiceModule
+            role="seller"
+            currentUser={currentUser}
+            orders={orders}
+            products={products}
+            categories={categories}
+            storeSettings={storeSettings}
+            publicSellers={publicSellers}
+          />
+          <SupportTicketModule
+            role="seller"
+            currentUser={currentUser}
+            orders={orders}
+            storeSettings={storeSettings}
+            onNotify={showRiderToast}
+          />
+        </>
       ) : mode === 'rider' ? (
         <>
           <RiderView
@@ -6247,6 +6753,13 @@ export default function App() {
                   >
                     {t(lang, 'orders')}
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setSupportModuleOpen(true)}
+                    className="hover:text-[#FFE500] whitespace-nowrap"
+                  >
+                    Help &amp; Support
+                  </button>
                 </nav>
 
                 {/* Bilingual Language Toggle (हिन्दी / EN) */}
@@ -6262,11 +6775,18 @@ export default function App() {
 
                 {/* In-App Notification Bell + Browser Push Prompt */}
                 <NotificationBell
-                  notifications={notifications}
+                  notifications={bellNotifications}
                   activePromos={activePromoCodes}
                   lang={lang}
                   isSignedIn={Boolean(currentUser)}
                   onOpenOrder={(orderId) => {
+                    const hasLocalOrder =
+                      userOrders.some((o) => o.id === orderId) ||
+                      orders.some((o) => o.id === orderId);
+                    if (!hasLocalOrder && canAccessAdminPortal) {
+                      requestAdminAccess();
+                      return;
+                    }
                     setSelectedOrderId(orderId);
                     setPage('order_detail');
                     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -6437,6 +6957,18 @@ export default function App() {
                   )}
                 </button>
               ))}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSidebarOpen(false);
+                  setSupportModuleOpen(true);
+                }}
+                className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-700 hover:bg-blue-50 hover:text-[#2874F0]"
+              >
+                <i className="fa-solid fa-life-ring w-5 text-center text-[#2874F0]"></i>
+                <span className="truncate">Help &amp; Support</span>
+              </button>
 
               <div className="pt-3 mt-3 border-t border-slate-100 space-y-1">
                 <button
@@ -9258,6 +9790,15 @@ export default function App() {
                   ) : (
                     (orderTab === 'active' ? activeOrders : historyOrders).map(renderOrderCard)
                   )}
+                  <InvoiceModule
+                    role="customer"
+                    currentUser={currentUser}
+                    orders={userOrders}
+                    products={products}
+                    categories={categories}
+                    storeSettings={storeSettings}
+                    publicSellers={publicSellers}
+                  />
                 </div>
               )}
             </main>
@@ -10834,6 +11375,30 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setHelpSheetOpen(false);
+                      setSupportModuleOpen(true);
+                    }}
+                    className="w-full p-3.5 rounded-xl border border-slate-200 hover:border-[#2874F0] hover:bg-blue-50/40 active:scale-[0.99] transition flex items-center justify-between gap-3 text-left"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-10 h-10 rounded-full bg-blue-50 text-[#2874F0] border border-blue-200 flex items-center justify-center shrink-0 shadow-xs">
+                        <i className="fa-solid fa-life-ring text-sm"></i>
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-extrabold text-slate-900 leading-tight">
+                          Help &amp; Support
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">
+                          Searchable FAQs · Create ticket with photo proof · Live ticket threads
+                        </p>
+                      </div>
+                    </div>
+                    <i className="fa-solid fa-chevron-right text-xs text-slate-400 shrink-0"></i>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHelpSheetOpen(false);
                       openHelpCenter(null);
                     }}
                     className="w-full p-3.5 rounded-xl border border-slate-200 hover:border-[#2874F0] hover:bg-blue-50/40 active:scale-[0.99] transition flex items-center justify-between gap-3 text-left"
@@ -11805,9 +12370,13 @@ export default function App() {
       />
 
       {/* Printable Tax Invoice / Retail Bill of Supply Modal */}
-      <TaxInvoiceModal
+      <CustomerInvoiceModal
         order={invoiceModalOrder}
+        currentUser={currentUser}
+        products={products}
+        categories={categories}
         storeSettings={storeSettings}
+        publicSellers={publicSellers}
         onClose={() => setInvoiceModalOrder(null)}
       />
 
@@ -11894,6 +12463,22 @@ export default function App() {
           setHelpCenterOpen(false);
           setPage('login');
         }}
+      />
+
+      {/* Modular Customer Help & Support (Searchable FAQs, Secure Ticket Creation & Private Tracker) */}
+      <SupportTicketModule
+        role="customer"
+        isModal
+        open={supportModuleOpen}
+        onClose={() => setSupportModuleOpen(false)}
+        currentUser={currentUser}
+        orders={userOrders}
+        storeSettings={storeSettings}
+        onRequireLogin={() => {
+          setSupportModuleOpen(false);
+          setPage('login');
+        }}
+        onNotify={showRiderToast}
       />
 
       {/* Real-Time Customer-Admin Live Chat & WhatsApp Support Modal */}
