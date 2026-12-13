@@ -1,384 +1,265 @@
 rules_version = '2';
 service cloud.firestore {
-  match /databases/{database}/documents {
-    match /{document=**} {
-      allow read, write: if false;
-    }
-    function isSignedIn() {
-      return request.auth != null;
-    }
-    function isOwner(uid) {
-      return isSignedIn() && request.auth.uid == uid;
-    }
-    function hasVerifiedEmail() {
-      return isSignedIn() && request.auth.token.email != null && request.auth.token.email_verified == true;
-    }
-    function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.\\-]+$');
-    }
-    function preAuthAdminDocId() {
-      return 'email_' + request.auth.token.email.lower().replace('[^a-z0-9]', '_');
-    }
-    function isMasterAdmin() {
-      return hasVerifiedEmail() && request.auth.token.email.lower() == 'sabreensheikh545@gmail.com';
-    }
-    function isSuperAdmin() {
-      return isMasterAdmin() || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'admin') == 'super_admin');
-    }
-    function isVerifiedAdmin() {
-      return isMasterAdmin() || (isSignedIn() && ((exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true) || (hasVerifiedEmail() && exists(/databases/$(database)/documents/admins/$(preAuthAdminDocId())) && get(/databases/$(database)/documents/admins/$(preAuthAdminDocId())).data.active == true)));
-    }
-    function isApprovedSeller() {
-      return isSignedIn() && isNotSuspendedUser() && exists(/databases/$(database)/documents/sellers/$(request.auth.uid)) && get(/databases/$(database)/documents/sellers/$(request.auth.uid)).data.status == 'approved';
-    }
-    function isApprovedRider() {
-      return isSignedIn() && isNotSuspendedUser() && ((exists(/databases/$(database)/documents/riders/$(request.auth.uid)) && get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.kycStatus == 'approved' && get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.status == 'active') || (exists(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)) && get(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)).data.kycStatus == 'approved' && get(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)).data.status == 'active'));
-    }
-    function isAssignedDeliveryUser() {
-      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') in ['delivery', 'rider'] && !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'active') in ['blocked', 'suspended']);
-    }
-    function isNotSuspendedUser() {
-      return !exists(/databases/$(database)/documents/users/$(request.auth.uid)) || !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'active') in ['blocked', 'suspended']);
-    }
-    function hasNoForbiddenSecrets(data) {
-      return !data.keys().hasAny(['password', 'plainPassword', 'passwordHash', 'loginPin', 'pin', 'mpin', 'atmPin', 'passcode', 'passphrase', 'secretCode', 'authSecret', 'secret', 'secretKey', 'clientSecret', 'apiSecret', 'apiKey', 'privateKey', 'stripeSecret', 'stripeSecretKey', 'razorpaySecret', 'razorpayKeySecret', 'razorpaySecretKey', 'webhookSecret', 'smtpPassword', 'masterKey', 'encryptionKey', 'serviceAccount', 'authToken', 'accessToken', 'refreshToken', 'sessionToken', 'idToken', 'jwt', 'jwtToken', 'bearerToken', 'oauthToken', 'otp', 'otpCode', 'rawOtp', 'plainOtp', 'emailOtp', 'smsOtp', 'phoneOtp', 'authOtp', 'loginOtp', 'aadhaarOtp', 'kycOtp', 'smsCode', 'emailCode', 'verificationCode', 'verificationOtp', 'resetToken', 'resetOtp', 'twoFactorCode', 'twoFactorSecret', 'totpSecret', 'backupCodes', 'recoveryCodes', 'cvv', 'cvc', 'cardCvv', 'cardExpiry', 'cardNumber', 'rawCardNumber', 'cardPin', 'upiPin', 'bankAccount', 'accountNumber', 'rawAccountNumber', 'fullBankAccount', 'bankAccountNumber', 'rawBankAccount']);
-    }
-    function isValidPhone(phone) {
-      return phone is string && phone.size() >= 10 && phone.size() <= 15 && phone.matches('^(\\+?91)?[6-9][0-9]{9}$');
-    }
-    function isValidPincode(pin) {
-      return pin is string && pin.size() == 6 && pin.matches('^[1-9][0-9]{5}$');
-    }
-    function isValidProductData(data) {
-      return hasNoForbiddenSecrets(data) && data.name is string && data.name.size() >= 1 && data.name.size() <= 200 && data.price is number && data.price > 0 && data.price <= 10000000 && data.stock is number && data.stock >= 0 && data.stock <= 1000000 && (!('mrp' in data) || data.mrp == null || (data.mrp is number && data.mrp >= 0 && data.mrp <= 10000000)) && (!('brand' in data) || (data.brand is string && data.brand.size() <= 80)) && (!('sku' in data) || (data.sku is string && data.sku.size() <= 60)) && (!('warranty' in data) || (data.warranty is string && data.warranty.size() <= 200)) && (!('returnPolicy' in data) || (data.returnPolicy is string && data.returnPolicy.size() <= 200)) && (!('returnPolicyType' in data) || data.returnPolicyType == null || data.returnPolicyType in ['NON_RETURNABLE', 'RETURN_AND_REFUND', 'REPLACEMENT_ONLY', 'RETURN_AND_REPLACEMENT']) && (!('returnWindowDays' in data) || data.returnWindowDays == null || (data.returnWindowDays is number && data.returnWindowDays >= 0 && data.returnWindowDays <= 30)) && (!('isFeatured' in data) || data.isFeatured is bool) && (!('isVisible' in data) || data.isVisible is bool);
-    }
-    function isValidSellerApplication(data, sellerId) {
-      return hasNoForbiddenSecrets(data) && (!('uid' in data) || data.uid == sellerId) && (!('applicationId' in data) || (data.applicationId is string && data.applicationId.size() <= 32 && (data.applicationId == '' || data.applicationId.matches('^SB-APP-[A-Z0-9]{6}$')))) && data.email is string && data.email.size() >= 3 && data.email.size() <= 200 && (!('businessEmail' in data) || (data.businessEmail is string && data.businessEmail.size() <= 200)) && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 120 && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 100 && isValidPhone(data.phone) && (!('whatsappNumber' in data) || (data.whatsappNumber is string && (data.whatsappNumber == '' || isValidPhone(data.whatsappNumber)))) && data.pickupAddress is string && data.pickupAddress.size() >= 5 && data.pickupAddress.size() <= 400 && (!('city' in data) || (data.city is string && data.city.size() >= 2 && data.city.size() <= 80)) && isValidPincode(data.pickupPincode) && (!('productCategories' in data) || (data.productCategories is list && data.productCategories.size() <= 15 && (data.productCategories.size() == 0 || data.productCategories[0] is string))) && (!('productDescription' in data) || (data.productDescription is string && data.productDescription.size() <= 600)) && (!('shopLogo' in data) || (data.shopLogo is string && data.shopLogo.size() <= 500000)) && (!('shopLogoLabel' in data) || (data.shopLogoLabel is string && data.shopLogoLabel.size() <= 160)) && (!('gstOrPan' in data) || (data.gstOrPan is string && data.gstOrPan.size() <= 40)) && (!('idProofPhoto' in data) || (data.idProofPhoto is string && data.idProofPhoto.size() <= 500000)) && (!('idProofLabel' in data) || (data.idProofLabel is string && data.idProofLabel.size() <= 160)) && (!('payoutAccount' in data) || (data.payoutAccount is string && data.payoutAccount.size() <= 160)) && data.status in ['pending', 'approved', 'rejected', 'suspended'];
-    }
-    function isValidUserProfileFields(data) {
-      return hasNoForbiddenSecrets(data) && (!('name' in data) || (data.name is string && data.name.size() <= 120)) && (!('email' in data) || (data.email is string && data.email.size() <= 200)) && (!('phone' in data) || (data.phone is string && (data.phone == '' || isValidPhone(data.phone)))) && (!('address' in data) || (data.address is string && data.address.size() <= 500)) && (!('maskedBankRef' in data) || (data.maskedBankRef is string && data.maskedBankRef.size() <= 80)) && (!('maskedUpi' in data) || (data.maskedUpi is string && data.maskedUpi.size() <= 100)) && (!('savedAddresses' in data) || (data.savedAddresses is list && data.savedAddresses.size() <= 20)) && (!('recentlyViewedIds' in data) || (data.recentlyViewedIds is list && data.recentlyViewedIds.size() <= 20)) && (!('recentSearches' in data) || (data.recentSearches is list && data.recentSearches.size() <= 10));
-    }
-    function preservesOnlinePaymentVerification() {
-      return ((request.resource.data.get('paymentStatus', '') == resource.data.get('paymentStatus', '') && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false)) || ((isAssignedRider(resource.data) || isSuperAdmin()) && resource.data.get('paymentStatus', '') == 'COD' && request.resource.data.get('paymentStatus', '') == 'PAID' && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false) && request.resource.data.get('codCollectionMode', '') == 'UPI' && request.resource.data.get('deliveryOtpVerified', false) == true && request.resource.data.get('status', '') == 'Delivered') || (isVerifiedAdmin() && request.resource.data.get('paymentStatus', '') == 'REFUNDED' && resource.data.get('paymentStatus', '') in ['PAID', 'COD'] && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false)));
-    }
-    function preservesOrderFinancialIntegrity() {
-      return request.resource.data.userId == resource.data.userId && request.resource.data.items == resource.data.items && request.resource.data.subtotal == resource.data.subtotal && request.resource.data.total == resource.data.total && request.resource.data.total_amount == resource.data.total_amount && request.resource.data.get('amount', resource.data.total) == resource.data.get('amount', resource.data.total) && request.resource.data.get('mrpTotal', 0) == resource.data.get('mrpTotal', 0) && request.resource.data.get('productDiscount', 0) == resource.data.get('productDiscount', 0) && request.resource.data.get('deliveryFee', 0) == resource.data.get('deliveryFee', 0) && request.resource.data.get('platformFee', 0) == resource.data.get('platformFee', 0) && request.resource.data.get('taxAmount', 0) == resource.data.get('taxAmount', 0) && request.resource.data.get('taxRatePercent', 0) == resource.data.get('taxRatePercent', 0) && request.resource.data.get('taxInclusive', true) == resource.data.get('taxInclusive', true) && request.resource.data.get('couponCode', '') == resource.data.get('couponCode', '') && request.resource.data.get('couponDiscount', 0) == resource.data.get('couponDiscount', 0) && request.resource.data.get('smartCoinsDiscount', 0) == resource.data.get('smartCoinsDiscount', 0) && request.resource.data.get('smartCoinsUsed', 0) == resource.data.get('smartCoinsUsed', 0) && request.resource.data.get('paymentMethod', '') == resource.data.get('paymentMethod', '') && request.resource.data.get('razorpayPaymentId', '') == resource.data.get('razorpayPaymentId', '') && request.resource.data.get('razorpay_payment_id', '') == resource.data.get('razorpay_payment_id', '') && request.resource.data.get('razorpayOrderId', '') == resource.data.get('razorpayOrderId', '') && request.resource.data.get('razorpay_order_id', '') == resource.data.get('razorpay_order_id', '') && request.resource.data.get('razorpaySignature', '') == resource.data.get('razorpaySignature', '') && request.resource.data.get('idempotencyKey', '') == resource.data.get('idempotencyKey', '') && request.resource.data.get('sellerIds', []) == resource.data.get('sellerIds', []) && request.resource.data.get('sellerEmails', []) == resource.data.get('sellerEmails', []) && request.resource.data.get('suborderIds', []) == resource.data.get('suborderIds', []);
-    }
-    function isValidOrderCreate(data) {
-      return hasNoForbiddenSecrets(data) && data.userId is string && data.userId == request.auth.uid && data.name is string && data.name.size() >= 2 && data.name.size() <= 120 && isValidPhone(data.phone) && data.address is string && data.address.size() >= 5 && data.address.size() <= 500 && isValidPincode(data.pincode) && data.items is list && data.items.size() >= 1 && data.items.size() <= 100 && data.items[0].quantity is number && data.items[0].quantity > 0 && data.items[0].quantity <= 99 && data.items[0].price is number && data.items[0].price > 0 && data.items[0].price <= 10000000 && (data.items[0].price * data.items[0].quantity) <= (data.subtotal + 1) && data.subtotal is number && data.subtotal > 0 && data.subtotal <= 50000000 && data.total is number && data.total >= 0 && data.total <= 50000000 && data.total_amount is number && data.total_amount == data.total && (!('amount' in data) || (data.amount is number && data.amount == data.total)) && (!('deliveryFee' in data) || (data.deliveryFee is number && data.deliveryFee >= 0 && data.deliveryFee <= 50000)) && (!('platformFee' in data) || (data.platformFee is number && data.platformFee >= 0 && data.platformFee <= 5000)) && (!('taxAmount' in data) || (data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 10000000)) && (!('taxRatePercent' in data) || (data.taxRatePercent is number && data.taxRatePercent >= 0 && data.taxRatePercent <= 28)) && (!('couponDiscount' in data) || (data.couponDiscount is number && data.couponDiscount >= 0 && data.couponDiscount <= data.subtotal)) && (data.get('couponDiscount', 0) == 0 || ('couponCode' in data && data.couponCode is string && data.couponCode.size() >= 2 && data.couponCode.size() <= 32)) && (!('smartCoinsDiscount' in data) || (data.smartCoinsDiscount is number && data.smartCoinsDiscount >= 0 && data.smartCoinsDiscount <= data.subtotal)) && (data.get('smartCoinsDiscount', 0) == 0 || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && data.get('smartCoinsDiscount', 0) <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('smartCoinsBalance', 0))) && (data.get('couponDiscount', 0) + data.get('smartCoinsDiscount', 0)) <= data.subtotal && data.total >= (data.subtotal - data.get('couponDiscount', 0) - data.get('smartCoinsDiscount', 0) + data.get('deliveryFee', 0) + data.get('platformFee', 0) + (data.get('taxInclusive', true) == false ? data.get('taxAmount', 0) : 0) - 2) && data.status in ['Pending', 'Placed', 'Confirmed'] && data.get('refundStatus', 'none') == 'none' && data.get('coinsAwarded', false) == false && data.get('deliveryOtpVerified', false) == false && !('deliveredAt' in data) && !('refundedAt' in data) && !('cancelledAt' in data) && !('shippedAt' in data) && !('packedAt' in data) && !('processingAt' in data) && !('returnRequestedAt' in data) && !('returnApprovedAt' in data) && !('deliveryBoyId' in data) && !('deliveryBoyEmail' in data) && !('fraudReviewStatus' in data) && !('riderPayoutAmount' in data) && !('codCashCollected' in data) && !('rejectedBySeller' in data) && (!('deliveryOtp' in data) || (data.deliveryOtp is string && data.deliveryOtp.matches('^[0-9]{4}$'))) && ((data.paymentStatus == 'COD' && data.paymentVerified == false) || (data.paymentStatus == 'PAID' && !(data.get('paymentMethod', '') in ['COD', 'Cash on Delivery']) && ((data.paymentVerified == true && data.razorpayPaymentId is string && data.razorpayPaymentId.matches('^pay_[a-zA-Z0-9]{10,64}$') && data.razorpayOrderId is string && data.razorpayOrderId.matches('^order_[a-zA-Z0-9]{10,64}$') && data.razorpaySignature is string && data.razorpaySignature.matches('^[a-fA-F0-9]{64}$')) || ('razorpay_payment_id' in data && data.razorpay_payment_id is string && data.razorpay_payment_id.matches('^pay_[a-zA-Z0-9]{10,64}$')))));
-    }
-    function isOrderOwner(data) {
-      return isSignedIn() && data.userId == request.auth.uid;
-    }
-    function isAssignedRider(data) {
-      return isApprovedRider() && (('deliveryBoyId' in data && data.deliveryBoyId == request.auth.uid) || ('deliveryBoyEmail' in data && hasVerifiedEmail() && data.deliveryBoyEmail is string && data.deliveryBoyEmail == request.auth.token.email.lower()));
-    }
-    function isOrderSeller(data) {
-      return isApprovedSeller() && (('sellerIds' in data && data.sellerIds is list && data.sellerIds.hasAny([request.auth.uid])) || ('sellerEmails' in data && data.sellerEmails is list && hasVerifiedEmail() && data.sellerEmails.hasAny([request.auth.token.email.lower()])));
-    }
-    function isValidSellerOrderTransition(oldStatus, newStatus) {
-      return ((newStatus == oldStatus && !(oldStatus in ['Out for Delivery', 'Delivered', 'Cancelled', 'Refunded', 'Return Approved'])) || (oldStatus in ['Pending', 'Placed'] && newStatus in ['Confirmed', 'Processing', 'Cancelled']) || (oldStatus == 'Confirmed' && newStatus in ['Processing', 'Packed', 'Shipped', 'Cancelled']) || (oldStatus == 'Processing' && newStatus in ['Packed', 'Shipped', 'Cancelled']) || (oldStatus == 'Packed' && newStatus in ['Shipped', 'Dispatched']) || (oldStatus == 'Return Requested' && newStatus == 'Return Approved'));
-    }
-    function isValidRiderOrderTransition(oldStatus, newStatus) {
-      return ((newStatus == oldStatus && !(oldStatus in ['Cancelled', 'Refunded', 'Delivered'])) || (oldStatus in ['Confirmed', 'Processing', 'Packed', 'Shipped', 'Dispatched'] && newStatus == 'Out for Delivery') || (oldStatus == 'Out for Delivery' && newStatus == 'Delivered'));
-    }
-    function isCustomerOrderCancel() {
-      return isOrderOwner(resource.data) && isNotSuspendedUser() && preservesOrderFinancialIntegrity() && request.resource.data.get('paymentStatus', '') == resource.data.get('paymentStatus', '') && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false) && resource.data.status in ['Pending', 'Placed', 'Confirmed', 'Processing', 'Packed'] && request.resource.data.status == 'Cancelled' && !(resource.data.get('stockRestored', false) == true && request.resource.data.get('stockRestored', false) == false) && (!('cancelReason' in request.resource.data) || (request.resource.data.cancelReason is string && request.resource.data.cancelReason.size() <= 400)) && (!('activityHistory' in request.resource.data) || (request.resource.data.activityHistory is list && request.resource.data.activityHistory.size() <= 50)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancelledAt', 'cancelReason', 'activityHistory', 'updatedAt', 'stockRestored', 'stockRestoredAt']);
-    }
-    function isCustomerOrderReturnRequest() {
-      return isOrderOwner(resource.data) && isNotSuspendedUser() && preservesOrderFinancialIntegrity() && request.resource.data.get('paymentStatus', '') == resource.data.get('paymentStatus', '') && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false) && resource.data.status == 'Delivered' && ('deliveredAt' in resource.data && resource.data.deliveredAt is string && resource.data.deliveredAt.size() >= 10) && request.resource.data.status == 'Return Requested' && !(resource.data.get('stockRestored', false) == true && request.resource.data.get('stockRestored', false) == false) && request.resource.data.returnReason is string && request.resource.data.returnReason.size() >= 3 && request.resource.data.returnReason.size() <= 500 && (!('returnResolution' in request.resource.data) || request.resource.data.returnResolution in ['Refund', 'Replacement']) && (!('returnRequestId' in request.resource.data) || (request.resource.data.returnRequestId is string && request.resource.data.returnRequestId.size() <= 128)) && (!('returnProofPhoto' in request.resource.data) || (request.resource.data.returnProofPhoto is string && request.resource.data.returnProofPhoto.size() <= 500000)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'returnReason', 'returnResolution', 'returnRequestedAt', 'returnRequestId', 'returnProofPhoto', 'updatedAt', 'stockRestored', 'stockRestoredAt']);
-    }
-    function isCustomerOrderStockRestoreMark() {
-      return isOrderOwner(resource.data) && isNotSuspendedUser() && preservesOrderFinancialIntegrity() && request.resource.data.get('paymentStatus', '') == resource.data.get('paymentStatus', '') && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false) && resource.data.status in ['Cancelled', 'Return Requested'] && resource.data.get('stockRestored', false) == false && request.resource.data.stockRestored == true && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stockRestored', 'stockRestoredAt', 'updatedAt']);
-    }
-    function isCustomerOrderRefundRequest() {
-      return isOrderOwner(resource.data) && isNotSuspendedUser() && preservesOrderFinancialIntegrity() && request.resource.data.get('paymentStatus', '') == resource.data.get('paymentStatus', '') && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false) && resource.data.paymentStatus == 'PAID' && resource.data.status in ['Cancelled', 'Return Requested', 'Return Approved'] && resource.data.get('refundStatus', 'none') in ['none', 'rejected'] && request.resource.data.refundStatus == 'requested' && (!('refundReason' in request.resource.data) || (request.resource.data.refundReason is string && request.resource.data.refundReason.size() <= 500)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['refundStatus', 'refundRequestedAt', 'refundReason', 'updatedAt']);
-    }
-    function isSellerOrderUpdate() {
-      return isOrderSeller(resource.data) && isNotSuspendedUser() && preservesOrderFinancialIntegrity() && request.resource.data.get('paymentStatus', '') == resource.data.get('paymentStatus', '') && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false) && isValidSellerOrderTransition(resource.data.status, request.resource.data.status) && (request.resource.data.status == 'Cancelled' ? (request.resource.data.cancelReason is string && request.resource.data.cancelReason.size() >= 5 && request.resource.data.cancelReason.size() <= 400) : (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['cancelledAt', 'cancelReason', 'rejectedBySeller', 'rejectedBy', 'stockRestored', 'stockRestoredAt']))) && (!('courierName' in request.resource.data) || (request.resource.data.courierName is string && request.resource.data.courierName.size() <= 100)) && (!('trackingId' in request.resource.data) || (request.resource.data.trackingId is string && request.resource.data.trackingId.size() <= 100)) && (!('trackingUrl' in request.resource.data) || (request.resource.data.trackingUrl is string && request.resource.data.trackingUrl.size() <= 400)) && (!('trackingNote' in request.resource.data) || (request.resource.data.trackingNote is string && request.resource.data.trackingNote.size() <= 500)) && (!('activityHistory' in request.resource.data) || (request.resource.data.activityHistory is list && request.resource.data.activityHistory.size() <= 50)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'confirmedAt', 'sellerAcceptedAt', 'processingAt', 'packedAt', 'readyForPickupAt', 'shippedAt', 'returnApprovedAt', 'cancelledAt', 'cancelReason', 'rejectedBySeller', 'rejectedBy', 'stockRestored', 'stockRestoredAt', 'courierName', 'trackingId', 'trackingUrl', 'trackingNote', 'activityHistory', 'updatedAt']);
-    }
-    function isDeliveryMilestoneMutation() {
-      return request.resource.data.status in ['Out for Delivery', 'Delivered'] || request.resource.data.diff(resource.data).affectedKeys().hasAny(['deliveredAt', 'deliveryOtpVerified', 'deliveryOutForDeliveryAt', 'pickupScannedAt', 'pickupScannedCode', 'doorstepScannedAt', 'deliveryBoyId', 'deliveryBoyName', 'deliveryBoyPhone', 'deliveryBoyEmail', 'deliveryBoyVehicle', 'deliveryAssignedAt', 'deliveryBooked', 'deliveryBookedAt', 'deliveryBookingMode', 'providerKey', 'providerName', 'bookingId', 'deliveryCharge', 'deliveryAttempts', 'deliveryFailureStatus', 'deliveryFailureNote', 'deliveryAttemptState', 'reattemptScheduledAt', 'reattemptNote', 'deliveryActivityHistory', 'codCashCollected', 'codCollectionMode', 'riderPayoutAmount']);
-    }
-    function isRiderOrderUpdate() {
-      return isAssignedRider(resource.data) && isNotSuspendedUser() && preservesOrderFinancialIntegrity() && request.resource.data.get('paymentVerified', false) == resource.data.get('paymentVerified', false) && (request.resource.data.get('paymentStatus', '') == resource.data.get('paymentStatus', '') || (resource.data.get('paymentStatus', '') == 'COD' && request.resource.data.get('paymentStatus', '') == 'PAID' && request.resource.data.get('codCollectionMode', '') == 'UPI' && request.resource.data.get('deliveryOtpVerified', false) == true && request.resource.data.status == 'Delivered')) && ((resource.data.status == 'Delivered' && request.resource.data.status == 'Delivered' && resource.data.get('coinsAwarded', false) == false && request.resource.data.coinsAwarded == true && request.resource.data.get('smartCoinsEarned', 0) is number && request.resource.data.get('smartCoinsEarned', 0) >= 0 && request.resource.data.get('smartCoinsEarned', 0) <= 5000 && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['coinsAwarded', 'smartCoinsEarned', 'updatedAt'])) || (isValidRiderOrderTransition(resource.data.status, request.resource.data.status) && request.resource.data.get('coinsAwarded', false) == resource.data.get('coinsAwarded', false) && (request.resource.data.status != 'Delivered' || (request.resource.data.deliveryOtpVerified == true && request.resource.data.deliveredAt is string)) && (!('riderPayoutAmount' in request.resource.data) || (request.resource.data.riderPayoutAmount is number && request.resource.data.riderPayoutAmount >= 0 && request.resource.data.riderPayoutAmount <= 5000)) && (!('codCashCollected' in request.resource.data) || (request.resource.data.codCashCollected is number && request.resource.data.codCashCollected >= 0 && request.resource.data.codCashCollected <= resource.data.total + 1)) && ((resource.data.get('deliveryOtp', '') != '' && request.resource.data.get('deliveryOtp', '') == resource.data.get('deliveryOtp', '')) || (resource.data.get('deliveryOtp', '') == '' && request.resource.data.status != 'Delivered' && request.resource.data.get('deliveryOtpVerified', false) == false && (!('deliveryOtp' in request.resource.data) || (request.resource.data.deliveryOtp is string && request.resource.data.deliveryOtp.matches('^[0-9]{4}$'))))) && (!('activityHistory' in request.resource.data) || (request.resource.data.activityHistory is list && request.resource.data.activityHistory.size() <= 50)) && (!('deliveryActivityHistory' in request.resource.data) || (request.resource.data.deliveryActivityHistory is list && request.resource.data.deliveryActivityHistory.size() <= 50)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'deliveryOutForDeliveryAt', 'deliveryOtp', 'otpAlertSentAt', 'deliveryOtpVerified', 'deliveredAt', 'pickupScannedAt', 'pickupScannedCode', 'doorstepScannedAt', 'riderLiveLat', 'riderLiveLng', 'riderLocationUpdatedAt', 'codCashCollected', 'codCollectionMode', 'riderPayoutAmount', 'paymentStatus', 'failedOtpAttempts', 'deliveryAttempts', 'deliveryFailureStatus', 'deliveryFailureNote', 'deliveryAttemptState', 'lastFailedAttemptReason', 'lastFailedAttemptAt', 'activityHistory', 'deliveryActivityHistory', 'trackingNote', 'updatedAt'])));
-    }
-    function isValidReviewData(data) {
-      return hasNoForbiddenSecrets(data) && data.userId is string && data.userId == request.auth.uid && data.rating is number && data.rating >= 1 && data.rating <= 5 && data.comment is string && data.comment.size() <= 2000 && (!('title' in data) || (data.title is string && data.title.size() <= 160)) && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500000));
-    }
-    match /admins/{adminId} {
-      allow get: if isValidId(adminId) && (isVerifiedAdmin() || isOwner(adminId));
-      allow list: if isVerifiedAdmin() || (hasVerifiedEmail() && resource.data.email == request.auth.token.email.lower());
-      allow create: if isValidId(adminId) && isSuperAdmin() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.email is string && request.resource.data.email.size() >= 3 && request.resource.data.email.size() <= 200 && request.resource.data.active is bool && (!('role' in request.resource.data) || request.resource.data.role in ['admin', 'super_admin']);
-      allow update: if isValidId(adminId) && isSuperAdmin() && (isMasterAdmin() || resource.data.get('email', '').lower() != 'sabreensheikh545@gmail.com') && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.email is string && request.resource.data.email.size() >= 3 && request.resource.data.email.size() <= 200 && request.resource.data.active is bool && (!('role' in request.resource.data) || request.resource.data.role in ['admin', 'super_admin']);
-      allow delete: if isValidId(adminId) && (isMasterAdmin() || (isSuperAdmin() && resource.data.get('email', '').lower() != 'sabreensheikh545@gmail.com'));
-    }
-    match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create: if isValidId(userId) && isValidUserProfileFields(request.resource.data) && (isVerifiedAdmin() || (isOwner(userId) && request.resource.data.keys().hasOnly(['id', 'uid', 'name', 'email', 'phone', 'address', 'maskedBankRef', 'maskedUpi', 'savedAddresses', 'status', 'role', 'isSeller', 'sellerStoreName', 'termsAcceptedAt', 'twoFactorEnabled', 'preferredLanguage', 'preferredTheme', 'recentlyViewedIds', 'recentSearches', 'referralCode', 'referredBy', 'referredByUid', 'referredByName', 'referralRewardCredited', 'smartCoinsBalance', 'referralCount', 'referralCoinsEarned', 'created_at', 'createdAt', 'updatedAt']) && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) && (!('role' in request.resource.data) || request.resource.data.role == 'customer') && (!('isSeller' in request.resource.data) || request.resource.data.isSeller == false) && (!('status' in request.resource.data) || request.resource.data.status == 'active') && (!('smartCoinsBalance' in request.resource.data) || request.resource.data.smartCoinsBalance == 0) && (!('referralCount' in request.resource.data) || request.resource.data.referralCount == 0) && (!('referralCoinsEarned' in request.resource.data) || request.resource.data.referralCoinsEarned == 0) && (!('referralRewardCredited' in request.resource.data) || request.resource.data.referralRewardCredited == false)));
-      allow update: if isValidId(userId) && isValidUserProfileFields(request.resource.data) && (isVerifiedAdmin() || (isOwner(userId) && isNotSuspendedUser() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['id', 'uid', 'name', 'email', 'phone', 'address', 'maskedBankRef', 'maskedUpi', 'savedAddresses', 'role', 'isSeller', 'sellerStoreName', 'termsAcceptedAt', 'twoFactorEnabled', 'preferredLanguage', 'preferredTheme', 'recentlyViewedIds', 'recentSearches', 'referralCode', 'referredBy', 'referredByUid', 'referredByName', 'referralRewardCredited', 'smartCoinsBalance', 'deletionRequested', 'deletionRequestedAt', 'deletionReason', 'deletionStatus', 'created_at', 'createdAt', 'updatedAt']) && (!('uid' in request.resource.data) || request.resource.data.uid == userId) && (request.resource.data.get('role', 'customer') == resource.data.get('role', 'customer') || (resource.data.get('role', 'customer') == 'customer' && request.resource.data.get('role', 'customer') == 'seller' && exists(/databases/$(database)/documents/sellers/$(userId)) && get(/databases/$(database)/documents/sellers/$(userId)).data.status in ['pending', 'approved'])) && (request.resource.data.get('isSeller', false) == resource.data.get('isSeller', false) || (request.resource.data.get('isSeller', false) == true && exists(/databases/$(database)/documents/sellers/$(userId)) && get(/databases/$(database)/documents/sellers/$(userId)).data.status in ['pending', 'approved'])) && (!('deletionStatus' in request.resource.data) || request.resource.data.deletionStatus == resource.data.get('deletionStatus', 'none') || request.resource.data.deletionStatus in ['none', 'requested']) && (resource.data.get('referredBy', '') == '' || (request.resource.data.get('referredBy', '') == resource.data.get('referredBy', '') && request.resource.data.get('referredByUid', '') == resource.data.get('referredByUid', ''))) && request.resource.data.get('status', 'active') == resource.data.get('status', 'active') && request.resource.data.get('suspensionReason', '') == resource.data.get('suspensionReason', '') && request.resource.data.get('suspendedAt', '') == resource.data.get('suspendedAt', '') && request.resource.data.get('suspendedBy', '') == resource.data.get('suspendedBy', '') && request.resource.data.get('smartCoinsBalance', 0) >= 0 && request.resource.data.get('smartCoinsBalance', 0) <= resource.data.get('smartCoinsBalance', 0) && request.resource.data.get('referralCount', 0) == resource.data.get('referralCount', 0) && request.resource.data.get('referralCoinsEarned', 0) == resource.data.get('referralCoinsEarned', 0) && (request.resource.data.get('referralRewardCredited', false) == resource.data.get('referralRewardCredited', false) || (resource.data.get('referredBy', '') == '' && request.resource.data.get('referralRewardCredited', false) == false))) || (isApprovedRider() && request.auth.uid != userId && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['smartCoinsBalance', 'referralRewardCredited', 'referralRewardOrderId', 'referralRewardedAt', 'referralCount', 'referralCoinsEarned', 'updatedAt']) && (request.resource.data.get('referralRewardCredited', false) == resource.data.get('referralRewardCredited', false) || (resource.data.get('referralRewardCredited', false) == false && request.resource.data.get('referralRewardCredited', false) == true && resource.data.get('referredBy', '') != '')) && (!('smartCoinsBalance' in request.resource.data) || (request.resource.data.smartCoinsBalance is number && request.resource.data.smartCoinsBalance >= resource.data.get('smartCoinsBalance', 0) && request.resource.data.smartCoinsBalance <= resource.data.get('smartCoinsBalance', 0) + 5000)) && (!('referralCount' in request.resource.data) || (request.resource.data.referralCount is number && request.resource.data.referralCount >= resource.data.get('referralCount', 0) && request.resource.data.referralCount <= resource.data.get('referralCount', 0) + 1)) && (!('referralCoinsEarned' in request.resource.data) || (request.resource.data.referralCoinsEarned is number && request.resource.data.referralCoinsEarned >= resource.data.get('referralCoinsEarned', 0) && request.resource.data.referralCoinsEarned <= resource.data.get('referralCoinsEarned', 0) + 500))));
-      allow delete: if isValidId(userId) && isVerifiedAdmin();
-      match /wishlist/{itemId} {
-        allow read: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-        allow create, update: if isValidId(userId) && isValidId(itemId) && (isOwner(userId) || isVerifiedAdmin()) && hasNoForbiddenSecrets(request.resource.data);
-        allow delete: if isValidId(userId) && isValidId(itemId) && (isOwner(userId) || isVerifiedAdmin());
-      }
-      match /addresses/{addressId} {
-        allow read: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-        allow create, update: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isVerifiedAdmin()) && hasNoForbiddenSecrets(request.resource.data);
-        allow delete: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isVerifiedAdmin());
-      }
-      match /fcmTokens/{tokenId} {
-        allow read: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-        allow create, update: if isValidId(userId) && isValidId(tokenId) && (isOwner(userId) || isVerifiedAdmin()) && hasNoForbiddenSecrets(request.resource.data);
-        allow delete: if isValidId(userId) && isValidId(tokenId) && (isOwner(userId) || isVerifiedAdmin());
-      }
-      match /two_factor_challenges/{challengeId} {
-        allow get, delete: if isValidId(userId) && isValidId(challengeId) && isOwner(userId);
-        allow list: if false;
-        allow create: if isValidId(userId) && isValidId(challengeId) && isOwner(userId) && hasNoForbiddenSecrets(request.resource.data) && !('code' in request.resource.data) && !('plainCode' in request.resource.data) && request.resource.data.keys().hasOnly(['uid', 'codeHash', 'salt', 'expiresAt', 'attempts', 'maxAttempts', 'verified', 'createdAt', 'updatedAt']) && request.resource.data.uid == request.auth.uid && request.resource.data.codeHash is string && request.resource.data.codeHash.size() == 64 && request.resource.data.salt is string && request.resource.data.salt.size() >= 16 && request.resource.data.salt.size() <= 128 && request.resource.data.expiresAt is number && request.resource.data.attempts == 0 && request.resource.data.maxAttempts == 5 && request.resource.data.verified == false;
-        allow update: if isValidId(userId) && isValidId(challengeId) && isOwner(userId) && hasNoForbiddenSecrets(request.resource.data) && !('code' in request.resource.data) && !('plainCode' in request.resource.data) && resource.data.uid == request.auth.uid && resource.data.verified == false && resource.data.attempts < resource.data.maxAttempts && request.resource.data.uid == resource.data.uid && request.resource.data.codeHash == resource.data.codeHash && request.resource.data.salt == resource.data.salt && request.resource.data.expiresAt == resource.data.expiresAt && request.resource.data.attempts is number && request.resource.data.attempts >= resource.data.attempts && request.resource.data.attempts <= resource.data.attempts + 1 && request.resource.data.attempts <= resource.data.maxAttempts && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempts', 'verified', 'verifiedAt', 'updatedAt']);
-      }
-    }
-    match /carts/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create, update: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin()) && hasNoForbiddenSecrets(request.resource.data) && (!('items' in request.resource.data) || (request.resource.data.items is list && request.resource.data.items.size() <= 100)) && (!('savedForLater' in request.resource.data) || (request.resource.data.savedForLater is list && request.resource.data.savedForLater.size() <= 100));
-      allow delete: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-    }
-    match /user_carts/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create, update: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin()) && hasNoForbiddenSecrets(request.resource.data);
-      allow delete: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-    }
-    match /wishlists/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create, update: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin()) && hasNoForbiddenSecrets(request.resource.data);
-      allow delete: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-    }
-    match /user_addresses/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create, update: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin()) && hasNoForbiddenSecrets(request.resource.data);
-      allow delete: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-    }
-    match /search_history/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create, update: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin()) && hasNoForbiddenSecrets(request.resource.data);
-      allow delete: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-    }
-    match /account_deletion_requests/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create: if isValidId(userId) && isOwner(userId) && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.status == 'requested' && request.resource.data.get('financialRecordsRetainedForCompliance', true) == true && (!('email' in request.resource.data) || request.resource.data.email.lower() != 'sabreensheikh545@gmail.com');
-      allow update: if isValidId(userId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isOwner(userId) && request.resource.data.userId == request.auth.uid && request.resource.data.status in ['requested', 'cancelled'] && request.resource.data.get('financialRecordsRetainedForCompliance', true) == true && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userId', 'email', 'phone', 'name', 'reason', 'status', 'financialRecordsRetainedForCompliance', 'requestedAt', 'cancelledAt', 'updatedAt'])));
-      allow delete: if false;
-    }
-    match /categories/{categoryId} {
-      allow read: if true;
-      allow create, update: if isValidId(categoryId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data);
-      allow delete: if isValidId(categoryId) && isVerifiedAdmin();
-    }
-    match /brands/{brandId} {
-      allow read: if true;
-      allow create, update: if isValidId(brandId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data);
-      allow delete: if isValidId(brandId) && isVerifiedAdmin();
-    }
-    match /products/{productId} {
-      allow get: if (resource.data.get('approvalStatus', 'approved') == 'approved' && resource.data.get('isVisible', true) != false) || isVerifiedAdmin() || (isSignedIn() && 'sellerId' in resource.data && resource.data.sellerId == request.auth.uid);
-      allow list: if isVerifiedAdmin() || (isSignedIn() && 'sellerId' in resource.data && resource.data.sellerId == request.auth.uid) || (resource.data.approvalStatus == 'approved');
-      allow create: if isValidId(productId) && isValidProductData(request.resource.data) && (isVerifiedAdmin() || (isApprovedSeller() && isNotSuspendedUser() && request.resource.data.sellerId == request.auth.uid && (!('sellerEmail' in request.resource.data) || request.auth.token.email == null || request.resource.data.sellerEmail.lower() == request.auth.token.email.lower()) && request.resource.data.get('approvalStatus', 'pending') == 'pending' && request.resource.data.get('isFeatured', false) == false && request.resource.data.get('rating', 0) == 0 && request.resource.data.get('reviews', 0) == 0 && request.resource.data.get('orderCount', 0) == 0 && !('commissionPercent' in request.resource.data) && !('commissionRate' in request.resource.data) && !('commissionUpdatedBy' in request.resource.data) && !('commissionUpdatedAt' in request.resource.data) && !('payoutStatus' in request.resource.data) && !('payoutAmount' in request.resource.data) && !('moderatedBy' in request.resource.data) && !('moderatedAt' in request.resource.data)));
-      allow update: if isValidId(productId) && hasNoForbiddenSecrets(request.resource.data) && ((isVerifiedAdmin() && isValidProductData(request.resource.data)) || (isApprovedSeller() && isNotSuspendedUser() && resource.data.sellerId == request.auth.uid && request.resource.data.sellerId == resource.data.sellerId && request.resource.data.get('sellerEmail', '') == resource.data.get('sellerEmail', '') && isValidProductData(request.resource.data) && (request.resource.data.get('approvalStatus', 'pending') == resource.data.get('approvalStatus', 'pending') || (resource.data.get('approvalStatus', 'pending') == 'rejected' && request.resource.data.get('approvalStatus', 'pending') == 'pending')) && request.resource.data.get('isFeatured', false) == resource.data.get('isFeatured', false) && request.resource.data.get('isVisible', true) == resource.data.get('isVisible', true) && request.resource.data.get('commissionPercent', null) == resource.data.get('commissionPercent', null) && request.resource.data.get('commissionRate', null) == resource.data.get('commissionRate', null) && request.resource.data.get('commissionUpdatedBy', '') == resource.data.get('commissionUpdatedBy', '') && request.resource.data.get('commissionUpdatedAt', '') == resource.data.get('commissionUpdatedAt', '') && request.resource.data.get('payoutStatus', '') == resource.data.get('payoutStatus', '') && request.resource.data.get('payoutAmount', 0) == resource.data.get('payoutAmount', 0) && request.resource.data.get('moderatedBy', '') == resource.data.get('moderatedBy', '') && request.resource.data.get('moderatedAt', '') == resource.data.get('moderatedAt', '') && request.resource.data.get('moderationReason', '') == resource.data.get('moderationReason', '') && (!('moderationHistory' in request.resource.data) || (request.resource.data.moderationHistory is list && request.resource.data.moderationHistory.size() <= 50)) && request.resource.data.get('rating', 0) == resource.data.get('rating', 0) && request.resource.data.get('reviews', 0) == resource.data.get('reviews', 0) && request.resource.data.get('orderCount', 0) == resource.data.get('orderCount', 0)) || (isSignedIn() && isNotSuspendedUser() && resource.data.get('approvalStatus', 'approved') == 'approved' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'warehouseStock', 'updatedAt']) && request.resource.data.stock is number && request.resource.data.stock >= 0 && request.resource.data.stock <= 1000000 && request.resource.data.stock >= resource.data.stock - 99 && request.resource.data.stock <= resource.data.stock + 99) || (isSignedIn() && isNotSuspendedUser() && resource.data.get('approvalStatus', 'approved') == 'approved' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['orderCount', 'updatedAt']) && request.resource.data.orderCount is number && request.resource.data.orderCount >= resource.data.get('orderCount', 0) && request.resource.data.orderCount <= resource.data.get('orderCount', 0) + 99) || (isSignedIn() && isNotSuspendedUser() && resource.data.get('approvalStatus', 'approved') == 'approved' && resource.data.get('sellerId', '') != request.auth.uid && 'id' in resource.data && exists(/databases/$(database)/documents/reviews/$('rev_' + string(resource.data.id) + '_' + request.auth.uid)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rating', 'reviews', 'updatedAt']) && request.resource.data.rating is number && request.resource.data.rating >= 1 && request.resource.data.rating <= 5 && request.resource.data.reviews is number && request.resource.data.reviews >= resource.data.get('reviews', 0) && request.resource.data.reviews <= resource.data.get('reviews', 0) + 1));
-      allow delete: if isValidId(productId) && (isVerifiedAdmin() || (isApprovedSeller() && isNotSuspendedUser() && resource.data.sellerId == request.auth.uid));
-    }
-    match /orders/{orderId} {
-      allow read: if isVerifiedAdmin() || isOrderOwner(resource.data) || isOrderSeller(resource.data) || isAssignedRider(resource.data);
-      allow create: if isValidId(orderId) && isSignedIn() && isNotSuspendedUser() && isValidOrderCreate(request.resource.data);
-      allow update: if isValidId(orderId) && hasNoForbiddenSecrets(request.resource.data) && preservesOnlinePaymentVerification() && (isSuperAdmin() || (isVerifiedAdmin() && !isDeliveryMilestoneMutation() && preservesOrderFinancialIntegrity() && !(resource.data.status in ['Cancelled', 'Refunded'] && request.resource.data.status != resource.data.status)) || isRiderOrderUpdate() || isSellerOrderUpdate() || isCustomerOrderCancel() || isCustomerOrderReturnRequest() || isCustomerOrderStockRestoreMark() || isCustomerOrderRefundRequest());
-      allow delete: if isValidId(orderId) && isSuperAdmin();
-    }
-    match /suborders/{suborderId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid) || (isApprovedSeller() && resource.data.sellerId == request.auth.uid);
-      allow create: if isValidId(suborderId) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.parentOrderDocId is string && isValidId(request.resource.data.parentOrderDocId) && ((exists(/databases/$(database)/documents/orders/$(request.resource.data.parentOrderDocId)) && get(/databases/$(database)/documents/orders/$(request.resource.data.parentOrderDocId)).data.userId == request.auth.uid) || (existsAfter(/databases/$(database)/documents/orders/$(request.resource.data.parentOrderDocId)) && getAfter(/databases/$(database)/documents/orders/$(request.resource.data.parentOrderDocId)).data.userId == request.auth.uid)) && request.resource.data.sellerId is string && request.resource.data.sellerId.size() >= 1 && request.resource.data.sellerId.size() <= 128 && request.resource.data.items is list && request.resource.data.items.size() >= 1 && request.resource.data.items.size() <= 100 && request.resource.data.items[0].price is number && request.resource.data.items[0].price > 0 && request.resource.data.items[0].quantity is number && request.resource.data.items[0].quantity > 0 && request.resource.data.totalAmount is number && request.resource.data.totalAmount >= 0 && request.resource.data.status in ['Pending', 'Placed', 'Confirmed'];
-      allow update: if isValidId(suborderId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isApprovedSeller() && isNotSuspendedUser() && resource.data.sellerId == request.auth.uid && request.resource.data.sellerId == resource.data.sellerId && request.resource.data.userId == resource.data.userId && request.resource.data.parentOrderDocId == resource.data.parentOrderDocId && request.resource.data.items == resource.data.items && request.resource.data.paymentStatus == resource.data.paymentStatus && request.resource.data.totalAmount == resource.data.totalAmount && request.resource.data.get('subtotal', 0) == resource.data.get('subtotal', 0) && isValidSellerOrderTransition(resource.data.status, request.resource.data.status) && request.resource.data.status in ['Confirmed', 'Processing', 'Packed', 'Shipped', 'Dispatched', 'Cancelled'] && (!('courierName' in request.resource.data) || (request.resource.data.courierName is string && request.resource.data.courierName.size() <= 100)) && (!('trackingId' in request.resource.data) || (request.resource.data.trackingId is string && request.resource.data.trackingId.size() <= 100)) && (!('trackingUrl' in request.resource.data) || (request.resource.data.trackingUrl is string && request.resource.data.trackingUrl.size() <= 400)) && (!('trackingNote' in request.resource.data) || (request.resource.data.trackingNote is string && request.resource.data.trackingNote.size() <= 500)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'courierName', 'trackingId', 'trackingUrl', 'trackingNote', 'updatedAt'])));
-      allow delete: if isValidId(suborderId) && isSuperAdmin();
-    }
-    match /failed_checkouts/{logId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(logId) && isSignedIn() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.reason is string && request.resource.data.reason.size() >= 2 && request.resource.data.reason.size() <= 450 && request.resource.data.amount is number && request.resource.data.amount >= 0;
-      allow update, delete: if false;
-    }
-    match /adminSettings/{settingId} {
-      allow get: if isValidId(settingId) && (settingId == 'checkout' || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create, update: if isValidId(settingId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data) && (!('taxRatePercent' in request.resource.data) || (request.resource.data.taxRatePercent is number && request.resource.data.taxRatePercent >= 0 && request.resource.data.taxRatePercent <= 28)) && (!('deliveryMethods' in request.resource.data) || (request.resource.data.deliveryMethods is list && request.resource.data.deliveryMethods.size() >= 1 && request.resource.data.deliveryMethods.size() <= 10));
-      allow delete: if isValidId(settingId) && isSuperAdmin();
-    }
-    match /payments/{paymentId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(paymentId) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.amount is number && request.resource.data.amount >= 0 && request.resource.data.amount <= 50000000 && request.resource.data.status in ['PAID', 'VERIFIED', 'FAILED', 'CANCELLED', 'COD'] && (request.resource.data.get('refundStatus', 'none') == 'none' || (request.resource.data.refundStatus == 'requested' && request.resource.data.status == 'PAID' && 'orderDocId' in request.resource.data && isValidId(request.resource.data.orderDocId) && exists(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)) && get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.userId == request.auth.uid && get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.paymentStatus == 'PAID' && get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.status in ['Cancelled', 'Return Requested', 'Return Approved'])) && (!('orderDocId' in request.resource.data) || request.resource.data.orderDocId == '' || (isValidId(request.resource.data.orderDocId) && (!exists(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)) || (get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.userId == request.auth.uid && (request.resource.data.status in ['FAILED', 'CANCELLED'] || request.resource.data.amount == get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.total_amount))))) && (!(request.resource.data.status in ['PAID', 'VERIFIED']) || ('razorpay_payment_id' in request.resource.data && request.resource.data.razorpay_payment_id is string && request.resource.data.razorpay_payment_id.matches('^pay_[a-zA-Z0-9]{10,64}$') && (request.resource.data.status != 'VERIFIED' || ('razorpay_order_id' in request.resource.data && request.resource.data.razorpay_order_id is string && request.resource.data.razorpay_order_id.matches('^order_[a-zA-Z0-9]{10,64}$') && 'razorpay_signature' in request.resource.data && request.resource.data.razorpay_signature is string && request.resource.data.razorpay_signature.matches('^[a-fA-F0-9]{64}$')))));
-      allow update: if isValidId(paymentId) && hasNoForbiddenSecrets(request.resource.data) && ((isVerifiedAdmin() && request.resource.data.userId == resource.data.userId && request.resource.data.amount == resource.data.amount && request.resource.data.get('razorpay_payment_id', '') == resource.data.get('razorpay_payment_id', '') && !(resource.data.status in ['FAILED', 'CANCELLED'] && request.resource.data.status in ['PAID', 'VERIFIED'])) || (isSignedIn() && isNotSuspendedUser() && resource.data.userId == request.auth.uid && resource.data.status in ['PAID', 'VERIFIED'] && resource.data.get('refundStatus', 'none') in ['none', 'rejected'] && request.resource.data.userId == resource.data.userId && request.resource.data.amount == resource.data.amount && request.resource.data.status == resource.data.status && request.resource.data.refundStatus == 'requested' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['refundStatus', 'refundRequestedAt', 'refundReason', 'updatedAt'])));
-      allow delete: if false;
-    }
-    match /returns/{returnId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid) || isOrderSeller(resource.data);
-      allow create: if isValidId(returnId) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.status == 'Pending';
-      allow update: if isValidId(returnId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isOrderSeller(resource.data) && resource.data.status in ['Pending', 'Requested'] && request.resource.data.status in ['Approved', 'Rejected'] && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])));
-      allow delete: if isValidId(returnId) && isVerifiedAdmin();
-    }
-    match /return_requests/{reqId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid) || isOrderSeller(resource.data) || (isApprovedRider() && (resource.data.get('pickupRiderId', '') == request.auth.uid || (resource.data.get('pickupRiderId', '') == '' && resource.data.status in ['Approved', 'Pickup Scheduled'])));
-      allow create: if isValidId(reqId) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.status in ['Requested', 'Pending'] && request.resource.data.orderId is number && request.resource.data.totalAmount is number && request.resource.data.totalAmount >= 0 && 'orderDocId' in request.resource.data && isValidId(request.resource.data.orderDocId) && exists(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)) && get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.userId == request.auth.uid && get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.status in ['Delivered', 'Return Requested'] && request.resource.data.totalAmount == get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.total_amount && !('pickupRiderId' in request.resource.data) && !('sellerDecision' in request.resource.data) && !('qcStatus' in request.resource.data) && !('refundedAt' in request.resource.data) && (!('evidenceImages' in request.resource.data) || (request.resource.data.evidenceImages is list && request.resource.data.evidenceImages.size() <= 4));
-      allow update: if isValidId(reqId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isOrderSeller(resource.data) && request.resource.data.userId == resource.data.userId && request.resource.data.orderId == resource.data.orderId && request.resource.data.totalAmount == resource.data.totalAmount && ((request.resource.data.status == resource.data.status && !(resource.data.status in ['Refunded', 'Replaced', 'Closed'])) || (resource.data.status in ['Pending', 'Requested'] && request.resource.data.status in ['Approved', 'Rejected', 'Under Review']) || (resource.data.status == 'Approved' && request.resource.data.status in ['Pickup Scheduled', 'Under Review']) || (resource.data.status == 'Returned to Hub' && request.resource.data.status in ['QC Passed', 'QC Failed'])) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'sellerDecision', 'sellerNote', 'sellerCounterEvidenceImages', 'sellerDecidedAt', 'sellerDecidedBy', 'rejectionReason', 'pickupTaskId', 'pickupScheduledAt', 'timeline', 'auditLog', 'updatedAt'])) || (isSignedIn() && isNotSuspendedUser() && resource.data.userId == request.auth.uid && resource.data.status == 'Rejected' && request.resource.data.userId == resource.data.userId && request.resource.data.totalAmount == resource.data.totalAmount && request.resource.data.disputeStatus == 'open' && request.resource.data.status == 'Under Review' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'disputeStatus', 'disputeReason', 'disputeRaisedAt', 'timeline', 'auditLog', 'updatedAt'])) || (isApprovedRider() && (resource.data.get('pickupRiderId', '') == '' || resource.data.get('pickupRiderId', '') == request.auth.uid) && (!('pickupRiderId' in request.resource.data) || request.resource.data.pickupRiderId == request.auth.uid) && request.resource.data.userId == resource.data.userId && request.resource.data.totalAmount == resource.data.totalAmount && ((resource.data.status == 'Approved' && request.resource.data.status == 'Pickup Scheduled') || (resource.data.status == 'Pickup Scheduled' && request.resource.data.status in ['Pickup Scheduled', 'Picked Up']) || (resource.data.status == 'Picked Up' && request.resource.data.status in ['Picked Up', 'Returned to Hub']) || (resource.data.status == 'Returned to Hub' && request.resource.data.status in ['Returned to Hub', 'QC Passed', 'QC Failed'])) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'pickupRiderId', 'pickupRiderName', 'pickupRiderPhone', 'pickedUpAt', 'pickupVerificationNote', 'pickupProofPhoto', 'hubHandoverAt', 'hubHandoverNote', 'qcStatus', 'qcVerifiedAt', 'timeline', 'auditLog', 'updatedAt'])));
-      allow delete: if isValidId(reqId) && isVerifiedAdmin();
-    }
-    match /reverse_pickups/{pickupId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid) || isOrderSeller(resource.data) || (isApprovedRider() && (resource.data.get('riderId', '') == request.auth.uid || (resource.data.get('riderId', '') == '' && resource.data.status == 'Scheduled')));
-      allow create: if isValidId(pickupId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isOrderSeller(request.resource.data) && request.resource.data.status == 'Scheduled' && (!('returnRequestId' in request.resource.data) || (isValidId(request.resource.data.returnRequestId) && exists(/databases/$(database)/documents/return_requests/$(request.resource.data.returnRequestId)) && isOrderSeller(get(/databases/$(database)/documents/return_requests/$(request.resource.data.returnRequestId)).data)))));
-      allow update: if isValidId(pickupId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isApprovedRider() && (resource.data.get('riderId', '') == '' || resource.data.get('riderId', '') == request.auth.uid) && (!('riderId' in request.resource.data) || request.resource.data.riderId == request.auth.uid) && ((resource.data.status == 'Scheduled' && request.resource.data.status in ['Scheduled', 'Picked Up']) || (resource.data.status == 'Picked Up' && request.resource.data.status in ['Picked Up', 'Returned to Seller/Hub'])) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'riderId', 'riderName', 'riderPhone', 'riderEmail', 'pickedUpAt', 'pickupVerificationNote', 'pickupProofPhoto', 'returnedToHubAt', 'hubHandoverNote', 'updatedAt'])));
-      allow delete: if isValidId(pickupId) && isVerifiedAdmin();
-    }
-    match /return_audit_logs/{logId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid) || (isApprovedSeller() && (resource.data.sellerId == request.auth.uid || isOrderSeller(resource.data))) || (isApprovedRider() && resource.data.riderId == request.auth.uid);
-      allow create: if isValidId(logId) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.returnRequestId is string && isValidId(request.resource.data.returnRequestId) && exists(/databases/$(database)/documents/return_requests/$(request.resource.data.returnRequestId)) && (isVerifiedAdmin() || (!request.resource.data.actor.lower().matches('.*(master admin|sabreensheikh545@gmail\\.com).*') && (get(/databases/$(database)/documents/return_requests/$(request.resource.data.returnRequestId)).data.userId == request.auth.uid || isOrderSeller(get(/databases/$(database)/documents/return_requests/$(request.resource.data.returnRequestId)).data) || isApprovedRider()))) && request.resource.data.actor is string && request.resource.data.actor.size() <= 200 && request.resource.data.action is string && request.resource.data.action.size() <= 120 && request.resource.data.oldStatus is string && request.resource.data.oldStatus.size() <= 60 && request.resource.data.newStatus is string && request.resource.data.newStatus.size() <= 60 && request.resource.data.timestamp is string && request.resource.data.timestamp.size() <= 64;
-      allow update, delete: if false;
-    }
-    match /refund_locks/{lockId} {
-      allow read: if isVerifiedAdmin();
-      allow create: if isValidId(lockId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.returnRequestId is string && request.resource.data.amount is number && request.resource.data.amount > 0;
-      allow update, delete: if false;
-    }
-    match /payment_audit_logs/{logId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(logId) && isSignedIn() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.amount is number && request.resource.data.amount >= 0;
-      allow update, delete: if false;
-    }
-    match /admin_logs/{logId} {
-      allow read: if isVerifiedAdmin();
-      allow create: if isValidId(logId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.adminEmail is string && request.resource.data.adminEmail.size() >= 3 && request.resource.data.adminEmail.size() <= 200 && request.resource.data.action is string && request.resource.data.action.size() >= 2 && request.resource.data.action.size() <= 80 && request.resource.data.summary is string && request.resource.data.summary.size() >= 2 && request.resource.data.summary.size() <= 500 && request.resource.data.timestamp is string && request.resource.data.timestamp.size() >= 10 && request.resource.data.timestamp.size() <= 64;
-      allow update, delete: if false;
-    }
-    match /sellers/{sellerId} {
-      allow get: if isValidId(sellerId) && (isOwner(sellerId) || isVerifiedAdmin() || (hasVerifiedEmail() && resource.data.get('email', '').lower() == request.auth.token.email.lower()));
-      allow list: if isVerifiedAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid) || (hasVerifiedEmail() && resource.data.email == request.auth.token.email.lower());
-      allow create: if isValidId(sellerId) && isOwner(sellerId) && isNotSuspendedUser() && isValidSellerApplication(request.resource.data, sellerId) && request.resource.data.status == 'pending' && (!('commissionPercent' in request.resource.data) || request.resource.data.commissionPercent == null) && !('commissionRate' in request.resource.data) && (!('totalPaidOut' in request.resource.data) || request.resource.data.totalPaidOut == 0) && (!('pendingPayoutAmount' in request.resource.data) || request.resource.data.pendingPayoutAmount == 0) && (!('payoutStatus' in request.resource.data) || request.resource.data.payoutStatus == 'none') && (!('payoutHistory' in request.resource.data) || (request.resource.data.payoutHistory is list && request.resource.data.payoutHistory.size() == 0)) && !('commissionUpdatedBy' in request.resource.data) && !('commissionUpdatedAt' in request.resource.data) && !('lastPayoutPaidAt' in request.resource.data) && !('payoutRequestedAt' in request.resource.data) && !('approvedAt' in request.resource.data) && !('suspendedAt' in request.resource.data) && !('reviewedBy' in request.resource.data) && !('reviewedAt' in request.resource.data) && !('statusUpdatedBy' in request.resource.data) && !('statusUpdatedAt' in request.resource.data);
-      allow update: if isValidId(sellerId) && hasNoForbiddenSecrets(request.resource.data) && (isMasterAdmin() || (isVerifiedAdmin() && request.resource.data.status in ['pending', 'approved', 'rejected', 'suspended'] && request.resource.data.get('commissionPercent', null) == resource.data.get('commissionPercent', null) && request.resource.data.get('commissionRate', null) == resource.data.get('commissionRate', null) && request.resource.data.get('commissionUpdatedBy', '') == resource.data.get('commissionUpdatedBy', '') && request.resource.data.get('commissionUpdatedAt', '') == resource.data.get('commissionUpdatedAt', '') && request.resource.data.get('payoutStatus', 'none') == resource.data.get('payoutStatus', 'none') && request.resource.data.get('pendingPayoutAmount', 0) == resource.data.get('pendingPayoutAmount', 0) && request.resource.data.get('totalPaidOut', 0) == resource.data.get('totalPaidOut', 0) && request.resource.data.get('lastPayoutPaidAt', '') == resource.data.get('lastPayoutPaidAt', '') && request.resource.data.get('payoutRequestedAt', '') == resource.data.get('payoutRequestedAt', '') && request.resource.data.get('payoutHistory', []) == resource.data.get('payoutHistory', [])) || (isOwner(sellerId) && isNotSuspendedUser() && isValidSellerApplication(request.resource.data, sellerId) && (resource.data.get('applicationId', '') == '' || request.resource.data.get('applicationId', '') == resource.data.get('applicationId', '')) && request.resource.data.get('commissionPercent', null) == resource.data.get('commissionPercent', null) && request.resource.data.get('commissionRate', null) == resource.data.get('commissionRate', null) && request.resource.data.get('commissionUpdatedBy', '') == resource.data.get('commissionUpdatedBy', '') && request.resource.data.get('commissionUpdatedAt', '') == resource.data.get('commissionUpdatedAt', '') && request.resource.data.get('payoutStatus', 'none') == resource.data.get('payoutStatus', 'none') && request.resource.data.get('pendingPayoutAmount', 0) == resource.data.get('pendingPayoutAmount', 0) && request.resource.data.get('totalPaidOut', 0) == resource.data.get('totalPaidOut', 0) && request.resource.data.get('lastPayoutPaidAt', '') == resource.data.get('lastPayoutPaidAt', '') && request.resource.data.get('payoutRequestedAt', '') == resource.data.get('payoutRequestedAt', '') && request.resource.data.get('payoutHistory', []) == resource.data.get('payoutHistory', []) && request.resource.data.get('approvedAt', '') == resource.data.get('approvedAt', '') && request.resource.data.get('suspendedAt', '') == resource.data.get('suspendedAt', '') && request.resource.data.get('reviewedBy', '') == resource.data.get('reviewedBy', '') && request.resource.data.get('reviewedAt', '') == resource.data.get('reviewedAt', '') && request.resource.data.get('statusUpdatedBy', '') == resource.data.get('statusUpdatedBy', '') && request.resource.data.get('statusUpdatedAt', '') == resource.data.get('statusUpdatedAt', '') && ((request.resource.data.status == resource.data.status && request.resource.data.get('rejectionReason', '') == resource.data.get('rejectionReason', '')) || (resource.data.status == 'rejected' && request.resource.data.status == 'pending'))) || (isOwner(sellerId) && isNotSuspendedUser() && resource.data.status == 'approved' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['payoutAccount', 'updatedAt']) && request.resource.data.payoutAccount is string && request.resource.data.payoutAccount.size() <= 160));
-      allow delete: if isValidId(sellerId) && isMasterAdmin();
-    }
-    match /seller_phone_index/{phoneKey} {
-      allow get: if isSignedIn() && isValidPhone(phoneKey);
-      allow list: if isVerifiedAdmin();
-      allow create: if isSignedIn() && isNotSuspendedUser() && isValidPhone(phoneKey) && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.ownerUid == request.auth.uid && request.resource.data.keys().hasOnly(['ownerUid', 'updatedAt']);
-      allow update: if hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isSignedIn() && isNotSuspendedUser() && isValidPhone(phoneKey) && resource.data.ownerUid == request.auth.uid && request.resource.data.ownerUid == request.auth.uid && request.resource.data.keys().hasOnly(['ownerUid', 'updatedAt'])));
-      allow delete: if isMasterAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
-    }
-    match /public_sellers/{sellerId} {
-      allow read: if true;
-      allow create: if isValidId(sellerId) && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.keys().hasOnly(['id', 'uid', 'storeName', 'city', 'shopLogo', 'productCategories', 'status', 'updatedAt']) && (!('storeName' in request.resource.data) || (request.resource.data.storeName is string && request.resource.data.storeName.size() <= 120)) && (!('city' in request.resource.data) || (request.resource.data.city is string && request.resource.data.city.size() <= 80)) && (!('shopLogo' in request.resource.data) || (request.resource.data.shopLogo is string && request.resource.data.shopLogo.size() <= 500000)) && (!('productCategories' in request.resource.data) || (request.resource.data.productCategories is list && request.resource.data.productCategories.size() <= 15)) && (isVerifiedAdmin() || (isOwner(sellerId) && isNotSuspendedUser() && (!('uid' in request.resource.data) || request.resource.data.uid == sellerId) && request.resource.data.status == 'pending'));
-      allow update: if isValidId(sellerId) && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.keys().hasOnly(['id', 'uid', 'storeName', 'city', 'shopLogo', 'productCategories', 'status', 'updatedAt']) && (!('storeName' in request.resource.data) || (request.resource.data.storeName is string && request.resource.data.storeName.size() <= 120)) && (!('city' in request.resource.data) || (request.resource.data.city is string && request.resource.data.city.size() <= 80)) && (!('shopLogo' in request.resource.data) || (request.resource.data.shopLogo is string && request.resource.data.shopLogo.size() <= 500000)) && (!('productCategories' in request.resource.data) || (request.resource.data.productCategories is list && request.resource.data.productCategories.size() <= 15)) && (isVerifiedAdmin() || (isOwner(sellerId) && isNotSuspendedUser() && (!('uid' in request.resource.data) || request.resource.data.uid == sellerId) && (request.resource.data.status == resource.data.status || (resource.data.status == 'rejected' && request.resource.data.status == 'pending'))));
-      allow delete: if isValidId(sellerId) && isMasterAdmin();
-    }
-    match /payout_requests/{reqId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.sellerId == request.auth.uid);
-      allow create: if isValidId(reqId) && hasNoForbiddenSecrets(request.resource.data) && ((isSuperAdmin() && request.resource.data.sellerId is string && request.resource.data.amount is number && request.resource.data.amount > 0 && request.resource.data.amount <= 10000000 && request.resource.data.status in ['pending', 'paid', 'rejected']) || (isApprovedSeller() && isNotSuspendedUser() && request.resource.data.keys().hasOnly(['id', 'sellerId', 'sellerEmail', 'storeName', 'ownerName', 'phone', 'payoutAccount', 'amount', 'status', 'requestedAt', 'created_at', 'updatedAt']) && request.resource.data.sellerId == request.auth.uid && request.resource.data.status == 'pending' && request.resource.data.payoutAccount is string && request.resource.data.payoutAccount.size() >= 3 && request.resource.data.payoutAccount.size() <= 160 && request.resource.data.amount is number && request.resource.data.amount > 0 && request.resource.data.amount <= 10000000));
-      allow update: if isValidId(reqId) && isSuperAdmin() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.sellerId == resource.data.sellerId && request.resource.data.status in ['pending', 'paid', 'rejected'];
-      allow delete: if isValidId(reqId) && isSuperAdmin();
-    }
-    match /coupons/{couponId} {
-      allow read: if true;
-      allow create, update: if isValidId(couponId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.code is string && request.resource.data.code.size() >= 3 && request.resource.data.code.size() <= 32 && request.resource.data.discountValue is number && request.resource.data.discountValue > 0 && request.resource.data.minOrderValue is number && request.resource.data.minOrderValue >= 0;
-      allow delete: if isValidId(couponId) && isVerifiedAdmin();
-    }
-    match /promo_codes/{promoId} {
-      allow read: if true;
-      allow create, update: if isValidId(promoId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.code is string && request.resource.data.code.size() >= 3 && request.resource.data.code.size() <= 32 && request.resource.data.discountValue is number && request.resource.data.discountValue > 0 && request.resource.data.minOrderValue is number && request.resource.data.minOrderValue >= 0;
-      allow delete: if isValidId(promoId) && isVerifiedAdmin();
-    }
-    match /couponAuditLogs/{logId} {
-      allow read: if isVerifiedAdmin();
-      allow create: if isValidId(logId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.couponCode is string && request.resource.data.couponCode.size() >= 1 && request.resource.data.couponCode.size() <= 32 && request.resource.data.eventType is string && request.resource.data.eventType.size() <= 80 && request.resource.data.summary is string && request.resource.data.summary.size() <= 500;
-      allow update, delete: if false;
-    }
-    match /settings/{settingId} {
-      allow get: if isValidId(settingId) && (settingId in ['store', 'delivery', 'banner', 'warehouses', 'security'] || isVerifiedAdmin());
-      allow list: if isVerifiedAdmin();
-      allow create, update: if isValidId(settingId) && hasNoForbiddenSecrets(request.resource.data) && (!('blockedPincodes' in request.resource.data) || (request.resource.data.blockedPincodes is list && request.resource.data.blockedPincodes.size() <= 500)) && ((isSuperAdmin() && (!('defaultSellerCommissionPercent' in request.resource.data) || (request.resource.data.defaultSellerCommissionPercent is number && request.resource.data.defaultSellerCommissionPercent >= 0 && request.resource.data.defaultSellerCommissionPercent <= 50)) && (!('categoryCommissions' in request.resource.data) || (request.resource.data.categoryCommissions is map && request.resource.data.categoryCommissions.size() <= 200))) || (isVerifiedAdmin() && settingId != 'logistics' && (settingId != 'store' || (resource != null && request.resource.data.get('defaultSellerCommissionPercent', 0) == resource.data.get('defaultSellerCommissionPercent', 0) && request.resource.data.get('categoryCommissions', {}) == resource.data.get('categoryCommissions', {}) && request.resource.data.get('commissionUpdatedBy', '') == resource.data.get('commissionUpdatedBy', '')))));
-      allow delete: if isValidId(settingId) && isSuperAdmin();
-    }
-    match /support_tickets/{ticketId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(ticketId) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.status == 'Open' && request.resource.data.ticketNumber is string && request.resource.data.ticketNumber.matches('^SB-TKT-[A-Z0-9]{6}$') && request.resource.data.subject is string && request.resource.data.subject.size() >= 4 && request.resource.data.subject.size() <= 160 && request.resource.data.message is string && request.resource.data.message.size() >= 10 && request.resource.data.message.size() <= 1500 && (!('adminReply' in request.resource.data) || request.resource.data.adminReply == '') && !('repliedBy' in request.resource.data) && !('repliedAt' in request.resource.data) && !('resolvedAt' in request.resource.data);
-      allow update: if isValidId(ticketId) && hasNoForbiddenSecrets(request.resource.data) && ((isVerifiedAdmin() && request.resource.data.status in ['Open', 'In Progress', 'Resolved']) || (isSignedIn() && isNotSuspendedUser() && resource.data.userId == request.auth.uid && resource.data.status == 'Open' && request.resource.data.userId == resource.data.userId && request.resource.data.status == resource.data.status && request.resource.data.ticketNumber == resource.data.ticketNumber && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['message', 'updatedAt']) && request.resource.data.message is string && request.resource.data.message.size() >= 10 && request.resource.data.message.size() <= 1500));
-      allow delete: if isValidId(ticketId) && isMasterAdmin();
-    }
-    match /reviews/{reviewId} {
-      allow read: if true;
-      allow create: if isValidId(reviewId) && isSignedIn() && isNotSuspendedUser() && isValidReviewData(request.resource.data) && (!('orderDocId' in request.resource.data) || request.resource.data.orderDocId == '' || (isValidId(request.resource.data.orderDocId) && exists(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)) && get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.userId == request.auth.uid && get(/databases/$(database)/documents/orders/$(request.resource.data.orderDocId)).data.status == 'Delivered'));
-      allow update: if isValidId(reviewId) && isSignedIn() && isNotSuspendedUser() && resource.data.userId == request.auth.uid && request.resource.data.userId == resource.data.userId && request.resource.data.get('productId', 0) == resource.data.get('productId', 0) && request.resource.data.get('orderId', 0) == resource.data.get('orderId', 0) && request.resource.data.get('orderDocId', '') == resource.data.get('orderDocId', '') && isValidReviewData(request.resource.data);
-      allow delete: if isValidId(reviewId) && (isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
-    }
-    match /product_questions/{questionId} {
-      allow read: if true;
-      allow create: if isValidId(questionId) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.question is string && request.resource.data.question.size() >= 4 && request.resource.data.question.size() <= 1000 && !('answer' in request.resource.data) && !('answeredBy' in request.resource.data) && !('answeredRole' in request.resource.data);
-      allow update: if isValidId(questionId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isApprovedSeller() && 'productDocId' in resource.data && isValidId(resource.data.productDocId) && exists(/databases/$(database)/documents/products/$(resource.data.productDocId)) && get(/databases/$(database)/documents/products/$(resource.data.productDocId)).data.sellerId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer', 'answeredBy', 'answeredRole', 'answeredAt', 'updatedAt']) && request.resource.data.answeredRole == 'Seller' && request.resource.data.answer is string && request.resource.data.answer.size() >= 3 && request.resource.data.answer.size() <= 1500));
-      allow delete: if isValidId(questionId) && isVerifiedAdmin();
-    }
-    match /deliveryBoys/{riderId} {
-      allow get: if isValidId(riderId) && (isVerifiedAdmin() || isOwner(riderId) || (isSignedIn() && resource.data.get('uid', '') == request.auth.uid) || (hasVerifiedEmail() && resource.data.get('email', '').lower() == request.auth.token.email.lower()));
-      allow list: if isVerifiedAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid) || (hasVerifiedEmail() && resource.data.email == request.auth.token.email.lower());
-      allow create: if isValidId(riderId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isOwner(riderId) && isNotSuspendedUser() && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) && (!('codCashInHand' in request.resource.data) || request.resource.data.codCashInHand == 0) && (!('totalCodSettled' in request.resource.data) || request.resource.data.totalCodSettled == 0) && (!('cashSettlementHistory' in request.resource.data) || (request.resource.data.cashSettlementHistory is list && request.resource.data.cashSettlementHistory.size() == 0)) && !('perOrderPayout' in request.resource.data) && !('kycReviewedAt' in request.resource.data) && !('kycReviewedBy' in request.resource.data) && ((request.resource.data.kycStatus == 'pending_kyc' && request.resource.data.get('status', 'inactive') == 'inactive') || isAssignedDeliveryUser())));
-      allow update: if isValidId(riderId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || ((isOwner(riderId) || (isSignedIn() && resource.data.get('uid', '') == request.auth.uid) || (hasVerifiedEmail() && resource.data.get('email', '').lower() == request.auth.token.email.lower())) && isNotSuspendedUser() && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) && (resource.data.get('uid', '') == '' || request.resource.data.get('uid', '') == resource.data.get('uid', '')) && (request.resource.data.get('email', '').lower() == resource.data.get('email', '').lower() || (resource.data.get('email', '') == '' && hasVerifiedEmail() && request.resource.data.email is string && request.resource.data.email.lower() == request.auth.token.email.lower())) && request.resource.data.get('kycStatus', 'pending_kyc') == resource.data.get('kycStatus', 'pending_kyc') && request.resource.data.get('status', 'inactive') == resource.data.get('status', 'inactive') && request.resource.data.get('perOrderPayout', 0) == resource.data.get('perOrderPayout', 0) && request.resource.data.get('totalCodSettled', 0) == resource.data.get('totalCodSettled', 0) && request.resource.data.get('cashSettlementHistory', []) == resource.data.get('cashSettlementHistory', []) && request.resource.data.get('codCashInHand', 0) is number && request.resource.data.get('codCashInHand', 0) >= resource.data.get('codCashInHand', 0) && request.resource.data.get('codCashInHand', 0) <= resource.data.get('codCashInHand', 0) + 500000 && (!('isOnline' in request.resource.data) || request.resource.data.isOnline is bool) && (!('dutyStatus' in request.resource.data) || request.resource.data.dutyStatus in ['online', 'offline', 'busy', 'on_delivery']) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isOnline', 'dutyStatus', 'dutyUpdatedAt', 'codCashInHand', 'uid', 'email', 'updatedAt'])));
-      allow delete: if isValidId(riderId) && isVerifiedAdmin();
-    }
-    match /riders/{riderId} {
-      allow get: if isValidId(riderId) && (isVerifiedAdmin() || isOwner(riderId) || (isSignedIn() && resource.data.get('uid', '') == request.auth.uid) || (hasVerifiedEmail() && resource.data.get('email', '').lower() == request.auth.token.email.lower()));
-      allow list: if isVerifiedAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid) || (hasVerifiedEmail() && resource.data.email == request.auth.token.email.lower());
-      allow create: if isValidId(riderId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isOwner(riderId) && isNotSuspendedUser() && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) && (!('codCashInHand' in request.resource.data) || request.resource.data.codCashInHand == 0) && (!('totalCodSettled' in request.resource.data) || request.resource.data.totalCodSettled == 0) && (!('cashSettlementHistory' in request.resource.data) || (request.resource.data.cashSettlementHistory is list && request.resource.data.cashSettlementHistory.size() == 0)) && !('perOrderPayout' in request.resource.data) && !('kycReviewedAt' in request.resource.data) && !('kycReviewedBy' in request.resource.data) && ((request.resource.data.kycStatus == 'pending_kyc' && request.resource.data.get('status', 'inactive') == 'inactive') || isAssignedDeliveryUser() || (exists(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)) && get(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)).data.kycStatus == 'approved' && get(/databases/$(database)/documents/deliveryBoys/$(request.auth.uid)).data.status == 'active'))));
-      allow update: if isValidId(riderId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || ((isOwner(riderId) || (isSignedIn() && resource.data.get('uid', '') == request.auth.uid) || (hasVerifiedEmail() && resource.data.get('email', '').lower() == request.auth.token.email.lower())) && isNotSuspendedUser() && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) && (resource.data.get('uid', '') == '' || request.resource.data.get('uid', '') == resource.data.get('uid', '')) && (request.resource.data.get('email', '').lower() == resource.data.get('email', '').lower() || (resource.data.get('email', '') == '' && hasVerifiedEmail() && request.resource.data.email is string && request.resource.data.email.lower() == request.auth.token.email.lower())) && request.resource.data.get('kycStatus', 'pending_kyc') == resource.data.get('kycStatus', 'pending_kyc') && request.resource.data.get('status', 'inactive') == resource.data.get('status', 'inactive') && request.resource.data.get('perOrderPayout', 0) == resource.data.get('perOrderPayout', 0) && request.resource.data.get('totalCodSettled', 0) == resource.data.get('totalCodSettled', 0) && request.resource.data.get('cashSettlementHistory', []) == resource.data.get('cashSettlementHistory', []) && request.resource.data.get('codCashInHand', 0) is number && request.resource.data.get('codCashInHand', 0) >= resource.data.get('codCashInHand', 0) && request.resource.data.get('codCashInHand', 0) <= resource.data.get('codCashInHand', 0) + 500000 && (!('isOnline' in request.resource.data) || request.resource.data.isOnline is bool) && (!('dutyStatus' in request.resource.data) || request.resource.data.dutyStatus in ['online', 'offline', 'busy', 'on_delivery']) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isOnline', 'dutyStatus', 'dutyUpdatedAt', 'codCashInHand', 'uid', 'email', 'updatedAt'])));
-      allow delete: if isValidId(riderId) && isVerifiedAdmin();
-    }
-    match /delivery_boys/{riderId} {
-      allow get: if isValidId(riderId) && (isVerifiedAdmin() || isOwner(riderId));
-      allow list: if isVerifiedAdmin();
-      allow create, update: if isValidId(riderId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data);
-      allow delete: if isValidId(riderId) && isVerifiedAdmin();
-    }
-    match /notifications/{notifId} {
-      allow read: if isVerifiedAdmin() || resource.data.userId in ['broadcast', 'broadcast_customers'] || (resource.data.userId == 'broadcast_sellers' && isApprovedSeller()) || (resource.data.userId == 'broadcast_riders' && isApprovedRider()) || (isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.get('recipientId', '') == request.auth.uid));
-      allow create: if isValidId(notifId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isSignedIn() && isNotSuspendedUser() && request.resource.data.title is string && request.resource.data.title.size() <= 200 && request.resource.data.body is string && request.resource.data.body.size() <= 1000 && !(request.resource.data.userId in ['broadcast', 'broadcast_customers', 'broadcast_sellers', 'broadcast_riders']) && (request.resource.data.userId == request.auth.uid || request.resource.data.userId in ['admin_alerts', 'admin_inbox'] || request.resource.data.type in ['low_stock', 'order_cancelled', 'ready_for_pickup', 'promo', 'seller_order', 'seller_return'] || isApprovedRider() || isApprovedSeller())));
-      allow update: if isValidId(notifId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isSignedIn() && (((resource.data.userId == request.auth.uid || resource.data.get('recipientId', '') == request.auth.uid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'isRead', 'readAt'])) || ((resource.data.userId in ['broadcast', 'broadcast_customers'] || (resource.data.userId == 'broadcast_sellers' && isApprovedSeller()) || (resource.data.userId == 'broadcast_riders' && isApprovedRider())) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readCount', 'readBy', 'updatedAt']) && (!('readCount' in request.resource.data) || (request.resource.data.readCount is number && request.resource.data.readCount >= resource.data.get('readCount', 0) && request.resource.data.readCount <= resource.data.get('readCount', 0) + 1))))));
-      allow delete: if isValidId(notifId) && (isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
-    }
-    match /support_chats/{chatUserId} {
-      allow get: if isValidId(chatUserId) && (isVerifiedAdmin() || isOwner(chatUserId));
-      allow list: if isVerifiedAdmin();
-      allow create: if isValidId(chatUserId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isOwner(chatUserId) && isNotSuspendedUser() && request.resource.data.userId == chatUserId && request.resource.data.get('lastSenderRole', 'customer') == 'customer' && request.resource.data.lastMessage is string && request.resource.data.lastMessage.size() <= 1000 && request.resource.data.messages is list && request.resource.data.messages.size() <= 80));
-      allow update: if isValidId(chatUserId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isOwner(chatUserId) && isNotSuspendedUser() && ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(['unreadByCustomer', 'updatedAt']) && request.resource.data.unreadByCustomer == 0) || (request.resource.data.userId == chatUserId && request.resource.data.get('lastSenderRole', 'customer') == 'customer' && request.resource.data.lastMessage is string && request.resource.data.lastMessage.size() <= 1000 && request.resource.data.messages is list && request.resource.data.messages.size() <= 80))));
-      allow delete: if isValidId(chatUserId) && isVerifiedAdmin();
-    }
-    match /wallet_transactions/{txId} {
-      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(txId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isApprovedRider() && isNotSuspendedUser() && request.resource.data.keys().hasOnly(['id', 'userId', 'type', 'coins', 'orderId', 'description', 'created_at', 'createdAt']) && request.resource.data.userId != request.auth.uid && request.resource.data.type in ['order_reward', 'referral_bonus'] && request.resource.data.coins is number && request.resource.data.coins > 0 && request.resource.data.coins <= 5000 && (!('description' in request.resource.data) || (request.resource.data.description is string && request.resource.data.description.size() <= 300))) || (isSignedIn() && isNotSuspendedUser() && request.resource.data.keys().hasOnly(['id', 'userId', 'type', 'coins', 'orderId', 'description', 'created_at', 'createdAt']) && request.resource.data.userId == request.auth.uid && request.resource.data.type == 'checkout_redemption' && request.resource.data.coins is number && request.resource.data.coins < 0 && request.resource.data.coins >= -50000 && (!('description' in request.resource.data) || (request.resource.data.description is string && request.resource.data.description.size() <= 300))));
-      allow update: if isValidId(txId) && isVerifiedAdmin() && hasNoForbiddenSecrets(request.resource.data);
-      allow delete: if isValidId(txId) && isVerifiedAdmin();
-    }
-    match /referral_codes/{code} {
-      allow get: if isValidId(code) && isSignedIn();
-      allow list: if isVerifiedAdmin();
-      allow create: if isValidId(code) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.keys().hasOnly(['code', 'userId', 'ownerName', 'createdAt', 'updatedAt']);
-      allow update: if isValidId(code) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isSignedIn() && isNotSuspendedUser() && resource.data.userId == request.auth.uid && request.resource.data.userId == request.auth.uid && request.resource.data.keys().hasOnly(['code', 'userId', 'ownerName', 'createdAt', 'updatedAt'])));
-      allow delete: if isValidId(code) && isVerifiedAdmin();
-    }
-    match /price_alerts/{alertId} {
-      allow get: if isValidId(alertId) && (isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid) || (isApprovedSeller() && 'productDocId' in resource.data && isValidId(resource.data.productDocId) && exists(/databases/$(database)/documents/products/$(resource.data.productDocId)) && get(/databases/$(database)/documents/products/$(resource.data.productDocId)).data.sellerId == request.auth.uid));
-      allow list: if isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid) || (isApprovedSeller() && resource.data.sellerId == request.auth.uid);
-      allow create: if isValidId(alertId) && isSignedIn() && isNotSuspendedUser() && hasNoForbiddenSecrets(request.resource.data) && request.resource.data.userId == request.auth.uid && request.resource.data.productId is number && request.resource.data.productId > 0 && request.resource.data.subscribedPrice is number && request.resource.data.subscribedPrice > 0 && request.resource.data.subscribedPrice <= 10000000 && (!('productDocId' in request.resource.data) || isValidId(request.resource.data.productDocId)) && (!('sellerId' in request.resource.data) || request.resource.data.sellerId == '' || !('productDocId' in request.resource.data) || !exists(/databases/$(database)/documents/products/$(request.resource.data.productDocId)) || request.resource.data.sellerId == get(/databases/$(database)/documents/products/$(request.resource.data.productDocId)).data.get('sellerId', ''));
-      allow update: if isValidId(alertId) && hasNoForbiddenSecrets(request.resource.data) && (isVerifiedAdmin() || (isApprovedSeller() && 'productDocId' in resource.data && isValidId(resource.data.productDocId) && exists(/databases/$(database)/documents/products/$(resource.data.productDocId)) && get(/databases/$(database)/documents/products/$(resource.data.productDocId)).data.sellerId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastNotifiedPrice', 'updatedAt']) && request.resource.data.lastNotifiedPrice is number && request.resource.data.lastNotifiedPrice > 0) || (isSignedIn() && isNotSuspendedUser() && resource.data.userId == request.auth.uid && request.resource.data.userId == resource.data.userId && request.resource.data.productId == resource.data.productId && request.resource.data.subscribedPrice is number && request.resource.data.subscribedPrice > 0 && request.resource.data.subscribedPrice <= 10000000));
-      allow delete: if isValidId(alertId) && (isVerifiedAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
-    }
-  }
+match /databases/{database}/documents {
+match /{document=**} {allow read,write:if false;}
+function au(){return request.auth!=null;}
+function me(){return request.auth.uid;}
+function ow(i){return au()&&me()==i;}
+function vm(){return au()&&request.auth.token.email!=null&&request.auth.token.email_verified==true;}
+function ml(){return request.auth.token.email.lower();}
+function vi(i){return i is string&&i.size()>=1&&i.size()<=128&&i.matches('^[a-zA-Z0-9_.\\-]+$');}
+function d(){return request.resource.data;}
+function r(){return resource.data;}
+function dg(k,v){return d().get(k,v);}
+function rg(k,v){return r().get(k,v);}
+function dha(k){return d().keys().hasAny(k);}
+function dMe(){return d().userId==me();}
+function rSel(){return r().sellerId==me();}
+function ex(c,i){return exists(/databases/$(database)/documents/$(c)/$(i));}
+function g(c,i){return get(/databases/$(database)/documents/$(c)/$(i)).data;}
+function em(c){return ex(c,me());}
+function gm(c){return g(c,me());}
+function ak(){return d().diff(r()).affectedKeys();}
+function lk(k){return !ak().hasAny(k);}
+function ol(k){return ak().hasOnly(k);}
+function mm(){return 'sabreensheikh545@gmail.com';}
+function pa(){return 'email_'+ml().replace('[^a-z0-9]','_');}
+function M(){return vm()&&ml()==mm();}
+function S(){return M()||(au()&&em('admins')&&gm('admins').active==true&&gm('admins').get('role','admin')=='super_admin');}
+function A(){return M()||(au()&&((em('admins')&&gm('admins').active==true)||(vm()&&ex('admins',pa())&&g('admins',pa()).active==true)));}
+function ok(){return !em('users')||!(gm('users').get('status','active') in ['blocked','suspended']);}
+function sel(){return au()&&ok()&&em('sellers')&&gm('sellers').status=='approved';}
+function rid(){return au()&&ok()&&((em('riders')&&gm('riders').kycStatus=='approved'&&gm('riders').status=='active')||(em('deliveryBoys')&&gm('deliveryBoys').kycStatus=='approved'&&gm('deliveryBoys').status=='active'));}
+function delR(){return au()&&em('users')&&gm('users').get('role','') in ['delivery','rider']&&ok();}
+function ns(x){return !x.keys().hasAny(['password','passwordHash','pin','secret','secretKey','apiSecret','apiKey','privateKey','razorpaySecret','webhookSecret','authToken','accessToken','refreshToken','jwt','otp','rawOtp','twoFactorSecret','cvv','cardNumber','upiPin','bankAccount','accountNumber']);}
+function w(i){return vi(i)&&au()&&ok()&&ns(d());}
+function u2(i){return vi(i)&&ns(d());}
+function oa(i){return vi(i)&&(ow(i)||A());}
+function oo(i){return ow(i)&&ok();}
+function uo(x){return au()&&x.userId==me();}
+function uoo(){return uo(r())&&ok();}
+function ao(){return A()||uo(r());}
+function oR(x){return rid()&&(x.get('deliveryBoyId','')==me()||(vm()&&x.get('deliveryBoyEmail','')==ml()));}
+function oS(x){return sel()&&(('sellerIds' in x&&x.sellerIds is list&&x.sellerIds.hasAny([me()]))||('sellerEmails' in x&&x.sellerEmails is list&&vm()&&x.sellerEmails.hasAny([ml()])));}
+function oP(i){return sel()&&vi(i)&&ex('products',i)&&g('products',i).sellerId==me();}
+function rOwn(i){return ow(i)||(au()&&rg('uid','')==me())||(vm()&&rg('email','').lower()==ml());}
+function rc(f){return rid()&&(rg(f,'')==''||rg(f,'')==me())&&(!(f in d())||d()[f]==me());}
+function vp(p){return p is string&&p.matches('^(\\+?91)?[6-9][0-9]{9}$');}
+function pOk(v){return v is string&&v.matches('^pay_[a-zA-Z0-9]{10,64}$');}
+function vP(x){return ns(x)&&x.name is string&&x.name.size()>=1&&x.price is number&&x.price>0&&x.stock is number&&x.stock>=0;}
+function dk(){return ['deliveredAt','deliveryOtpVerified','deliveryBoyId','deliveryBoyEmail','codCashCollected','riderPayoutAmount'];}
+function sf(){return ['commissionPercent','commissionRate','payoutStatus','pendingPayoutAmount','totalPaidOut','lastPayoutPaidAt','payoutHistory'];}
+function ps(){return ['id','uid','storeName','city','shopLogo','productCategories','status','updatedAt'];}
+function rk(){return ['code','userId','ownerName','createdAt','updatedAt'];}
+function pC(c){return c in ['carts','user_carts','wishlists','user_addresses','search_history'];}
+function cC(c){return c in ['categories','brands','coupons','promo_codes'];}
+function rC(c){return c in ['deliveryBoys','riders'];}
+function sC(c){return c in ['wishlist','addresses','fcmTokens'];}
+function bc(v){return v in ['broadcast','broadcast_customers','broadcast_sellers','broadcast_riders'];}
+function kf(){return lk(['userId','items','subtotal','total','total_amount','amount','deliveryFee','platformFee','taxAmount','couponCode','couponDiscount','smartCoinsDiscount','smartCoinsUsed','paymentMethod','razorpayPaymentId','razorpay_payment_id','razorpayOrderId','razorpay_order_id','razorpaySignature','sellerIds','sellerEmails','suborderIds']);}
+function kp(){return lk(['paymentStatus','paymentVerified'])||((oR(r())||S())&&rg('paymentStatus','')=='COD'&&dg('paymentStatus','')=='PAID'&&lk(['paymentVerified'])&&dg('codCollectionMode','')=='UPI'&&dg('deliveryOtpVerified',false)==true&&dg('status','')=='Delivered')||(A()&&dg('paymentStatus','')=='REFUNDED'&&rg('paymentStatus','') in ['PAID','COD']&&lk(['paymentVerified']));}
+function ss(a,b){return (b==a&&!(a in ['Out for Delivery','Delivered','Cancelled','Refunded','Return Approved']))||(a in ['Pending','Placed']&&b in ['Confirmed','Processing','Cancelled'])||(a in ['Confirmed','Processing']&&b in ['Processing','Packed','Shipped','Cancelled'])||(a=='Packed'&&b in ['Shipped','Dispatched'])||(a=='Return Requested'&&b=='Return Approved');}
+match /admins/{id} {
+allow get:if oa(id);
+allow list:if A()||(vm()&&r().email==ml());
+allow create:if u2(id)&&S()&&d().email is string&&d().active is bool;
+allow update:if u2(id)&&S()&&(M()||rg('email','').lower()!=mm())&&d().email is string&&d().active is bool;
+allow delete:if vi(id)&&(M()||(S()&&rg('email','').lower()!=mm()));
+}
+match /users/{u} {
+allow get:if oa(u);
+allow list:if A();
+allow create:if u2(u)&&(A()||(ow(u)&&dg('role','customer')=='customer'&&dg('isSeller',false)==false&&dg('status','active')=='active'&&dg('smartCoinsBalance',0)==0&&dg('referralCount',0)==0&&dg('referralCoinsEarned',0)==0));
+allow update:if u2(u)&&(A()||(oo(u)&&lk(['status','suspensionReason','suspendedAt','suspendedBy','referralCount','referralCoinsEarned'])&&(lk(['role','isSeller'])||(ex('sellers',u)&&g('sellers',u).status in ['pending','approved']&&dg('role','customer') in ['customer','seller']))&&(!('deletionStatus' in d())||d().deletionStatus in ['none','requested'])&&dg('smartCoinsBalance',0)>=0&&dg('smartCoinsBalance',0)<=rg('smartCoinsBalance',0))||(rid()&&me()!=u&&ol(['smartCoinsBalance','referralRewardCredited','referralRewardOrderId','referralRewardedAt','referralCount','referralCoinsEarned','updatedAt'])&&dg('smartCoinsBalance',0)<=rg('smartCoinsBalance',0)+5000));
+allow delete:if vi(u)&&A();
+match /{sub}/{i} {
+allow read:if sC(sub)&&oa(u);
+allow create,update:if sC(sub)&&oa(u)&&u2(i);
+allow delete:if sC(sub)&&oa(u)&&vi(i);
+}
+match /two_factor_challenges/{c} {
+allow get,delete:if vi(u)&&vi(c)&&ow(u);
+allow list:if false;
+allow create:if u2(c)&&ow(u)&&d().uid==me()&&d().codeHash.size()==64&&d().attempts==0&&d().verified==false;
+allow update:if u2(c)&&ow(u)&&r().uid==me()&&r().verified==false&&r().attempts<r().maxAttempts&&ol(['attempts','verified','verifiedAt','updatedAt']);
+}
+}
+match /{col}/{u} {
+allow get,delete:if pC(col)&&oa(u);
+allow list:if pC(col)&&A();
+allow create,update:if pC(col)&&oa(u)&&ns(d());
+}
+match /account_deletion_requests/{u} {
+allow get:if oa(u);
+allow list:if A();
+allow create:if u2(u)&&ow(u)&&dMe()&&d().status=='requested'&&(!('email' in d())||d().email.lower()!=mm());
+allow update:if u2(u)&&(A()||(ow(u)&&dMe()&&d().status in ['requested','cancelled']));
+allow delete:if false;
+}
+match /{col}/{id} {
+allow read:if cC(col);
+allow create,update:if cC(col)&&u2(id)&&A();
+allow delete:if cC(col)&&vi(id)&&A();
+}
+match /products/{id} {
+allow get:if (rg('approvalStatus','approved')=='approved'&&rg('isVisible',true)!=false)||A()||(au()&&rg('sellerId','')==me());
+allow list:if A()||(au()&&rSel())||r().approvalStatus=='approved';
+allow create:if vi(id)&&vP(d())&&(A()||(sel()&&d().sellerId==me()&&dg('approvalStatus','pending')=='pending'&&dg('isFeatured',false)==false&&!dha(['commissionPercent','commissionRate','payoutStatus','payoutAmount','moderatedBy'])));
+allow update:if u2(id)&&((A()&&vP(d()))||(sel()&&rSel()&&vP(d())&&lk(['sellerId','sellerEmail','isFeatured','isVisible','commissionPercent','commissionRate','payoutStatus','payoutAmount','moderatedBy','rating','reviews','orderCount'])&&(lk(['approvalStatus'])||(rg('approvalStatus','pending')=='rejected'&&dg('approvalStatus','pending')=='pending')))||(au()&&ok()&&rg('approvalStatus','approved')=='approved'&&((ol(['stock','warehouseStock','updatedAt'])&&d().stock>=0&&d().stock>=r().stock-99&&d().stock<=r().stock+99)||(ol(['orderCount','updatedAt'])&&d().orderCount>=rg('orderCount',0)&&d().orderCount<=rg('orderCount',0)+99)||(rg('sellerId','')!=me()&&'id' in r()&&ex('reviews','rev_'+string(r().id)+'_'+me())&&ol(['rating','reviews','updatedAt'])&&d().rating>=1&&d().rating<=5))));
+allow delete:if vi(id)&&(A()||(sel()&&rSel()));
+}
+match /orders/{id} {
+allow read:if ao()||oS(r())||oR(r());
+allow create:if w(id)&&dMe()&&d().items is list&&d().items.size()>0&&d().subtotal>0&&d().total>=0&&d().total_amount==d().total&&(dg('smartCoinsDiscount',0)==0||(em('users')&&dg('smartCoinsDiscount',0)<=gm('users').get('smartCoinsBalance',0)))&&d().status in ['Pending','Placed','Confirmed']&&!dha(dk())&&!dha(['refundedAt','cancelledAt'])&&((d().paymentStatus=='COD'&&d().paymentVerified==false)||(d().paymentStatus=='PAID'&&!(dg('paymentMethod','') in ['COD','Cash on Delivery'])&&(pOk(dg('razorpayPaymentId',''))||pOk(dg('razorpay_payment_id','')))));
+allow update:if u2(id)&&kp()&&(S()||(A()&&kf()&&!(d().status in ['Out for Delivery','Delivered'])&&lk(dk())&&!(r().status in ['Cancelled','Refunded']&&d().status!=r().status))||(oR(r())&&kf()&&lk(['paymentVerified','deliveryBoyId','deliveryBoyEmail','refundStatus'])&&(rg('deliveryOtp','')==''||lk(['deliveryOtp']))&&(d().status!='Delivered'||(d().deliveryOtpVerified==true&&d().deliveredAt is string)))||(oS(r())&&kf()&&lk(dk())&&lk(['paymentStatus','paymentVerified','refundStatus','coinsAwarded'])&&ss(r().status,d().status))||(uoo()&&kf()&&lk(dk())&&lk(['paymentStatus','paymentVerified','coinsAwarded'])&&((r().status in ['Pending','Placed','Confirmed','Processing','Packed']&&d().status=='Cancelled')||(r().status=='Delivered'&&d().status=='Return Requested')||(r().status in ['Cancelled','Return Requested']&&d().stockRestored==true&&ol(['stockRestored','stockRestoredAt','updatedAt']))||(r().paymentStatus=='PAID'&&r().status in ['Cancelled','Return Requested','Return Approved']&&d().refundStatus=='requested'&&ol(['refundStatus','refundRequestedAt','refundReason','updatedAt'])))));
+allow delete:if vi(id)&&S();
+}
+match /suborders/{id} {
+allow read:if ao()||(sel()&&rSel());
+allow create:if w(id)&&dMe()&&vi(d().parentOrderDocId)&&((ex('orders',d().parentOrderDocId)&&g('orders',d().parentOrderDocId).userId==me())||(existsAfter(/databases/$(database)/documents/orders/$(d().parentOrderDocId))&&getAfter(/databases/$(database)/documents/orders/$(d().parentOrderDocId)).data.userId==me()));
+allow update:if u2(id)&&(A()||(sel()&&rSel()&&lk(['sellerId','userId','parentOrderDocId','items','paymentStatus','totalAmount','subtotal'])&&ss(r().status,d().status)));
+allow delete:if vi(id)&&S();
+}
+match /payments/{id} {
+allow read:if ao();
+allow create:if w(id)&&dMe()&&d().amount>=0&&d().status in ['PAID','VERIFIED','FAILED','CANCELLED','COD']&&(!(d().status in ['PAID','VERIFIED'])||pOk(dg('razorpay_payment_id','')));
+allow update:if u2(id)&&((A()&&lk(['userId','amount','razorpay_payment_id'])&&!(r().status in ['FAILED','CANCELLED']&&d().status in ['PAID','VERIFIED']))||(uoo()&&r().status in ['PAID','VERIFIED']&&d().refundStatus=='requested'&&ol(['refundStatus','refundRequestedAt','refundReason','updatedAt'])));
+allow delete:if false;
+}
+match /returns/{id} {
+allow read:if ao()||oS(r());
+allow create:if w(id)&&dMe()&&d().status=='Pending';
+allow update:if u2(id)&&(A()||(oS(r())&&d().status in ['Approved','Rejected']&&ol(['status','updatedAt'])));
+allow delete:if vi(id)&&A();
+}
+match /return_requests/{id} {
+allow read:if ao()||oS(r())||(rid()&&(rg('pickupRiderId','')==me()||(rg('pickupRiderId','')==''&&r().status in ['Approved','Pickup Scheduled'])));
+allow create:if w(id)&&dMe()&&d().status in ['Requested','Pending']&&vi(d().orderDocId)&&ex('orders',d().orderDocId)&&g('orders',d().orderDocId).userId==me()&&!dha(['pickupRiderId','sellerDecision','qcStatus','refundedAt']);
+allow update:if u2(id)&&(A()||(oS(r())&&lk(['userId','orderId','totalAmount','refundedAt','pickupRiderId']))||(uoo()&&r().status=='Rejected'&&d().status=='Under Review'&&ol(['status','disputeStatus','disputeReason','disputeRaisedAt','timeline','auditLog','updatedAt']))||(rc('pickupRiderId')&&lk(['userId','orderId','totalAmount','refundedAt','sellerDecision'])));
+allow delete:if vi(id)&&A();
+}
+match /reverse_pickups/{id} {
+allow read:if ao()||oS(r())||(rid()&&(rg('riderId','')==me()||(rg('riderId','')==''&&r().status=='Scheduled')));
+allow create:if u2(id)&&(A()||(oS(d())&&d().status=='Scheduled'));
+allow update:if u2(id)&&(A()||(rc('riderId')&&lk(['userId','orderId','sellerIds','sellerEmails'])));
+allow delete:if vi(id)&&A();
+}
+match /{col}/{id} {
+allow read:if col in ['failed_checkouts','payment_audit_logs']&&ao();
+allow create:if col in ['failed_checkouts','payment_audit_logs']&&w(id)&&dMe();
+allow update,delete:if false;
+}
+match /{col}/{id} {
+allow read:if col in ['refund_locks','admin_logs','couponAuditLogs']&&A();
+allow create:if col in ['refund_locks','admin_logs','couponAuditLogs']&&u2(id)&&A();
+allow update,delete:if false;
+}
+match /return_audit_logs/{id} {
+allow read:if ao()||(sel()&&(rSel()||oS(r())))||(rid()&&r().riderId==me());
+allow create:if w(id)&&vi(d().returnRequestId)&&ex('return_requests',d().returnRequestId)&&(A()||g('return_requests',d().returnRequestId).userId==me()||oS(g('return_requests',d().returnRequestId))||rid());
+allow update,delete:if false;
+}
+match /sellers/{id} {
+allow get:if oa(id)||(vi(id)&&vm()&&rg('email','').lower()==ml());
+allow list:if A()||(au()&&r().uid==me())||(vm()&&r().email==ml());
+allow create:if w(id)&&ow(id)&&d().status=='pending'&&!dha(sf())&&!dha(['approvedAt','suspendedAt']);
+allow update:if u2(id)&&(M()||(A()&&d().status in ['pending','approved','rejected','suspended']&&lk(sf()))||(oo(id)&&lk(sf())&&lk(['approvedAt','suspendedAt','reviewedBy'])&&(lk(['status','rejectionReason'])||(r().status=='rejected'&&d().status=='pending')))||(oo(id)&&r().status=='approved'&&ol(['payoutAccount','updatedAt'])));
+allow delete:if vi(id)&&M();
+}
+match /seller_phone_index/{p} {
+allow get:if au()&&vp(p);
+allow list:if A();
+allow create:if au()&&ok()&&vp(p)&&d().ownerUid==me()&&d().keys().hasOnly(['ownerUid','updatedAt']);
+allow update:if ns(d())&&(A()||(au()&&ok()&&r().ownerUid==me()&&d().ownerUid==me()&&d().keys().hasOnly(['ownerUid','updatedAt'])));
+allow delete:if M()||(au()&&r().ownerUid==me());
+}
+match /public_sellers/{id} {
+allow read:if true;
+allow create:if u2(id)&&d().keys().hasOnly(ps())&&(A()||(oo(id)&&d().status=='pending'));
+allow update:if u2(id)&&d().keys().hasOnly(ps())&&(A()||(oo(id)&&(d().status==r().status||(r().status=='rejected'&&d().status=='pending'))));
+allow delete:if vi(id)&&M();
+}
+match /payout_requests/{id} {
+allow read:if A()||(au()&&rSel());
+allow create:if u2(id)&&((S()&&d().amount>0)||(sel()&&d().sellerId==me()&&d().status=='pending'&&d().amount>0&&d().amount<=10000000));
+allow update:if u2(id)&&S()&&lk(['sellerId'])&&d().status in ['pending','paid','rejected'];
+allow delete:if vi(id)&&S();
+}
+match /adminSettings/{id} {
+allow get:if vi(id)&&(id=='checkout'||A());
+allow list:if A();
+allow create,update:if u2(id)&&A();
+allow delete:if vi(id)&&S();
+}
+match /settings/{id} {
+allow get:if vi(id)&&(id in ['store','delivery','banner','warehouses','security']||A());
+allow list:if A();
+allow create:if u2(id)&&(S()||(A()&&!(id in ['logistics','store'])));
+allow update:if u2(id)&&(S()||(A()&&id!='logistics'&&(id!='store'||lk(['defaultSellerCommissionPercent','categoryCommissions','commissionUpdatedBy']))));
+allow delete:if vi(id)&&S();
+}
+match /support_tickets/{id} {
+allow read:if ao();
+allow create:if w(id)&&dMe()&&d().status=='Open'&&!dha(['repliedBy','repliedAt','resolvedAt']);
+allow update:if u2(id)&&((A()&&d().status in ['Open','In Progress','Resolved'])||(uoo()&&r().status=='Open'&&ol(['message','updatedAt'])));
+allow delete:if vi(id)&&M();
+}
+match /reviews/{id} {
+allow read:if true;
+allow create:if w(id)&&dMe()&&d().rating>=1&&d().rating<=5;
+allow update:if w(id)&&r().userId==me()&&lk(['userId','productId','orderId','orderDocId'])&&d().rating>=1&&d().rating<=5;
+allow delete:if vi(id)&&ao();
+}
+match /product_questions/{id} {
+allow read:if true;
+allow create:if w(id)&&dMe()&&!dha(['answer','answeredBy','answeredRole']);
+allow update:if u2(id)&&(A()||('productDocId' in r()&&oP(r().productDocId)&&ol(['answer','answeredBy','answeredRole','answeredAt','updatedAt'])&&d().answeredRole=='Seller'));
+allow delete:if vi(id)&&A();
+}
+match /{col}/{id} {
+allow get:if rC(col)&&vi(id)&&(A()||rOwn(id));
+allow list:if rC(col)&&(A()||(au()&&r().uid==me())||(vm()&&r().email==ml()));
+allow create:if rC(col)&&u2(id)&&(A()||(oo(id)&&dg('codCashInHand',0)==0&&dg('totalCodSettled',0)==0&&!dha(['perOrderPayout','kycReviewedAt','kycReviewedBy'])&&((d().kycStatus=='pending_kyc'&&dg('status','inactive')=='inactive')||delR()||(col=='riders'&&em('deliveryBoys')&&gm('deliveryBoys').kycStatus=='approved'&&gm('deliveryBoys').status=='active'))));
+allow update:if rC(col)&&u2(id)&&(A()||(rOwn(id)&&ok()&&lk(['kycStatus','status','perOrderPayout','totalCodSettled','cashSettlementHistory'])&&dg('codCashInHand',0)>=rg('codCashInHand',0)&&ol(['isOnline','dutyStatus','dutyUpdatedAt','codCashInHand','uid','email','updatedAt'])));
+allow delete:if rC(col)&&vi(id)&&A();
+}
+match /delivery_boys/{id} {
+allow get:if oa(id);
+allow list:if A();
+allow create,update:if u2(id)&&A();
+allow delete:if vi(id)&&A();
+}
+match /notifications/{id} {
+allow read:if ao()||r().userId in ['broadcast','broadcast_customers']||(r().userId=='broadcast_sellers'&&sel())||(r().userId=='broadcast_riders'&&rid())||(au()&&rg('recipientId','')==me());
+allow create:if u2(id)&&(A()||(au()&&ok()&&!bc(d().userId)));
+allow update:if u2(id)&&(A()||(au()&&(((r().userId==me()||rg('recipientId','')==me())&&ol(['read','isRead','readAt']))||(bc(r().userId)&&ol(['readCount','readBy','updatedAt'])))));
+allow delete:if vi(id)&&ao();
+}
+match /support_chats/{u} {
+allow get:if oa(u);
+allow list:if A();
+allow create:if u2(u)&&(A()||(oo(u)&&d().userId==u&&dg('lastSenderRole','customer')=='customer'));
+allow update:if u2(u)&&(A()||(oo(u)&&(ol(['unreadByCustomer','updatedAt'])||(d().userId==u&&dg('lastSenderRole','customer')=='customer'))));
+allow delete:if vi(u)&&A();
+}
+match /wallet_transactions/{id} {
+allow read:if ao();
+allow create:if u2(id)&&(A()||(rid()&&d().userId!=me()&&d().type in ['order_reward','referral_bonus']&&d().coins>0&&d().coins<=5000)||(au()&&ok()&&dMe()&&d().type=='checkout_redemption'&&d().coins<0&&d().coins>=-50000));
+allow update,delete:if vi(id)&&A();
+}
+match /referral_codes/{code} {
+allow get:if vi(code)&&au();
+allow list:if A();
+allow create:if w(code)&&dMe()&&d().keys().hasOnly(rk());
+allow update:if u2(code)&&(A()||(uoo()&&dMe()&&d().keys().hasOnly(rk())));
+allow delete:if vi(code)&&A();
+}
+match /price_alerts/{id} {
+allow get:if vi(id)&&(ao()||('productDocId' in r()&&oP(r().productDocId)));
+allow list:if ao()||(sel()&&rSel());
+allow create:if w(id)&&dMe()&&d().subscribedPrice>0;
+allow update:if u2(id)&&(A()||('productDocId' in r()&&oP(r().productDocId)&&ol(['lastNotifiedPrice','updatedAt']))||(uoo()&&lk(['userId','productId'])));
+allow delete:if vi(id)&&ao();
+}
+}
 }
