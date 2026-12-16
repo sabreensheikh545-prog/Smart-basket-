@@ -68,6 +68,7 @@ import {
   verifyAdminAccessFirestore,
 } from '../services/firestoreService';
 import { AdminAnalyticsPanel } from './AdminAnalyticsPanel';
+import { AdminAnalyticsDashboard } from './AdminAnalyticsDashboard';
 import { AdminAuditLogsPanel } from './AdminAuditLogsPanel';
 import { AdminBannersPanel } from './AdminBannersPanel';
 import { AdminBroadcastPanel } from './AdminBroadcastPanel';
@@ -78,6 +79,10 @@ import { AdminPromosPanel } from './AdminPromosPanel';
 import { AdminSupportPanel } from './AdminSupportPanel';
 import { AdminUsersPanel } from './AdminUsersPanel';
 import { AdminWarehouseBackupPanel } from './AdminWarehouseBackupPanel';
+import {
+  AdminFraudMonitoringPanel,
+  detectFraudMonitoringFlags,
+} from './FraudAndPrivacyModule';
 import { ShippingLabelModal } from './ShippingLabelModal';
 import { TaxInvoiceModal } from './TaxInvoiceModal';
 import {
@@ -164,6 +169,7 @@ import { AdminReturnsPanel } from './AdminReturnsPanel';
 
 type AdminTab =
   | 'dashboard'
+  | 'analytics_reports'
   | 'finance'
   | 'categories'
   | 'products'
@@ -175,6 +181,7 @@ type AdminTab =
   | 'promos'
   | 'support'
   | 'users'
+  | 'fraud_monitor'
   | 'settings';
 
 function compressImageFileToDataUrl(file: File, maxDimension = 500, quality = 0.7): Promise<string> {
@@ -646,6 +653,19 @@ export const AdminView: React.FC<Props> = ({
     [liveOrders, fraudMap]
   );
 
+  const fraudMonitoringCount = useMemo(
+    () =>
+      detectFraudMonitoringFlags({
+        orders: liveOrders,
+        users: liveUsers,
+        sellers: liveSellers,
+        paymentLogs: livePaymentLogs,
+        failedCheckouts: [],
+        promos: livePromos,
+      }).length,
+    [liveOrders, liveUsers, liveSellers, livePaymentLogs, livePromos]
+  );
+
   const handleFraudReviewAction = async (
     order: Order,
     decision: FraudReviewStatus,
@@ -765,7 +785,8 @@ export const AdminView: React.FC<Props> = ({
         tab === 'returns' ||
         tab === 'order_detail' ||
         tab === 'delivery_boys' ||
-        tab === 'support'
+        tab === 'support' ||
+        tab === 'fraud_monitor'
       );
     }
     if (activeAdminPermissionRole === 'inventory_only') {
@@ -2441,7 +2462,7 @@ export const AdminView: React.FC<Props> = ({
           </div>
 
           <nav className="hidden lg:flex items-center gap-3 text-xs font-semibold text-blue-100">
-            {(['dashboard', 'finance', 'orders', 'returns', 'products', 'categories', 'promos', 'support', 'delivery_boys', 'sellers', 'users', 'settings'] as AdminTab[])
+            {(['dashboard', 'analytics_reports', 'finance', 'orders', 'returns', 'products', 'categories', 'promos', 'support', 'delivery_boys', 'sellers', 'users', 'fraud_monitor', 'settings'] as AdminTab[])
               .filter((t) => canAccessAdminTab(t))
               .map((t) => (
               <button
@@ -2451,7 +2472,9 @@ export const AdminView: React.FC<Props> = ({
                 className={`whitespace-nowrap transition inline-flex items-center gap-1 ${adminTab === t ? 'text-[#FFE500] font-bold' : 'hover:text-white'}`}
               >
                 <span className="capitalize">
-                  {t === 'finance'
+                  {t === 'analytics_reports'
+                    ? 'Analytics & Reports'
+                    : t === 'finance'
                     ? 'Finance'
                     : t === 'returns'
                     ? 'Returns'
@@ -2461,6 +2484,8 @@ export const AdminView: React.FC<Props> = ({
                     ? 'Coupons'
                     : t === 'support'
                     ? 'Support'
+                    : t === 'fraud_monitor'
+                    ? 'Fraud'
                     : t}
                 </span>
                 {t === 'returns' && returnsAttentionCount > 0 && (
@@ -2486,6 +2511,11 @@ export const AdminView: React.FC<Props> = ({
                 {t === 'delivery_boys' && pendingKycRiders.length > 0 && (
                   <span className="px-1.5 py-0.2 rounded-full bg-[#FB641B] text-white text-[10px] font-extrabold tabular-nums">
                     {pendingKycRiders.length}
+                  </span>
+                )}
+                {t === 'fraud_monitor' && fraudMonitoringCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[10px] font-extrabold tabular-nums">
+                    {fraudMonitoringCount}
                   </span>
                 )}
               </button>
@@ -2547,6 +2577,7 @@ export const AdminView: React.FC<Props> = ({
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
           {[
             { id: 'dashboard', label: 'Dashboard', icon: 'fa-chart-pie' },
+            { id: 'analytics_reports', label: 'Analytics & Reports', icon: 'fa-chart-line' },
             { id: 'finance', label: 'Finance & Settlements', icon: 'fa-scale-balanced', badge: financeAttentionCount },
             { id: 'categories', label: 'Categories', icon: 'fa-tags' },
             { id: 'products', label: 'Products', icon: 'fa-boxes-stacked' },
@@ -2557,6 +2588,7 @@ export const AdminView: React.FC<Props> = ({
             { id: 'delivery_boys', label: 'Delivery Boys / Logistics', icon: 'fa-motorcycle', badge: pendingKycRiders.length },
             { id: 'sellers', label: 'Sellers Management', icon: 'fa-store', badge: sellerAttentionCount },
             { id: 'users', label: 'Users', icon: 'fa-users' },
+            { id: 'fraud_monitor', label: 'Fraud Monitoring', icon: 'fa-shield-halved', badge: fraudMonitoringCount },
             { id: 'settings', label: 'Settings', icon: 'fa-gear' },
           ]
             .filter((item) => canAccessAdminTab(item.id as AdminTab))
@@ -2925,6 +2957,24 @@ export const AdminView: React.FC<Props> = ({
               showModal={(title, message, type) => showModal({ title, message, type })}
             />
           </>
+        )}
+
+        {adminTab === 'analytics_reports' && (
+          <AdminAnalyticsDashboard
+            orders={liveOrders}
+            users={liveUsers}
+            sellers={liveSellers}
+            products={products}
+            categories={categories}
+            paymentLogs={livePaymentLogs}
+            storeSettings={storeSettings}
+            isAdminVerified={isAdminVerified}
+            verifiedAdminRecord={verifiedAdminRecord}
+            activeAdminEmail={activeAdminEmail}
+            activeAdminDisplayName={activeAdminDisplayName}
+            activeAdminRoleLabel={activeAdminRoleLabel}
+            showModal={showModal}
+          />
         )}
 
         {adminTab === 'categories' && (() => {
@@ -6128,6 +6178,40 @@ export const AdminView: React.FC<Props> = ({
               setSelectedOrderId(orderId);
               setAdminTab('order_detail');
             }}
+          />
+        )}
+
+        {adminTab === 'fraud_monitor' && (
+          <AdminFraudMonitoringPanel
+            orders={liveOrders}
+            users={liveUsers}
+            sellers={liveSellers}
+            paymentLogs={livePaymentLogs}
+            promos={livePromos}
+            adminEmail={activeAdminEmail || PRIMARY_STORE_OWNER_EMAIL}
+            adminUid={firebaseUser?.uid}
+            onFlagCustomerAccount={async (user, reason) => {
+              await toggleUserBlock(user, reason);
+            }}
+            onFlagSellerAccount={async (seller, reason) => {
+              await handleSellerApprovalToggle(seller, 'suspended', { rejectionReason: reason });
+            }}
+            onOpenOrder={(orderId) => {
+              setSelectedOrderId(orderId);
+              setAdminTab('order_detail');
+            }}
+            onToast={(message, type) =>
+              showModal({
+                title:
+                  type === 'error'
+                    ? 'Fraud Monitoring Notice'
+                    : type === 'info'
+                    ? 'Fraud Monitoring Updated'
+                    : 'Fraud Action Saved',
+                message,
+                type: type || 'success',
+              })
+            }
           />
         )}
 

@@ -94,6 +94,7 @@ import {
   maskCustomerPhoneForSeller,
 } from './SellerOrdersPanel';
 import { SellerReturnsPanel } from './SellerReturnsPanel';
+import { UserPrivacyDeletionCard } from './FraudAndPrivacyModule';
 import {
   PincodeLookupResult,
   isValidIndianMobile,
@@ -3512,7 +3513,7 @@ export const SellerView: React.FC<Props> = ({
 
         {/* SELLER STORE PROFILE & KYC */}
         {sellerTab === 'profile' && (
-          <div className="max-w-lg">
+          <div className="max-w-lg space-y-5">
             <form
               onSubmit={(e) => handleSellerRegistrationOrUpdate(e, true)}
               className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4"
@@ -3657,6 +3658,22 @@ export const SellerView: React.FC<Props> = ({
                 Save Store &amp; Payout Details
               </button>
             </form>
+
+            {currentUser && (
+              <UserPrivacyDeletionCard
+                accountType="seller"
+                user={currentUser}
+                sellerProfile={sellerProfile}
+                onUserUpdated={(updatedUser) => {
+                  onUserSignedIn(updatedUser);
+                }}
+                onAccountAnonymized={() => {
+                  onRefresh();
+                  onExitSeller();
+                }}
+                onNotify={(opts) => showModal(opts)}
+              />
+            )}
           </div>
         )}
       </main>

@@ -40,6 +40,7 @@ import {
   formatCouponExpiryLabel,
 } from './components/CouponsOffersCard';
 import { FirstLaunchAuthScreen } from './components/FirstLaunchAuthScreen';
+import { UserPrivacyDeletionCard } from './components/FraudAndPrivacyModule';
 import { HelpCenterModal } from './components/HelpCenterModal';
 import { LiveSupportChatModal, buildSupportWhatsAppUrl } from './components/LiveSupportChatModal';
 import { NotificationBell } from './components/NotificationBell';
@@ -10398,64 +10399,19 @@ export default function App() {
                 </button>
               </form>
 
-              {/* Account Deletion Compliance Card */}
-              <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
-                <div className="flex items-start justify-between gap-3 flex-wrap">
-                  <div className="min-w-0 flex-1">
-                    <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
-                      <i className="fa-solid fa-user-slash text-rose-600"></i>
-                      <span>Account Data &amp; Deletion</span>
-                    </h2>
-                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                      You can request closure and deletion of your Smart Basket personal profile. Completed orders, Razorpay/COD payment records, and GST/tax invoices are retained strictly for statutory legal and tax compliance.
-                    </p>
-                  </div>
-                </div>
-
-                {(currentUser.email || '').trim().toLowerCase() === PRIMARY_STORE_OWNER_EMAIL ? (
-                  <p className="text-xs font-semibold text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
-                    Master Admin store owner account ({PRIMARY_STORE_OWNER_EMAIL}) is protected from self-deletion.
-                  </p>
-                ) : currentUser.deletionRequested || currentUser.deletionStatus === 'requested' ? (
-                  <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 space-y-2.5">
-                    <div className="text-xs text-amber-900 space-y-1">
-                      <p className="font-bold flex items-center gap-1.5">
-                        <i className="fa-solid fa-clock"></i>
-                        <span>Account Deletion Request Pending Review</span>
-                      </p>
-                      {currentUser.deletionRequestedAt && (
-                        <p className="text-[11px] text-amber-800">
-                          Submitted on {new Date(currentUser.deletionRequestedAt).toLocaleString('en-IN')}
-                        </p>
-                      )}
-                      <p className="text-[11px] text-amber-800">
-                        Personal profile details will be anonymized upon processing; completed order and tax invoice records remain archived for legal compliance.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={deleteAccountBusy}
-                      onClick={handleCancelAccountDeletion}
-                      className="px-3.5 min-h-[38px] rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-bold hover:bg-amber-100 transition disabled:opacity-60"
-                    >
-                      {deleteAccountBusy ? 'Updating...' : 'Cancel Deletion Request'}
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDeleteAccountReason('');
-                      setDeleteAccountConfirmed(false);
-                      setDeleteAccountModalOpen(true);
-                    }}
-                    className="px-4 min-h-[40px] rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition inline-flex items-center gap-2"
-                  >
-                    <i className="fa-solid fa-trash-can"></i>
-                    <span>Request Account Deletion</span>
-                  </button>
-                )}
-              </div>
+              {/* User Privacy & Account Deletion Module */}
+              <UserPrivacyDeletionCard
+                accountType="customer"
+                user={currentUser}
+                onUserUpdated={(updatedUser) => {
+                  setCurrentUser(updatedUser);
+                  setStoredCurrentUser(updatedUser);
+                }}
+                onAccountAnonymized={() => {
+                  handleCustomerLogout();
+                }}
+                onNotify={(opts) => showModal(opts)}
+              />
 
               {/* Partner Portals (and Admin Portal exclusively for store owner / active Firestore admins) */}
               <div className="space-y-3">
