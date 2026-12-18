@@ -74,6 +74,7 @@ export function getRecommendedForYouProducts(params: {
   userOrders: Order[];
   reviewStats: ProductReviewStatsMap;
   limit?: number;
+  avoidRepeatingRecentlyViewed?: boolean;
 }): RecommendedProductsResult {
   const {
     candidates,
@@ -84,6 +85,7 @@ export function getRecommendedForYouProducts(params: {
     userOrders,
     reviewStats,
     limit = 8,
+    avoidRepeatingRecentlyViewed = true,
   } = params;
 
   if (candidates.length === 0) {
@@ -99,6 +101,11 @@ export function getRecommendedForYouProducts(params: {
 
   const inCartIds = new Set<number>();
   const viewedIdSet = new Set<number>(recentlyViewedIds);
+  const viewedDocIdSet = new Set<string>(
+    recentlyViewedIds
+      .map((id) => productById.get(id)?.docId)
+      .filter((docId): docId is string => Boolean(docId))
+  );
   const wishlistIdSet = new Set<number>(wishlistIds);
 
   const addSignal = (prod: Product | undefined, catWeight: number, kwWeight: number) => {
@@ -209,8 +216,18 @@ export function getRecommendedForYouProducts(params: {
     return b.prod.id - a.prod.id;
   });
 
+  const nonViewedScored =
+    avoidRepeatingRecentlyViewed && viewedIdSet.size > 0
+      ? scored.filter(
+          (item) =>
+            !viewedIdSet.has(item.prod.id) &&
+            !(item.prod.docId && viewedDocIdSet.has(item.prod.docId))
+        )
+      : scored;
+  const finalPool = nonViewedScored.length > 0 ? nonViewedScored : scored;
+
   return {
-    products: scored.slice(0, limit).map((item) => item.prod),
+    products: finalPool.slice(0, limit).map((item) => item.prod),
     isPersonalized,
   };
 }

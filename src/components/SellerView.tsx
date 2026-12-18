@@ -191,6 +191,7 @@ interface Props {
   onUserSignedIn: (user: User) => void;
   onRefresh: () => void;
   onExitSeller: () => void;
+  onSellerDashboardReady?: (ready: boolean) => void;
   showLoader: (text?: string) => void;
   hideLoader: () => void;
   showModal: (opts: {
@@ -210,6 +211,7 @@ export const SellerView: React.FC<Props> = ({
   onUserSignedIn,
   onRefresh,
   onExitSeller,
+  onSellerDashboardReady,
   showLoader,
   hideLoader,
   showModal,
@@ -222,6 +224,7 @@ export const SellerView: React.FC<Props> = ({
   const [isResubmittingApplication, setIsResubmittingApplication] = useState(false);
   const [showApprovedWelcomeTracker, setShowApprovedWelcomeTracker] = useState(false);
   const prevSellerStatusRef = useRef<string | null>(null);
+  const sellerActionLockRef = useRef(false);
   const [sellerTab, setSellerTab] = useState<SellerTab>('dashboard');
   const [pendingReturnsCount, setPendingReturnsCount] = useState<number>(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -403,6 +406,18 @@ export const SellerView: React.FC<Props> = ({
       unsubStoreSettings();
     };
   }, [currentUser]);
+
+  useEffect(() => {
+    const normStatus = sellerProfile ? normalizeSellerStatus(sellerProfile.status) : null;
+    const isDashboardActive = Boolean(
+      currentUser &&
+        !loadingProfile &&
+        sellerProfile &&
+        normStatus === 'approved' &&
+        !showApprovedWelcomeTracker
+    );
+    onSellerDashboardReady?.(isDashboardActive);
+  }, [currentUser, loadingProfile, sellerProfile, showApprovedWelcomeTracker, onSellerDashboardReady]);
 
   // Strict ownership check for seller's own products ONLY
   const isOwnProduct = (prod: Product, profile: SellerProfile | null): boolean => {
@@ -722,44 +737,49 @@ export const SellerView: React.FC<Props> = ({
         : baseAddress;
 
     const wasRejected = sellerProfile ? normalizeSellerStatus(sellerProfile.status) === 'rejected' : false;
+    if (sellerActionLockRef.current) return;
+    sellerActionLockRef.current = true;
     showLoader(isProfileUpdate ? 'Saving store & KYC profile...' : 'Submitting seller KYC registration...');
-
-    const res = await registerOrUpdateSellerFirestore({
-      uid: currentUser.uid || auth.currentUser?.uid || String(currentUser.id),
-      email: currentUser.email,
-      storeName,
-      ownerName,
-      phone: cleanPhone,
-      gstOrPan,
-      idProofPhoto,
-      idProofLabel: idProofPhoto ? idProofLabel || 'Uploaded ID Proof' : '',
-      pickupAddress: enrichedPickupAddress,
-      pickupPincode: cleanPin,
-      payoutAccount,
-    });
-
-    hideLoader();
-    if (res.success && res.seller) {
-      const normalizedStatus = normalizeSellerStatus(res.seller.status);
-      setSellerProfile({ ...res.seller, status: normalizedStatus });
-      onRefresh();
-      showModal({
-        title: wasRejected
-          ? 'Application Resubmitted'
-          : isProfileUpdate
-          ? 'Store & KYC Updated'
-          : 'Seller Application Submitted',
-        message: wasRejected
-          ? `${res.seller.storeName} details have been updated and resubmitted to Master Admin for approval.`
-          : isProfileUpdate
-          ? 'Your seller store, optional KYC, and Bank/UPI payout details have been updated.'
-          : normalizedStatus === 'approved'
-          ? `${res.seller.storeName} is approved and live! You can list your products now.`
-          : `${res.seller.storeName} has been saved with status "Pending Approval". Active product listing will unlock once Master Admin approves your store.`,
-        type: 'success',
+    try {
+      const res = await registerOrUpdateSellerFirestore({
+        uid: currentUser.uid || auth.currentUser?.uid || String(currentUser.id),
+        email: currentUser.email,
+        storeName,
+        ownerName,
+        phone: cleanPhone,
+        gstOrPan,
+        idProofPhoto,
+        idProofLabel: idProofPhoto ? idProofLabel || 'Uploaded ID Proof' : '',
+        pickupAddress: enrichedPickupAddress,
+        pickupPincode: cleanPin,
+        payoutAccount,
       });
-    } else {
-      setRegError(res.message);
+
+      if (res.success && res.seller) {
+        const normalizedStatus = normalizeSellerStatus(res.seller.status);
+        setSellerProfile({ ...res.seller, status: normalizedStatus });
+        onRefresh();
+        showModal({
+          title: wasRejected
+            ? 'Application Resubmitted'
+            : isProfileUpdate
+            ? 'Store & KYC Updated'
+            : 'Seller Application Submitted',
+          message: wasRejected
+            ? `${res.seller.storeName} details have been updated and resubmitted to Master Admin for approval.`
+            : isProfileUpdate
+            ? 'Your seller store, optional KYC, and Bank/UPI payout details have been updated.'
+            : normalizedStatus === 'approved'
+            ? `${res.seller.storeName} is approved and live! You can list your products now.`
+            : `${res.seller.storeName} has been saved with status "Pending Approval". Active product listing will unlock once Master Admin approves your store.`,
+          type: 'success',
+        });
+      } else {
+        setRegError(res.message);
+      }
+    } finally {
+      hideLoader();
+      sellerActionLockRef.current = false;
     }
   };
 
@@ -777,25 +797,30 @@ export const SellerView: React.FC<Props> = ({
   }, []);
 
   const executeSellerPayoutRequest = async (requestedAmount: number, savedDestination: string) => {
-    if (!sellerProfile) return;
+    if (!sellerProfile || sellerActionLockRef.current) return;
+    sellerActionLockRef.current = true;
     showLoader('Recording payout request...');
-    const res = await requestSellerPayoutFirestore(sellerProfile, requestedAmount, savedDestination);
-    hideLoader();
-    if (res.success && res.seller) {
-      setSellerProfile({ ...res.seller, status: normalizeSellerStatus(res.seller.status) });
-      setPayoutAmountDraft('');
-      onRefresh();
-      showModal({
-        title: 'Payout Requested',
-        message: res.message,
-        type: 'success',
-      });
-    } else {
-      showModal({
-        title: 'Payout Error',
-        message: res.message,
-        type: 'error',
-      });
+    try {
+      const res = await requestSellerPayoutFirestore(sellerProfile, requestedAmount, savedDestination);
+      if (res.success && res.seller) {
+        setSellerProfile({ ...res.seller, status: normalizeSellerStatus(res.seller.status) });
+        setPayoutAmountDraft('');
+        onRefresh();
+        showModal({
+          title: 'Payout Requested',
+          message: res.message,
+          type: 'success',
+        });
+      } else {
+        showModal({
+          title: 'Payout Error',
+          message: res.message,
+          type: 'error',
+        });
+      }
+    } finally {
+      hideLoader();
+      sellerActionLockRef.current = false;
     }
   };
 
@@ -1018,82 +1043,86 @@ export const SellerView: React.FC<Props> = ({
       .map((s) => s.trim())
       .filter(Boolean);
 
+    if (sellerActionLockRef.current) return;
+    sellerActionLockRef.current = true;
     showLoader(editingProd ? 'Updating product...' : 'Publishing product...');
-    const fsRes = await saveProductFirestore({
-      id: editingProd?.id || 0,
-      docId: editingProd?.docId,
-      cat_id: prodCatId,
-      name: prodName,
-      description: prodDesc,
-      price: priceNum,
-      mrp: mrpNum > priceNum ? mrpNum : undefined,
-      rating: editingProd?.rating,
-      reviews: editingProd?.reviews,
-      stock: stockNum,
-      image: primaryImage,
-      images: cleanGallery,
-      variants: parsedVariants.length > 0 ? parsedVariants : undefined,
-      highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
-      returnPolicyType: prodReturnPolicyType,
-      returnWindowDays:
-        prodReturnPolicyType === 'NON_RETURNABLE'
-          ? 0
-          : prodReturnWindowDays.trim() !== ''
-          ? Math.max(0, Math.min(30, Math.floor(Number(prodReturnWindowDays) || 0)))
-          : null,
-      created_at: editingProd?.created_at,
-      sellerId,
-      sellerEmail,
-      sellerName,
-      enforceSellerOwnership: true,
-    });
-
-    if (!fsRes.success) {
-      if (fsRes.message.toLowerCase().includes('access denied')) {
-        hideLoader();
-        showModal({ title: 'Access Denied', message: fsRes.message, type: 'error' });
-        return;
-      }
-      // Fallback to localStore only if offline/network error (never when unapproved)
-      const localRes = saveProductLocal({
+    try {
+      const fsRes = await saveProductFirestore({
         id: editingProd?.id || 0,
+        docId: editingProd?.docId,
         cat_id: prodCatId,
         name: prodName,
         description: prodDesc,
         price: priceNum,
         mrp: mrpNum > priceNum ? mrpNum : undefined,
         rating: editingProd?.rating,
+        reviews: editingProd?.reviews,
         stock: stockNum,
         image: primaryImage,
         images: cleanGallery,
         variants: parsedVariants.length > 0 ? parsedVariants : undefined,
         highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
+        returnPolicyType: prodReturnPolicyType,
+        returnWindowDays:
+          prodReturnPolicyType === 'NON_RETURNABLE'
+            ? 0
+            : prodReturnWindowDays.trim() !== ''
+            ? Math.max(0, Math.min(30, Math.floor(Number(prodReturnWindowDays) || 0)))
+            : null,
+        created_at: editingProd?.created_at,
         sellerId,
         sellerEmail,
         sellerName,
+        enforceSellerOwnership: true,
       });
-      hideLoader();
-      if (localRes.success) {
-        setProdModalOpen(false);
-        onRefresh();
-        showModal({ title: 'Saved', message: localRes.message, type: 'success' });
-      } else {
-        showModal({ title: 'Error', message: localRes.message, type: 'error' });
-      }
-      return;
-    }
 
-    hideLoader();
-    setProdModalOpen(false);
-    onRefresh();
-    showModal({
-      title: stockNum < LOW_STOCK_THRESHOLD ? 'Saved · Low Stock Alert' : 'Saved',
-      message:
-        stockNum < LOW_STOCK_THRESHOLD
-          ? `${fsRes.message} Note: Stock is below ${LOW_STOCK_THRESHOLD} units (${stockNum} left) — a Low Stock Alert has been added to your notifications.`
-          : fsRes.message,
-      type: 'success',
-    });
+      if (!fsRes.success) {
+        if (fsRes.message.toLowerCase().includes('access denied')) {
+          showModal({ title: 'Access Denied', message: fsRes.message, type: 'error' });
+          return;
+        }
+        // Fallback to localStore only if offline/network error (never when unapproved)
+        const localRes = saveProductLocal({
+          id: editingProd?.id || 0,
+          cat_id: prodCatId,
+          name: prodName,
+          description: prodDesc,
+          price: priceNum,
+          mrp: mrpNum > priceNum ? mrpNum : undefined,
+          rating: editingProd?.rating,
+          stock: stockNum,
+          image: primaryImage,
+          images: cleanGallery,
+          variants: parsedVariants.length > 0 ? parsedVariants : undefined,
+          highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
+          sellerId,
+          sellerEmail,
+          sellerName,
+        });
+        if (localRes.success) {
+          setProdModalOpen(false);
+          onRefresh();
+          showModal({ title: 'Saved', message: localRes.message, type: 'success' });
+        } else {
+          showModal({ title: 'Error', message: localRes.message, type: 'error' });
+        }
+        return;
+      }
+
+      setProdModalOpen(false);
+      onRefresh();
+      showModal({
+        title: stockNum < LOW_STOCK_THRESHOLD ? 'Saved · Low Stock Alert' : 'Saved',
+        message:
+          stockNum < LOW_STOCK_THRESHOLD
+            ? `${fsRes.message} Note: Stock is below ${LOW_STOCK_THRESHOLD} units (${stockNum} left) — a Low Stock Alert has been added to your notifications.`
+            : fsRes.message,
+        type: 'success',
+      });
+    } finally {
+      hideLoader();
+      sellerActionLockRef.current = false;
+    }
   };
 
   const handleDeleteSellerProduct = (prod: Product) => {
@@ -1107,21 +1136,26 @@ export const SellerView: React.FC<Props> = ({
       type: 'error',
       confirmText: 'Delete',
       onConfirm: async () => {
+        if (sellerActionLockRef.current) return;
+        sellerActionLockRef.current = true;
         showLoader('Deleting product...');
-        const fsRes = await deleteProductFirestore(prod, {
-          uid: auth.currentUser?.uid || sellerProfile?.uid || sellerProfile?.id,
-          email: auth.currentUser?.email || sellerProfile?.email,
-        });
-        if (!fsRes.success && fsRes.message.toLowerCase().includes('access denied')) {
+        try {
+          const fsRes = await deleteProductFirestore(prod, {
+            uid: auth.currentUser?.uid || sellerProfile?.uid || sellerProfile?.id,
+            email: auth.currentUser?.email || sellerProfile?.email,
+          });
+          if (!fsRes.success && fsRes.message.toLowerCase().includes('access denied')) {
+            showModal({ title: 'Access Denied', message: fsRes.message, type: 'error' });
+            return;
+          }
+          if (!fsRes.success) {
+            deleteProductLocal(prod.id);
+          }
+          onRefresh();
+        } finally {
           hideLoader();
-          showModal({ title: 'Access Denied', message: fsRes.message, type: 'error' });
-          return;
+          sellerActionLockRef.current = false;
         }
-        if (!fsRes.success) {
-          deleteProductLocal(prod.id);
-        }
-        hideLoader();
-        onRefresh();
       },
     });
   };
@@ -2882,6 +2916,24 @@ export const SellerView: React.FC<Props> = ({
         )}
 
         {/* SELLER ORDER DETAIL (Seller's items only) */}
+        {sellerTab === 'order_detail' && !activeOrder && (
+          <div className="max-w-xl mx-auto bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3">
+            <div className="w-12 h-12 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center mx-auto">
+              <i className="fa-solid fa-box-open text-lg"></i>
+            </div>
+            <h2 className="text-base font-extrabold text-slate-900">Order Details Unavailable</h2>
+            <p className="text-xs text-slate-500">
+              This order could not be found in your current seller orders list.
+            </p>
+            <button
+              type="button"
+              onClick={() => setSellerTab('orders')}
+              className="px-4 py-2 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
+            >
+              Back to Seller Orders
+            </button>
+          </div>
+        )}
         {sellerTab === 'order_detail' && activeOrder && (() => {
           const detailDisplay = getSellerOrderDisplayStatus(activeOrder);
           const detailBreakdown = calculateSellerOrderCommission(activeOrder, {

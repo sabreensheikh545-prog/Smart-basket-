@@ -25,7 +25,7 @@ export const DISCOVERY_CATEGORY_GROUPS: DiscoveryCategoryGroup[] = [
     key: 'electronics',
     label: 'Electronics',
     icon: 'fa-laptop',
-    keywords: ['electronic', 'electronics', 'laptop', 'tv', 'television', 'speaker', 'headphone', 'earphone', 'earbud', 'audio', 'camera', 'smartwatch', 'watch', 'appliance', 'gadget', 'computer', 'tablet'],
+    keywords: ['electronic', 'electronics', 'laptop', 'tv', 'television', 'speaker', 'headphone', 'earphone', 'earbud', 'audio', 'camera', 'smartwatch', 'appliance', 'gadget', 'computer', 'tablet'],
     subcategories: ['Audio & Headphones', 'Smartwatches', 'Laptops & Accessories', 'Home Appliances', 'Cameras & Gadgets'],
   },
   {
@@ -280,20 +280,56 @@ export function productMatchesDiscoveryCategoryKey(
     product,
     categories
   );
-  const combined = normalizeText(
-    `${categoryName} ${parentCategoryName} ${subcategoryName} ${product.name} ${product.description}`
-  );
-  const catText = normalizeText(`${categoryName} ${parentCategoryName} ${subcategoryName}`);
+  const rawCategory = product.category;
+  const explicitCategory = typeof rawCategory === 'string' ? rawCategory.trim() : '';
 
-  if (group.keywords.some((kw) => catText.includes(normalizeText(kw)))) {
+  const primaryText = normalizeText(
+    explicitCategory ? explicitCategory : `${categoryName} ${parentCategoryName}`
+  );
+  const matchGroupText = (targetGroup: DiscoveryCategoryGroup, text: string): boolean => {
+    if (!text) return false;
+    const tokens = new Set(tokenize(text));
+    const labelNorm = normalizeText(targetGroup.label);
+    if (labelNorm && (text === labelNorm || text.includes(labelNorm))) {
+      return true;
+    }
+    return targetGroup.keywords.some((kw) => {
+      const cleanKw = normalizeText(kw);
+      if (!cleanKw) return false;
+      return cleanKw.includes(' ') ? text.includes(cleanKw) : tokens.has(cleanKw);
+    });
+  };
+
+  if (primaryText) {
+    if (matchGroupText(group, primaryText)) return true;
+    const belongsToOtherGroup = DISCOVERY_CATEGORY_GROUPS.some(
+      (other) => other.key !== group.key && matchGroupText(other, primaryText)
+    );
+    if (belongsToOtherGroup) {
+      // Allow Shoes items nested under Fashion only when subcategory explicitly names shoes/footwear
+      if (group.key === 'shoes' && subcategoryName) {
+        return matchGroupText(group, normalizeText(subcategoryName)) ||
+          group.subcategories.some((sub) => normalizeText(subcategoryName).includes(normalizeText(sub)));
+      }
+      return false;
+    }
+  }
+
+  const catFieldsText = normalizeText(
+    `${categoryName} ${parentCategoryName} ${explicitCategory} ${subcategoryName}`
+  );
+  if (!catFieldsText) return false;
+
+  if (
+    group.subcategories.some((sub) => {
+      const subNorm = normalizeText(sub);
+      return Boolean(subNorm && catFieldsText.includes(subNorm));
+    })
+  ) {
     return true;
   }
-  return group.keywords.some((kw) => {
-    const cleanKw = normalizeText(kw);
-    if (!cleanKw) return false;
-    // Match whole word or strong phrase in product name/desc
-    return combined.includes(cleanKw);
-  });
+
+  return matchGroupText(group, catFieldsText);
 }
 
 export function productMatchesSubcategoryFilter(

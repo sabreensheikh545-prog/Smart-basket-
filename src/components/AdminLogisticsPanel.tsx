@@ -359,28 +359,31 @@ export const AdminLogisticsPanel: React.FC<Props> = ({
 
     setSubmittingBooking(true);
     showLoader(`Booking Order #${bookingOrder.id} via ${prepared.booking.providerName}...`);
-    const res = await bookOrderLogisticsFirestore({
-      order: bookingOrder,
-      booking: prepared.booking,
-      rider: chosenRider,
-      allowReassign: bookingAllowReassign,
-      adminEmail,
-    });
-    hideLoader();
-    setSubmittingBooking(false);
+    try {
+      const res = await bookOrderLogisticsFirestore({
+        order: bookingOrder,
+        booking: prepared.booking,
+        rider: chosenRider,
+        allowReassign: bookingAllowReassign,
+        adminEmail,
+      });
 
-    if (!res.success) {
-      showModal({ title: 'Booking Failed', message: res.message, type: 'error' });
-      return;
+      if (!res.success) {
+        showModal({ title: 'Booking Failed', message: res.message, type: 'error' });
+        return;
+      }
+
+      setBookingOrder(null);
+      onOrderPatched();
+      showModal({
+        title: bookingAllowReassign ? 'Delivery Reassigned' : 'Delivery Booked',
+        message: res.message,
+        type: 'success',
+      });
+    } finally {
+      hideLoader();
+      setSubmittingBooking(false);
     }
-
-    setBookingOrder(null);
-    onOrderPatched();
-    showModal({
-      title: bookingAllowReassign ? 'Delivery Reassigned' : 'Delivery Booked',
-      message: res.message,
-      type: 'success',
-    });
   };
 
   const openLogFailureModal = (order: Order) => {
@@ -404,28 +407,31 @@ export const AdminLogisticsPanel: React.FC<Props> = ({
 
     setSubmittingFailure(true);
     showLoader(`Logging delivery failure for Order #${failureModalOrder.id}...`);
-    const res = await logFailedDeliveryAttemptFirestore(failureModalOrder, {
-      reason: failureStatusInput,
-      note: cleanNote,
-      actorRole: 'admin',
-      actorName: adminEmail || PRIMARY_STORE_OWNER_EMAIL,
-    });
-    hideLoader();
-    setSubmittingFailure(false);
+    try {
+      const res = await logFailedDeliveryAttemptFirestore(failureModalOrder, {
+        reason: failureStatusInput,
+        note: cleanNote,
+        actorRole: 'admin',
+        actorName: adminEmail || PRIMARY_STORE_OWNER_EMAIL,
+      });
 
-    if (!res.success) {
-      showModal({ title: 'Error', message: res.message, type: 'error' });
-      return;
+      if (!res.success) {
+        showModal({ title: 'Error', message: res.message, type: 'error' });
+        return;
+      }
+
+      setFailureModalOrder(null);
+      setFailureNoteInput('');
+      onOrderPatched();
+      showModal({
+        title: 'Delivery Failure Logged',
+        message: res.message,
+        type: 'info',
+      });
+    } finally {
+      hideLoader();
+      setSubmittingFailure(false);
     }
-
-    setFailureModalOrder(null);
-    setFailureNoteInput('');
-    onOrderPatched();
-    showModal({
-      title: 'Delivery Failure Logged',
-      message: res.message,
-      type: 'info',
-    });
   };
 
   const openReattemptModal = (order: Order, defaultAction: ReattemptActionType) => {
@@ -525,29 +531,32 @@ export const AdminLogisticsPanel: React.FC<Props> = ({
 
     setSubmittingReattempt(true);
     showLoader(`Updating re-attempt for Order #${reattemptOrder.id}...`);
-    const res = await arrangeDeliveryReattemptFirestore({
-      order: reattemptOrder,
-      actionType: reattemptAction,
-      newRider: chosenRider,
-      newBooking: newBookingPayload,
-      note: cleanNote,
-    });
-    hideLoader();
-    setSubmittingReattempt(false);
+    try {
+      const res = await arrangeDeliveryReattemptFirestore({
+        order: reattemptOrder,
+        actionType: reattemptAction,
+        newRider: chosenRider,
+        newBooking: newBookingPayload,
+        note: cleanNote,
+      });
 
-    if (!res.success) {
-      showModal({ title: 'Re-Attempt Failed', message: res.message, type: 'error' });
-      return;
+      if (!res.success) {
+        showModal({ title: 'Re-Attempt Failed', message: res.message, type: 'error' });
+        return;
+      }
+
+      setReattemptOrder(null);
+      setReattemptNote('');
+      onOrderPatched();
+      showModal({
+        title: 'Re-Attempt Arranged',
+        message: res.message,
+        type: 'success',
+      });
+    } finally {
+      hideLoader();
+      setSubmittingReattempt(false);
     }
-
-    setReattemptOrder(null);
-    setReattemptNote('');
-    onOrderPatched();
-    showModal({
-      title: 'Re-Attempt Arranged',
-      message: res.message,
-      type: 'success',
-    });
   };
 
   const updateDraftProvider = (
@@ -570,18 +579,21 @@ export const AdminLogisticsPanel: React.FC<Props> = ({
       });
       return;
     }
+    if (savingConfig) return;
     setSavingConfig(true);
     showLoader('Saving logistics provider configuration...');
-    const res = await saveLogisticsConfigFirestore(draftConfig);
-    hideLoader();
-    setSavingConfig(false);
-
-    onLogisticsConfigUpdated(res.config);
-    showModal({
-      title: res.success ? 'Logistics Settings Saved' : 'Saved Locally',
-      message: res.message,
-      type: res.success ? 'success' : 'info',
-    });
+    try {
+      const res = await saveLogisticsConfigFirestore(draftConfig);
+      onLogisticsConfigUpdated(res.config);
+      showModal({
+        title: res.success ? 'Logistics Settings Saved' : 'Saved Locally',
+        message: res.message,
+        type: res.success ? 'success' : 'info',
+      });
+    } finally {
+      hideLoader();
+      setSavingConfig(false);
+    }
   };
 
   const activeBookingProviderCfg =

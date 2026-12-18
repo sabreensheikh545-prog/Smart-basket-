@@ -730,6 +730,11 @@ const AdminPayoutControlsView: React.FC<SellerPayoutModuleProps> = ({
   }, [propOrders]);
 
   useEffect(() => {
+    if (!isVerifiedAdmin) {
+      setSellersLoading(false);
+      setPayoutsLoading(false);
+      return;
+    }
     setSellersLoading(true);
     const unsubSellers = subscribeAllSellersFirestore(
       (list) => {
@@ -756,7 +761,7 @@ const AdminPayoutControlsView: React.FC<SellerPayoutModuleProps> = ({
       unsubPayouts();
       unsubReturns();
     };
-  }, []);
+  }, [isVerifiedAdmin]);
 
   const adminActor = adminName?.trim() || currentUser?.name || currentUser?.email || PRIMARY_STORE_OWNER_EMAIL;
   const canAuthorizeAdminActions = Boolean(isVerifiedAdmin);
@@ -1453,6 +1458,8 @@ const AdminPayoutControlsView: React.FC<SellerPayoutModuleProps> = ({
     { label: 'Approved · Awaiting UTR', value: formatINR(platformTotals.approvedAmount), sub: `${platformTotals.approvedCount} approved for manual payout`, tone: 'text-[#2874F0]' },
     { label: 'Completed Payouts', value: formatINR(platformTotals.completedAmount), sub: `${platformTotals.paidCount} settled manually`, tone: 'text-slate-900 dark:text-slate-100' },
   ];
+
+  if (!isVerifiedAdmin) return null;
 
   return (
     <section aria-label="Admin Payout and Commission Controls" className="max-w-6xl mx-auto px-4 sm:px-6 pb-10 pt-2 select-text">

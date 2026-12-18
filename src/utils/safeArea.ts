@@ -3,7 +3,7 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 
 export type StatusBarTone = 'dark-bg' | 'light-bg';
 
-const ANDROID_FALLBACK_TOP_PX = 32;
+const ANDROID_FALLBACK_TOP_PX = 36;
 const ANDROID_FALLBACK_BOTTOM_PX = 24;
 
 function measureCssLengthPx(cssExpression: string): number {
@@ -54,7 +54,7 @@ function syncNativeSafeAreaFallbacks(): void {
 
   root.style.setProperty(
     '--sb-safe-top-fallback',
-    nativeTop >= 12 ? '0px' : `${ANDROID_FALLBACK_TOP_PX}px`
+    nativeTop >= 24 ? '0px' : `${ANDROID_FALLBACK_TOP_PX}px`
   );
   root.style.setProperty(
     '--sb-safe-bottom-fallback',

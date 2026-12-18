@@ -269,10 +269,18 @@ function mapProductDoc(id: string, data: Record<string, unknown>): Product {
         })
     : undefined;
 
+  const rawCategoryStr =
+    typeof data.category === 'string' && data.category.trim()
+      ? data.category.trim()
+      : typeof data.categoryName === 'string' && data.categoryName.trim()
+      ? data.categoryName.trim()
+      : undefined;
+
   return {
     id: typeof data.id === 'number' ? data.id : stableNumericId(id),
     docId: id,
     cat_id: Number(data.cat_id || 1),
+    ...(rawCategoryStr ? { category: rawCategoryStr } : {}),
     name: String(data.name || ''),
     description: String(data.description || ''),
     price,

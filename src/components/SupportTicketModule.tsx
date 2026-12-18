@@ -1557,6 +1557,16 @@ export const SupportTicketModule: React.FC<SupportTicketModuleProps> = ({
   useEffect(() => {
     if (isModal && !open) return;
     if (!isModal && !sectionExpanded) return;
+    if (role === 'admin' && !isVerifiedAdmin) {
+      setFirestoreTickets([]);
+      setLoadingTickets(false);
+      return;
+    }
+    if (role === 'seller' && !currentUser) {
+      setFirestoreTickets([]);
+      setLoadingTickets(false);
+      return;
+    }
 
     if (!isAdminActor && !activeActorId) {
       setFirestoreTickets([]);
@@ -1662,7 +1672,7 @@ export const SupportTicketModule: React.FC<SupportTicketModuleProps> = ({
     );
 
     return () => unsubscribe();
-  }, [isModal, open, sectionExpanded, isAdminActor, isSellerActor, activeActorId, sellerIdentitySet]);
+  }, [role, isVerifiedAdmin, currentUser, isModal, open, sectionExpanded, isAdminActor, isSellerActor, activeActorId, sellerIdentitySet]);
 
   // Strict Role-Based Isolation:
   // - Admin: all support tickets enriched with order seller/product metadata
@@ -3047,6 +3057,8 @@ export const SupportTicketModule: React.FC<SupportTicketModuleProps> = ({
     setActiveTab('create');
   };
 
+  if (role === 'admin' && !isVerifiedAdmin) return null;
+  if (role === 'seller' && !currentUser) return null;
   if (isModal && !open) return null;
 
   const roleHeading =

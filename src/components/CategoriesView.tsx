@@ -18,10 +18,7 @@ import {
 } from './ShopSortFilterBar';
 import { SmartSearchBar } from './SmartSearchBar';
 import { AppLanguage, getLocalizedCategoryName, t } from '../utils/i18n';
-import {
-  DISCOVERY_CATEGORY_GROUPS,
-  productMatchesDiscoveryCategoryKey,
-} from '../utils/productSearch';
+import { DISCOVERY_CATEGORY_GROUPS } from '../utils/productSearch';
 
 interface Props {
   categories: Category[];
@@ -67,6 +64,29 @@ interface SidebarCategoryItem {
 }
 
 const CATEGORIES_PAGE_SIZE = 12;
+
+const STRICT_CATEGORY_ALIASES: Record<string, string[]> = {
+  grocery: ['grocery', 'groceries'],
+  electronics: ['electronic', 'electronics'],
+  mobile_accessories: ['mobile accessories', 'mobile accessory', 'mobiles', 'mobile'],
+  fashion: [
+    'fashion',
+    'clothing',
+    'apparel',
+    'bags & accessories',
+    'backpacks',
+    'backpack',
+    'bags',
+    'watches',
+    'watch',
+  ],
+  shoes: ['shoes', 'shoe', 'footwear'],
+  beauty_personal_care: ['beauty & personal care', 'beauty', 'personal care'],
+  home_kitchen: ['home & kitchen', 'home', 'kitchen'],
+  toys_games: ['toys & games', 'toys', 'games'],
+  books_stationery: ['books & stationery', 'books', 'stationery'],
+  sports_fitness: ['sports & fitness', 'sports', 'fitness'],
+};
 
 const CANONICAL_SIDEBAR_CATEGORIES: SidebarCategoryItem[] = [
   { key: 'all', label: 'All', icon: 'fa-border-all' },
@@ -125,10 +145,17 @@ export const CategoriesView: React.FC<Props> = ({
       if (!item.discoveryKey) return item;
       const group = DISCOVERY_CATEGORY_GROUPS.find((g) => g.key === item.discoveryKey);
       if (!group) return item;
-      const found = categories.find((c) => {
-        const lower = c.name.toLowerCase();
-        return group.keywords.slice(0, 4).some((kw) => lower.includes(kw));
-      });
+      const labelLower = group.label.toLowerCase();
+      const found =
+        categories.find((c) => c.name.trim().toLowerCase() === labelLower) ||
+        categories.find((c) => {
+          const lower = c.name.trim().toLowerCase();
+          return group.keywords.slice(0, 4).some((kw) => lower === kw);
+        }) ||
+        categories.find((c) => {
+          const lower = c.name.toLowerCase();
+          return group.keywords.slice(0, 4).some((kw) => lower.includes(kw));
+        });
       if (found) {
         matchedFirestoreIds.add(found.id);
         return { ...item, catId: found.id };
@@ -155,14 +182,43 @@ export const CategoriesView: React.FC<Props> = ({
 
   const matchesSidebarItem = (prod: Product, item: SidebarCategoryItem): boolean => {
     if (item.key === 'all') return true;
-    if (item.catId && prod.cat_id === item.catId) return true;
+    const rawCategory = prod.category;
+    const explicitCategory = typeof rawCategory === 'string' ? rawCategory.trim().toLowerCase() : '';
+    const prodCat = categories.find((c) => c.id === prod.cat_id);
+    const prodCatParent =
+      prodCat?.parentCategoryId != null
+        ? categories.find((c) => c.id === prodCat.parentCategoryId)
+        : undefined;
+    const itemLabelLower = item.label.trim().toLowerCase();
+    const itemCatName = item.catId
+      ? (categories.find((c) => c.id === item.catId)?.name || item.label).trim().toLowerCase()
+      : '';
+    const strictAliases = item.discoveryKey ? STRICT_CATEGORY_ALIASES[item.discoveryKey] || [] : [];
+
+    // When product.category is explicitly set on the product, match strictly against product.category
+    if (explicitCategory) {
+      if (explicitCategory === itemLabelLower || (itemCatName && explicitCategory === itemCatName)) {
+        return true;
+      }
+      if (strictAliases.includes(explicitCategory)) {
+        return true;
+      }
+      return false;
+    }
+
+    // Otherwise match strictly against the product's assigned category / parent category record
     if (item.catId) {
-      const catObj = categories.find((c) => c.id === prod.cat_id);
-      if (catObj?.parentCategoryId === item.catId) return true;
+      return prod.cat_id === item.catId || prodCat?.parentCategoryId === item.catId;
     }
-    if (item.discoveryKey) {
-      return productMatchesDiscoveryCategoryKey(prod, item.discoveryKey, categories);
+
+    const assignedNames = [prodCat?.name, prodCatParent?.name]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => v.trim().toLowerCase());
+
+    if (strictAliases.length > 0 && assignedNames.some((n) => strictAliases.includes(n))) {
+      return true;
     }
+
     return false;
   };
 
@@ -245,9 +301,9 @@ export const CategoriesView: React.FC<Props> = ({
     searchQuery.trim().length > 0;
 
   return (
-    <div className="min-h-[calc(100vh-56px)] bg-white flex flex-col">
-      {/* Sticky Top Header (Flipkart Categories Style) */}
-      <div className="sticky top-0 z-30 bg-[#2874F0] text-white border-b border-blue-600/40 shadow-xs pt-safe">
+    <div className="h-[calc(100dvh-57px-var(--sb-safe-bottom))] md:h-dvh bg-white flex flex-col overflow-hidden">
+      {/* Pinned Top Header with Safe Status-Bar Top Padding */}
+      <div className="shrink-0 z-50 bg-[#2874F0] text-white border-b border-blue-600/40 shadow-xs pt-[max(calc(var(--sb-safe-top)+0.25rem),0.75rem)] md:pt-safe">
         <div className="max-w-7xl mx-auto px-3 sm:px-4 h-13 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -321,11 +377,11 @@ export const CategoriesView: React.FC<Props> = ({
       </div>
 
       {/* Split-Pane Body: Left Vertical Category Sidebar | Right Filtered Products Pane */}
-      <div className="flex-1 flex max-w-7xl w-full mx-auto min-h-[calc(100vh-116px)] bg-white">
+      <div className="flex-1 min-h-0 flex max-w-7xl w-full mx-auto bg-white overflow-hidden">
         {/* Left Vertical Sidebar */}
         <aside
           aria-label="Product Categories"
-          className="w-[84px] sm:w-[116px] md:w-[152px] shrink-0 bg-[#F1F3F6] border-r border-slate-200 overflow-y-auto sticky top-[calc(52px+var(--sb-safe-top))] self-start max-h-[calc(100vh-112px-var(--sb-safe-top))] no-scrollbar"
+          className="w-[84px] sm:w-[116px] md:w-[152px] shrink-0 h-full bg-[#F1F3F6] border-r border-slate-200 overflow-y-auto no-scrollbar pt-3 pb-6"
         >
           <div className="divide-y divide-slate-200/70">
             {sidebarItems.map((item) => {
@@ -374,9 +430,9 @@ export const CategoriesView: React.FC<Props> = ({
         </aside>
 
         {/* Right Products Pane */}
-        <section className="flex-1 min-w-0 flex flex-col bg-[#F1F3F6]/50">
+        <section className="flex-1 min-w-0 h-full overflow-y-auto flex flex-col bg-[#F1F3F6]/50">
           {/* Category Summary Header */}
-          <div className="bg-white px-3 sm:px-4 py-3 border-b border-slate-200/80 flex items-center justify-between gap-2">
+          <div className="shrink-0 bg-white px-3 sm:px-4 pt-3.5 pb-3 border-b border-slate-200/80 flex items-center justify-between gap-2">
             <div className="min-w-0">
               <h2 className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
                 {activeSidebarItem.label === 'All'
@@ -417,7 +473,7 @@ export const CategoriesView: React.FC<Props> = ({
             reviewStats={reviewStats}
             orderCounts={orderCounts}
             searchQuery={searchQuery}
-            stickyTopClass="top-[52px]"
+            stickyTopClass="top-0"
             hideCategoryFilter={activeSidebarItem.key !== 'all'}
             defaultDeliveryPincode={defaultDeliveryPincode}
             extraServiceablePincodes={extraServiceablePincodes}
@@ -426,7 +482,7 @@ export const CategoriesView: React.FC<Props> = ({
           />
 
           {/* Right Pane Content */}
-          <div className="p-2.5 sm:p-4 flex-1">
+          <div className="p-2.5 sm:p-4 pb-6 flex-1">
             {!productsLoaded ? (
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
                 {[1, 2, 3, 4].map((n) => (
@@ -548,27 +604,25 @@ export const CategoriesView: React.FC<Props> = ({
                           onOpenProduct(prod);
                         }
                       }}
-                      className="group bg-white rounded-lg border border-slate-200/80 overflow-hidden flex flex-col hover:shadow-md transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2874F0]"
+                      className="group bg-white rounded-xl border border-slate-200/80 overflow-hidden flex flex-col hover:shadow-md transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2874F0]"
                     >
-                      <div className="relative aspect-square bg-[#F8FAFC] overflow-hidden p-1.5 sm:p-2">
-                        <div className="flex items-center justify-center w-full h-full overflow-hidden rounded-md bg-white">
-                          {prod.image ? (
-                            <img
-                              src={prod.image}
-                              alt={prod.name}
-                              referrerPolicy="no-referrer"
-                              className={`w-full h-full object-cover rounded-md group-hover:scale-105 transition duration-300 ${
-                                isOutOfStock ? 'opacity-55 grayscale-[30%]' : ''
-                              }`}
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-slate-300">
-                              <i className="fa-solid fa-image text-xl"></i>
-                            </div>
-                          )}
-                        </div>
+                      <div className="relative aspect-[4/5] bg-[#F8FAFC] overflow-hidden">
+                        {prod.image ? (
+                          <img
+                            src={prod.image}
+                            alt={prod.name}
+                            referrerPolicy="no-referrer"
+                            className={`w-full h-full object-cover group-hover:scale-105 transition duration-300 ${
+                              isOutOfStock ? 'opacity-55 grayscale-[30%]' : ''
+                            }`}
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-slate-300">
+                            <i className="fa-solid fa-image text-xl"></i>
+                          </div>
+                        )}
                         {isOutOfStock && (
-                          <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-extrabold uppercase tracking-wide shadow-xs">
+                          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-extrabold uppercase tracking-wide shadow-xs">
                             {t(lang, 'outOfStock')}
                           </span>
                         )}
@@ -580,81 +634,51 @@ export const CategoriesView: React.FC<Props> = ({
                               onToggleWishlist(prod.id);
                             }}
                             aria-label={isWishlisted ? 'Remove from Wishlist' : 'Save to Wishlist'}
-                            className={`absolute top-2 right-2 w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-white/95 border border-slate-200/80 shadow-xs flex items-center justify-center transition active:scale-90 ${
+                            className={`absolute top-1.5 right-1.5 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-white/90 border border-slate-200/70 shadow-xs flex items-center justify-center transition active:scale-90 ${
                               isWishlisted ? 'text-[#E53935]' : 'text-slate-400 hover:text-[#E53935]'
                             }`}
                           >
                             <i
                               className={`${
                                 isWishlisted ? 'fa-solid' : 'fa-regular'
-                              } fa-heart text-[11px]`}
+                              } fa-heart text-[10px] sm:text-[11px]`}
                             ></i>
                           </button>
                         )}
                       </div>
 
-                      <div className="p-2 sm:p-3 flex-1 flex flex-col">
-                        <h3 className="text-left text-xs sm:text-sm font-semibold text-slate-900 line-clamp-2 leading-snug group-hover:text-[#2874F0] transition">
+                      <div className="px-2 py-2 sm:p-2.5 flex-1 flex flex-col">
+                        <h3 className="text-left text-xs sm:text-[13px] font-medium text-slate-800 truncate leading-snug group-hover:text-[#2874F0] transition">
                           {prod.name}
                         </h3>
 
-                        <div className="mt-1.5 flex items-center gap-1.5 min-h-[18px]">
-                          {realRatingCount > 0 ? (
-                            <>
-                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm bg-[#388E3C] text-white text-[10px] sm:text-[11px] font-bold leading-none tabular-nums">
-                                <span>{realRatingAvg.toFixed(1)}</span>
-                                <i className="fa-solid fa-star text-[8px]"></i>
-                              </span>
-                              <span className="text-[10px] sm:text-[11px] text-slate-500 font-medium tabular-nums">
-                                ({realRatingCount.toLocaleString('en-IN')})
-                              </span>
-                            </>
-                          ) : (
-                            <span className="text-[10px] sm:text-[11px] text-slate-400 font-medium">
-                              {t(lang, 'newArrival')}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-                          <span className="text-xs sm:text-sm font-extrabold text-slate-900 font-mono tabular-nums">
+                        <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                          <span className="text-[15px] sm:text-base font-extrabold text-slate-900 font-mono tabular-nums">
                             {formatINR(prod.price)}
                           </span>
                           {mrp > prod.price && (
-                            <span className="text-[10px] sm:text-xs text-slate-400 line-through font-mono tabular-nums">
+                            <span className="text-[10px] sm:text-[11px] text-slate-400 line-through font-mono tabular-nums">
                               {formatINR(mrp)}
                             </span>
                           )}
                           {discount > 0 && (
-                            <span className="text-[10px] sm:text-xs font-bold text-[#388E3C] tabular-nums">
+                            <span className="text-[11px] font-bold text-[#038D63] tabular-nums">
                               {discount}% {t(lang, 'offLabel')}
                             </span>
                           )}
                         </div>
 
-                        <div className="mt-auto pt-1.5">
-                          {isOutOfStock ? (
-                            <span className="text-[10px] sm:text-[11px] font-extrabold text-rose-600">
-                              {t(lang, 'outOfStock')}
+                        {realRatingCount > 0 && (
+                          <div className="mt-1 flex items-center gap-1">
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#038D63] text-white text-[10px] font-bold leading-none tabular-nums">
+                              <span>{realRatingAvg.toFixed(1)}</span>
+                              <i className="fa-solid fa-star text-[8px]"></i>
                             </span>
-                          ) : isLowStock ? (
-                            <span className="text-[10px] sm:text-[11px] font-extrabold text-rose-600">
-                              {lang === 'hi' ? `केवल ${prod.stock} बचे हैं` : `Only ${prod.stock} left`}
+                            <span className="text-[10px] text-slate-400 tabular-nums">
+                              ({realRatingCount.toLocaleString('en-IN')})
                             </span>
-                          ) : (
-                            <span
-                              className={`text-[10px] sm:text-[11px] font-semibold ${
-                                isFreeDelivery ? 'text-[#2E7D32]' : 'text-slate-600'
-                              }`}
-                            >
-                              {isFreeDelivery
-                                ? t(lang, 'freeDelivery')
-                                : lang === 'hi'
-                                ? `${formatINR(freeDeliveryThreshold)} से अधिक पर मुफ़्त डिलीवरी`
-                                : `Free delivery above ${formatINR(freeDeliveryThreshold)}`}
-                            </span>
-                          )}
-                        </div>
+                          </div>
+                        )}
                       </div>
                     </div>
                   );

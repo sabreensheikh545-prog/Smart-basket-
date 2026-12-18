@@ -2546,6 +2546,7 @@ export interface InvoiceModuleProps {
   categories: Category[];
   storeSettings: StoreSettings;
   publicSellers: PublicSellerDirectoryItem[];
+  isVerifiedAdmin?: boolean;
 }
 
 export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
@@ -2556,10 +2557,11 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
   categories,
   storeSettings,
   publicSellers,
+  isVerifiedAdmin = false,
 }) => {
   const isReadOnlyCustomer = role === 'customer';
-  const isAdminRole = role === 'admin';
-  const canManageGst = role === 'seller' || role === 'admin';
+  const isAdminRole = role === 'admin' && Boolean(isVerifiedAdmin);
+  const canManageGst = role === 'seller' || isAdminRole;
 
   const [activeTab, setActiveTab] = useState<
     'invoices' | 'credit_notes' | 'admin_settings' | 'gst_settings' | 'audit_log'
@@ -2791,9 +2793,16 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
     };
   }, [isAdminRole]);
 
-  // Admin subscriptions
+  // Admin subscriptions (strictly gated on verified admin session)
   useEffect(() => {
-    if (role !== 'admin') return;
+    if (role !== 'admin' || !isVerifiedAdmin) {
+      if (role === 'admin') {
+        setAdminOrders([]);
+        setAdminSellers([]);
+        setLoadingOrders(false);
+      }
+      return;
+    }
     setLoadingOrders(true);
     const unsubOrders = subscribeAllOrdersFirestore(
       (list) => {
@@ -2809,7 +2818,7 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
       unsubOrders();
       unsubSellers();
     };
-  }, [role]);
+  }, [role, isVerifiedAdmin]);
 
   // Seller subscriptions (strictly scoped to signed-in seller)
   useEffect(() => {
@@ -3906,6 +3915,11 @@ export const InvoiceModule: React.FC<InvoiceModuleProps> = ({
       productClassifications: draftProfile.productClassifications.filter((c) => c.id !== id),
     });
   };
+
+  // Unverified Admin Guard
+  if (role === 'admin' && !isVerifiedAdmin) {
+    return null;
+  }
 
   // Unauthenticated Seller Guard
   if (role === 'seller' && !currentUser) {

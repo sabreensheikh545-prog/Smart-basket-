@@ -53,6 +53,7 @@ export interface Product {
   id: number;
   docId?: string;
   cat_id: number;
+  category?: string;
   name: string;
   description: string;
   price: number;

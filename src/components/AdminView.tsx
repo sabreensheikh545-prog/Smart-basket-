@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   User as FirebaseUser,
   onAuthStateChanged,
@@ -272,6 +272,7 @@ export const AdminView: React.FC<Props> = ({
   const [checkingAdminsEmpty, setCheckingAdminsEmpty] = useState<boolean>(false);
   const [claimingMaster, setClaimingMaster] = useState<boolean>(false);
   const [adminCheckNotice, setAdminCheckNotice] = useState<string>('');
+  const adminActionLockRef = useRef<boolean>(false);
 
   const [adminTab, setAdminTab] = useState<AdminTab>('dashboard');
   const [deliveryHubSection, setDeliveryHubSection] = useState<'logistics' | 'fleet'>('logistics');
@@ -671,23 +672,29 @@ export const AdminView: React.FC<Props> = ({
     decision: FraudReviewStatus,
     note?: string
   ) => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Updating fraud review status...');
-    const res = await updateOrderFraudReviewFirestore(order, decision, note);
-    hideLoader();
-    if (res.success) {
-      onRefresh();
-      showModal({
-        title:
-          decision === 'cleared'
-            ? 'Order Cleared as Safe'
-            : decision === 'blocked'
-            ? 'Order Cancelled & Blocked'
-            : 'Marked Under Fraud Review',
-        message: res.message,
-        type: decision === 'blocked' ? 'info' : 'success',
-      });
-    } else {
-      showModal({ title: 'Fraud Review Error', message: res.message, type: 'error' });
+    try {
+      const res = await updateOrderFraudReviewFirestore(order, decision, note);
+      if (res.success) {
+        onRefresh();
+        showModal({
+          title:
+            decision === 'cleared'
+              ? 'Order Cleared as Safe'
+              : decision === 'blocked'
+              ? 'Order Cancelled & Blocked'
+              : 'Marked Under Fraud Review',
+          message: res.message,
+          type: decision === 'blocked' ? 'info' : 'success',
+        });
+      } else {
+        showModal({ title: 'Fraud Review Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
@@ -1262,55 +1269,72 @@ export const AdminView: React.FC<Props> = ({
 
   const saveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Saving category...');
-    const parsedDays =
-      catReturnPolicyType === 'NON_RETURNABLE'
-        ? 0
-        : Math.max(0, Math.min(30, Math.floor(Number(catReturnWindowDays) || 0)));
-    const res = await saveCategoryFirestore({
-      id: editingCat?.id || 0,
-      docId: editingCat?.docId,
-      name: catName,
-      image: catImage,
-      parentCategoryId: catParentId ? Number(catParentId) : null,
-      isActive: catIsActive,
-      returnPolicyType: parsedDays === 0 ? 'NON_RETURNABLE' : catReturnPolicyType,
-      returnWindowDays: parsedDays,
-    });
-    hideLoader();
-    if (res.success) {
-      setCatModalOpen(false);
-      onRefresh();
-    } else {
-      showModal({ title: 'Error', message: res.message, type: 'error' });
+    try {
+      const parsedDays =
+        catReturnPolicyType === 'NON_RETURNABLE'
+          ? 0
+          : Math.max(0, Math.min(30, Math.floor(Number(catReturnWindowDays) || 0)));
+      const res = await saveCategoryFirestore({
+        id: editingCat?.id || 0,
+        docId: editingCat?.docId,
+        name: catName,
+        image: catImage,
+        parentCategoryId: catParentId ? Number(catParentId) : null,
+        isActive: catIsActive,
+        returnPolicyType: parsedDays === 0 ? 'NON_RETURNABLE' : catReturnPolicyType,
+        returnWindowDays: parsedDays,
+      });
+      if (res.success) {
+        setCatModalOpen(false);
+        onRefresh();
+      } else {
+        showModal({ title: 'Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
   const handleToggleCategoryActive = async (cat: Category) => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     const nextActive = !isCategoryActive(cat);
     showLoader(nextActive ? 'Activating category...' : 'Deactivating category...');
-    const res = await toggleCategoryActiveFirestore(cat, nextActive);
-    hideLoader();
-    if (!res.success) {
-      showModal({ title: 'Error', message: res.message, type: 'error' });
-    } else {
-      onRefresh();
+    try {
+      const res = await toggleCategoryActiveFirestore(cat, nextActive);
+      if (!res.success) {
+        showModal({ title: 'Error', message: res.message, type: 'error' });
+      } else {
+        onRefresh();
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
   const handleApproveProduct = async (prod: Product) => {
     const key = prod.docId || String(prod.id);
-    if (moderatingProductId) return;
+    if (moderatingProductId || adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     setModeratingProductId(key);
     showLoader('Approving product...');
-    const res = await moderateProductFirestore(prod, 'approved');
-    hideLoader();
-    setModeratingProductId(null);
-    if (res.success) {
-      showModal({ title: 'Product Approved', message: res.message, type: 'success' });
-      onRefresh();
-    } else {
-      showModal({ title: 'Moderation Error', message: res.message, type: 'error' });
+    try {
+      const res = await moderateProductFirestore(prod, 'approved');
+      if (res.success) {
+        showModal({ title: 'Product Approved', message: res.message, type: 'success' });
+        onRefresh();
+      } else {
+        showModal({ title: 'Moderation Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      setModeratingProductId(null);
+      adminActionLockRef.current = false;
     }
   };
 
@@ -1390,11 +1414,17 @@ export const AdminView: React.FC<Props> = ({
       type: 'error',
       confirmText: 'Remove',
       onConfirm: async () => {
+        if (adminActionLockRef.current) return;
+        adminActionLockRef.current = true;
         showLoader('Removing brand...');
-        const res = await deleteBrandFirestore(brand);
-        hideLoader();
-        if (!res.success) {
-          showModal({ title: 'Brand Error', message: res.message, type: 'error' });
+        try {
+          const res = await deleteBrandFirestore(brand);
+          if (!res.success) {
+            showModal({ title: 'Brand Error', message: res.message, type: 'error' });
+          }
+        } finally {
+          hideLoader();
+          adminActionLockRef.current = false;
         }
       },
     });
@@ -1402,7 +1432,7 @@ export const AdminView: React.FC<Props> = ({
 
   const handleConfirmRejectProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!rejectingProduct || moderatingProductId) return;
+    if (!rejectingProduct || moderatingProductId || adminActionLockRef.current) return;
     const cleanReason = productRejectReason.trim();
     if (cleanReason.length < 3) {
       showModal({
@@ -1413,18 +1443,23 @@ export const AdminView: React.FC<Props> = ({
       return;
     }
     const key = rejectingProduct.docId || String(rejectingProduct.id);
+    adminActionLockRef.current = true;
     setModeratingProductId(key);
     showLoader('Rejecting product...');
-    const res = await moderateProductFirestore(rejectingProduct, 'rejected', cleanReason);
-    hideLoader();
-    setModeratingProductId(null);
-    if (res.success) {
-      setRejectingProduct(null);
-      setProductRejectReason('');
-      showModal({ title: 'Product Rejected', message: res.message, type: 'info' });
-      onRefresh();
-    } else {
-      showModal({ title: 'Moderation Error', message: res.message, type: 'error' });
+    try {
+      const res = await moderateProductFirestore(rejectingProduct, 'rejected', cleanReason);
+      if (res.success) {
+        setRejectingProduct(null);
+        setProductRejectReason('');
+        showModal({ title: 'Product Rejected', message: res.message, type: 'info' });
+        onRefresh();
+      } else {
+        showModal({ title: 'Moderation Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      setModeratingProductId(null);
+      adminActionLockRef.current = false;
     }
   };
 
@@ -1435,13 +1470,19 @@ export const AdminView: React.FC<Props> = ({
       type: 'error',
       confirmText: 'Delete',
       onConfirm: async () => {
+        if (adminActionLockRef.current) return;
+        adminActionLockRef.current = true;
         showLoader('Deleting...');
-        const res = await deleteCategoryFirestore(cat, products);
-        hideLoader();
-        if (!res.success) {
-          showModal({ title: 'Error', message: res.message, type: 'error' });
-        } else {
-          onRefresh();
+        try {
+          const res = await deleteCategoryFirestore(cat, products);
+          if (!res.success) {
+            showModal({ title: 'Error', message: res.message, type: 'error' });
+          } else {
+            onRefresh();
+          }
+        } finally {
+          hideLoader();
+          adminActionLockRef.current = false;
         }
       },
     });
@@ -1531,91 +1572,96 @@ export const AdminView: React.FC<Props> = ({
 
   const saveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Saving product...');
-    const priceNum = Number(prodPrice);
-    const mrpNum = Number(prodMrp);
-    const parsedWhStock: Record<string, number> = {};
-    Object.entries(prodWarehouseStock).forEach(([hubId, val]) => {
-      parsedWhStock[hubId] = Math.max(0, Math.floor(Number(val) || 0));
-    });
-    const hasWhEntries = Object.keys(parsedWhStock).length > 0;
-    const whSum = Object.values(parsedWhStock).reduce((sum, n) => sum + n, 0);
-    const stockNum = hasWhEntries
-      ? whSum
-      : Math.max(0, Math.floor(Number(prodStock) || 0));
-    const allImages = Array.from(new Set([prodImage, ...prodGalleryImages].filter(Boolean))).slice(0, 4);
-    const parsedVariants = parseVariantSpecString(prodVariantsSpec);
-    const parsedHighlights = prodHighlightsSpec
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const res = await saveProductFirestore({
-      id: editingProd?.id || 0,
-      docId: editingProd?.docId,
-      cat_id: prodCatId,
-      name: prodName,
-      brand: prodBrand,
-      sku: prodSku,
-      warranty: prodWarranty,
-      returnPolicy: prodReturnPolicy,
-      returnPolicyType: prodReturnPolicyType,
-      returnWindowDays:
-        prodReturnPolicyType === 'NON_RETURNABLE'
-          ? 0
-          : prodReturnWindowDays.trim() !== ''
-          ? Math.max(0, Math.min(30, Math.floor(Number(prodReturnWindowDays) || 0)))
-          : null,
-      isFeatured: prodIsFeatured,
-      isVisible: prodIsVisible,
-      description: prodDesc,
-      price: priceNum,
-      mrp: mrpNum > priceNum ? mrpNum : undefined,
-      rating: editingProd?.rating,
-      reviews: editingProd?.reviews,
-      stock: stockNum,
-      warehouseStock: hasWhEntries ? parsedWhStock : { [prodPrimaryWarehouseId]: stockNum },
-      primaryWarehouseId: prodPrimaryWarehouseId,
-      image: prodImage,
-      images: allImages,
-      variants: parsedVariants.length > 0 ? parsedVariants : undefined,
-      highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
-      created_at: editingProd?.created_at,
-      sellerId: editingProd?.sellerId,
-      sellerEmail: editingProd?.sellerEmail,
-      sellerName: editingProd?.sellerName,
-    });
-    if (!res.success) {
-      const localRes = saveProductLocal({
+    try {
+      const priceNum = Number(prodPrice);
+      const mrpNum = Number(prodMrp);
+      const parsedWhStock: Record<string, number> = {};
+      Object.entries(prodWarehouseStock).forEach(([hubId, val]) => {
+        parsedWhStock[hubId] = Math.max(0, Math.floor(Number(val) || 0));
+      });
+      const hasWhEntries = Object.keys(parsedWhStock).length > 0;
+      const whSum = Object.values(parsedWhStock).reduce((sum, n) => sum + n, 0);
+      const stockNum = hasWhEntries
+        ? whSum
+        : Math.max(0, Math.floor(Number(prodStock) || 0));
+      const allImages = Array.from(new Set([prodImage, ...prodGalleryImages].filter(Boolean))).slice(0, 4);
+      const parsedVariants = parseVariantSpecString(prodVariantsSpec);
+      const parsedHighlights = prodHighlightsSpec
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await saveProductFirestore({
         id: editingProd?.id || 0,
+        docId: editingProd?.docId,
         cat_id: prodCatId,
         name: prodName,
+        brand: prodBrand,
+        sku: prodSku,
+        warranty: prodWarranty,
+        returnPolicy: prodReturnPolicy,
+        returnPolicyType: prodReturnPolicyType,
+        returnWindowDays:
+          prodReturnPolicyType === 'NON_RETURNABLE'
+            ? 0
+            : prodReturnWindowDays.trim() !== ''
+            ? Math.max(0, Math.min(30, Math.floor(Number(prodReturnWindowDays) || 0)))
+            : null,
+        isFeatured: prodIsFeatured,
+        isVisible: prodIsVisible,
         description: prodDesc,
         price: priceNum,
         mrp: mrpNum > priceNum ? mrpNum : undefined,
         rating: editingProd?.rating,
+        reviews: editingProd?.reviews,
         stock: stockNum,
+        warehouseStock: hasWhEntries ? parsedWhStock : { [prodPrimaryWarehouseId]: stockNum },
+        primaryWarehouseId: prodPrimaryWarehouseId,
         image: prodImage,
         images: allImages,
         variants: parsedVariants.length > 0 ? parsedVariants : undefined,
         highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
+        created_at: editingProd?.created_at,
         sellerId: editingProd?.sellerId,
         sellerEmail: editingProd?.sellerEmail,
         sellerName: editingProd?.sellerName,
       });
-      hideLoader();
-      if (localRes.success) {
-        setProdModalOpen(false);
-        onRefresh();
-        showModal({ title: 'Saved', message: localRes.message, type: 'success' });
-      } else {
-        showModal({ title: 'Validation Error', message: localRes.message, type: 'error' });
+      if (!res.success) {
+        const localRes = saveProductLocal({
+          id: editingProd?.id || 0,
+          cat_id: prodCatId,
+          name: prodName,
+          description: prodDesc,
+          price: priceNum,
+          mrp: mrpNum > priceNum ? mrpNum : undefined,
+          rating: editingProd?.rating,
+          stock: stockNum,
+          image: prodImage,
+          images: allImages,
+          variants: parsedVariants.length > 0 ? parsedVariants : undefined,
+          highlights: parsedHighlights.length > 0 ? parsedHighlights : undefined,
+          sellerId: editingProd?.sellerId,
+          sellerEmail: editingProd?.sellerEmail,
+          sellerName: editingProd?.sellerName,
+        });
+        if (localRes.success) {
+          setProdModalOpen(false);
+          onRefresh();
+          showModal({ title: 'Saved', message: localRes.message, type: 'success' });
+        } else {
+          showModal({ title: 'Validation Error', message: localRes.message, type: 'error' });
+        }
+        return;
       }
-      return;
+      setProdModalOpen(false);
+      onRefresh();
+      showModal({ title: 'Saved', message: res.message, type: 'success' });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
-    hideLoader();
-    setProdModalOpen(false);
-    onRefresh();
-    showModal({ title: 'Saved', message: res.message, type: 'success' });
   };
 
   const deleteProduct = (prod: Product) => {
@@ -1625,13 +1671,19 @@ export const AdminView: React.FC<Props> = ({
       type: 'error',
       confirmText: 'Delete',
       onConfirm: async () => {
+        if (adminActionLockRef.current) return;
+        adminActionLockRef.current = true;
         showLoader('Deleting...');
-        const res = await deleteProductFirestore(prod);
-        hideLoader();
-        if (!res.success) {
-          showModal({ title: 'Error', message: res.message, type: 'error' });
-        } else {
-          onRefresh();
+        try {
+          const res = await deleteProductFirestore(prod);
+          if (!res.success) {
+            showModal({ title: 'Error', message: res.message, type: 'error' });
+          } else {
+            onRefresh();
+          }
+        } finally {
+          hideLoader();
+          adminActionLockRef.current = false;
         }
       },
     });
@@ -1651,20 +1703,28 @@ export const AdminView: React.FC<Props> = ({
   };
 
   const handleQuickOrderStatusUpdate = async (ord: Order, nextStatus: OrderStatus) => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Updating order status...');
-    const res = await updateOrderStatusFirestore(ord, nextStatus, { isAdminAction: true });
-    hideLoader();
-    if (res.success) {
-      setLiveOrders((prev) => prev.map((o) => (o.id === ord.id ? { ...o, status: nextStatus } : o)));
-      setOrderStatusDraft(nextStatus);
-      onRefresh();
-    } else {
-      showModal({ title: 'Error', message: res.message, type: 'error' });
+    try {
+      const res = await updateOrderStatusFirestore(ord, nextStatus, { isAdminAction: true });
+      if (res.success) {
+        setLiveOrders((prev) => prev.map((o) => (o.id === ord.id ? { ...o, status: nextStatus } : o)));
+        setOrderStatusDraft(nextStatus);
+        onRefresh();
+      } else {
+        showModal({ title: 'Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
   const handleSaveOrderTracking = async (targetOrder: Order, e: React.FormEvent) => {
     e.preventDefault();
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     const payload = {
       status: orderStatusDraft,
       courierName: trackingCourierDraft.trim(),
@@ -1674,28 +1734,32 @@ export const AdminView: React.FC<Props> = ({
       isAdminAction: true,
     };
     showLoader('Updating live tracking...');
-    const res = await updateOrderTrackingFirestore(targetOrder, payload);
-    hideLoader();
-    if (res.success) {
-      setLiveOrders((prev) =>
-        prev.map((o) =>
-          o.id === targetOrder.id
-            ? {
-                ...o,
-                status: payload.status,
-                courierName: payload.courierName || undefined,
-                trackingId: payload.trackingId || undefined,
-                trackingUrl: payload.trackingUrl || undefined,
-                trackingNote: payload.trackingNote || undefined,
-              }
-            : o
-        )
-      );
-      setTrackingModalOrder(null);
-      onRefresh();
-      showModal({ title: 'Tracking Updated', message: res.message, type: 'success' });
-    } else {
-      showModal({ title: 'Error', message: res.message, type: 'error' });
+    try {
+      const res = await updateOrderTrackingFirestore(targetOrder, payload);
+      if (res.success) {
+        setLiveOrders((prev) =>
+          prev.map((o) =>
+            o.id === targetOrder.id
+              ? {
+                  ...o,
+                  status: payload.status,
+                  courierName: payload.courierName || undefined,
+                  trackingId: payload.trackingId || undefined,
+                  trackingUrl: payload.trackingUrl || undefined,
+                  trackingNote: payload.trackingNote || undefined,
+                }
+              : o
+          )
+        );
+        setTrackingModalOrder(null);
+        onRefresh();
+        showModal({ title: 'Tracking Updated', message: res.message, type: 'success' });
+      } else {
+        showModal({ title: 'Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
@@ -1714,48 +1778,66 @@ export const AdminView: React.FC<Props> = ({
 
   const handleSaveRider = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Saving delivery partner...');
-    const res = await saveDeliveryBoyFirestore({
-      id: editingRider?.id,
-      docId: editingRider?.docId,
-      riderId: riderIdInput,
-      name: riderName,
-      phone: riderPhone,
-      email: riderEmail,
-      password: riderPassword,
-      vehicleArea: riderVehicleArea,
-      kycStatus: editingRider?.kycStatus || 'approved',
-      status: riderStatusDraft,
-    });
-    hideLoader();
-    if (res.success && res.rider) {
-      setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
-      setRiderModalOpen(false);
-      showModal({ title: 'Delivery Partner Saved', message: res.message, type: 'success' });
-    } else {
-      showModal({ title: 'Validation Error', message: res.message, type: 'error' });
+    try {
+      const res = await saveDeliveryBoyFirestore({
+        id: editingRider?.id,
+        docId: editingRider?.docId,
+        riderId: riderIdInput,
+        name: riderName,
+        phone: riderPhone,
+        email: riderEmail,
+        password: riderPassword,
+        vehicleArea: riderVehicleArea,
+        kycStatus: editingRider?.kycStatus || 'approved',
+        status: riderStatusDraft,
+      });
+      if (res.success && res.rider) {
+        setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
+        setRiderModalOpen(false);
+        showModal({ title: 'Delivery Partner Saved', message: res.message, type: 'success' });
+      } else {
+        showModal({ title: 'Validation Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
   const handleReviewRiderKyc = async (rider: DeliveryBoy, decision: 'approved' | 'rejected') => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader(decision === 'approved' ? 'Approving KYC...' : 'Rejecting KYC...');
-    const res = await reviewRiderKycFirestore(rider, decision);
-    hideLoader();
-    setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
-    showModal({
-      title: decision === 'approved' ? 'Rider KYC Approved' : 'Rider KYC Rejected',
-      message: res.message,
-      type: decision === 'approved' ? 'success' : 'info',
-    });
+    try {
+      const res = await reviewRiderKycFirestore(rider, decision);
+      setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
+      showModal({
+        title: decision === 'approved' ? 'Rider KYC Approved' : 'Rider KYC Rejected',
+        message: res.message,
+        type: decision === 'approved' ? 'success' : 'info',
+      });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
+    }
   };
 
   const handleToggleRiderStatus = async (rider: DeliveryBoy) => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     const nextStatus = rider.status === 'active' ? 'inactive' : 'active';
     showLoader('Updating rider status...');
-    const res = await toggleDeliveryBoyStatusFirestore(rider, nextStatus);
-    hideLoader();
-    setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
-    showModal({ title: 'Status Updated', message: res.message, type: 'success' });
+    try {
+      const res = await toggleDeliveryBoyStatusFirestore(rider, nextStatus);
+      setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
+      showModal({ title: 'Status Updated', message: res.message, type: 'success' });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
+    }
   };
 
   const handleDeleteRider = (rider: DeliveryBoy) => {
@@ -1765,10 +1847,16 @@ export const AdminView: React.FC<Props> = ({
       type: 'error',
       confirmText: 'Remove',
       onConfirm: async () => {
+        if (adminActionLockRef.current) return;
+        adminActionLockRef.current = true;
         showLoader('Removing...');
-        await deleteDeliveryBoyFirestore(rider);
-        hideLoader();
-        setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
+        try {
+          await deleteDeliveryBoyFirestore(rider);
+          setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
+        } finally {
+          hideLoader();
+          adminActionLockRef.current = false;
+        }
       },
     });
   };
@@ -1789,65 +1877,77 @@ export const AdminView: React.FC<Props> = ({
       type: 'info',
       confirmText: 'Confirm & Settle Cash',
       onConfirm: async () => {
+        if (adminActionLockRef.current) return;
+        adminActionLockRef.current = true;
         showLoader('Settling COD cash...');
-        const res = await settleRiderCodCashFirestore(rider, `Collected by ${activeAdminDisplayName}`);
-        hideLoader();
-        setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
-        showModal({
-          title: res.success ? 'COD Cash Settled' : 'Error',
-          message: res.message,
-          type: res.success ? 'success' : 'error',
-        });
+        try {
+          const res = await settleRiderCodCashFirestore(rider, `Collected by ${activeAdminDisplayName}`);
+          setLiveDeliveryBoys(getStoredDeliveryBoysLocal());
+          showModal({
+            title: res.success ? 'COD Cash Settled' : 'Error',
+            message: res.message,
+            type: res.success ? 'success' : 'error',
+          });
+        } finally {
+          hideLoader();
+          adminActionLockRef.current = false;
+        }
       },
     });
   };
 
   const handleAssignOrderRider = async (ord: Order, riderIdValue: string) => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     const chosen = riderIdValue
       ? activeApprovedRiders.find((r) => (r.docId || r.id) === riderIdValue) || null
       : null;
     showLoader(chosen ? `Assigning ${chosen.name}...` : 'Unassigning rider...');
-    const res = await assignOrderRiderFirestore(ord, chosen);
-    hideLoader();
-    if (res.success) {
-      const otpVal = res.otp || ord.deliveryOtp || generateDeliveryOtp();
-      setLiveOrders((prev) =>
-        prev.map((o) =>
-          o.id === ord.id
-            ? chosen
-              ? {
-                  ...o,
-                  dispatchMode: 'rider',
-                  deliveryBoyId: chosen.docId || chosen.id,
-                  deliveryBoyName: chosen.name,
-                  deliveryBoyPhone: chosen.phone,
-                  deliveryBoyEmail: chosen.email || undefined,
-                  deliveryBoyVehicle: chosen.vehicleArea,
-                  deliveryOtp: otpVal,
-                  courierName: 'Smart Basket Rider',
-                }
-              : {
-                  ...o,
-                  dispatchMode: o.trackingId ? 'courier' : undefined,
-                  deliveryBoyId: undefined,
-                  deliveryBoyName: undefined,
-                  deliveryBoyPhone: undefined,
-                  deliveryBoyEmail: undefined,
-                  deliveryBoyVehicle: undefined,
-                  riderLiveLat: undefined,
-                  riderLiveLng: undefined,
-                }
-            : o
-        )
-      );
-      onRefresh();
-      showModal({
-        title: chosen ? 'Rider Assigned' : 'Rider Unassigned',
-        message: res.message,
-        type: 'success',
-      });
-    } else {
-      showModal({ title: 'Assignment Error', message: res.message, type: 'error' });
+    try {
+      const res = await assignOrderRiderFirestore(ord, chosen);
+      if (res.success) {
+        const otpVal = res.otp || ord.deliveryOtp || generateDeliveryOtp();
+        setLiveOrders((prev) =>
+          prev.map((o) =>
+            o.id === ord.id
+              ? chosen
+                ? {
+                    ...o,
+                    dispatchMode: 'rider',
+                    deliveryBoyId: chosen.docId || chosen.id,
+                    deliveryBoyName: chosen.name,
+                    deliveryBoyPhone: chosen.phone,
+                    deliveryBoyEmail: chosen.email || undefined,
+                    deliveryBoyVehicle: chosen.vehicleArea,
+                    deliveryOtp: otpVal,
+                    courierName: 'Smart Basket Rider',
+                  }
+                : {
+                    ...o,
+                    dispatchMode: o.trackingId ? 'courier' : undefined,
+                    deliveryBoyId: undefined,
+                    deliveryBoyName: undefined,
+                    deliveryBoyPhone: undefined,
+                    deliveryBoyEmail: undefined,
+                    deliveryBoyVehicle: undefined,
+                    riderLiveLat: undefined,
+                    riderLiveLng: undefined,
+                  }
+              : o
+          )
+        );
+        onRefresh();
+        showModal({
+          title: chosen ? 'Rider Assigned' : 'Rider Unassigned',
+          message: res.message,
+          type: 'success',
+        });
+      } else {
+        showModal({ title: 'Assignment Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
@@ -1871,7 +1971,7 @@ export const AdminView: React.FC<Props> = ({
 
   const handleShipViaCourierSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!courierShipModalOrder) return;
+    if (!courierShipModalOrder || adminActionLockRef.current) return;
     const resolvedPartner =
       shipCourierPartner === 'Other' ? shipCustomCourier.trim() : shipCourierPartner.trim();
     if (!resolvedPartner || !shipAwbNumber.trim()) {
@@ -1883,40 +1983,45 @@ export const AdminView: React.FC<Props> = ({
       return;
     }
 
+    adminActionLockRef.current = true;
     showLoader(`Shipping via ${resolvedPartner}...`);
-    const res = await shipOrderViaCourierFirestore(courierShipModalOrder, {
-      courierName: resolvedPartner,
-      trackingId: shipAwbNumber.trim(),
-      trackingUrl: shipTrackingUrl.trim(),
-      trackingNote: shipTrackingNote.trim(),
-    });
-    hideLoader();
-    if (res.success) {
-      setLiveOrders((prev) =>
-        prev.map((o) =>
-          o.id === courierShipModalOrder.id
-            ? {
-                ...o,
-                dispatchMode: 'courier',
-                status: 'Shipped',
-                courierName: resolvedPartner,
-                trackingId: shipAwbNumber.trim(),
-                trackingUrl: shipTrackingUrl.trim() || undefined,
-                trackingNote: shipTrackingNote.trim() || `Dispatched via ${resolvedPartner}`,
-                deliveryBoyId: undefined,
-                deliveryBoyName: undefined,
-                deliveryBoyPhone: undefined,
-                riderLiveLat: undefined,
-                riderLiveLng: undefined,
-              }
-            : o
-        )
-      );
-      setCourierShipModalOrder(null);
-      onRefresh();
-      showModal({ title: 'Shipped via Courier', message: res.message, type: 'success' });
-    } else {
-      showModal({ title: 'Dispatch Error', message: res.message, type: 'error' });
+    try {
+      const res = await shipOrderViaCourierFirestore(courierShipModalOrder, {
+        courierName: resolvedPartner,
+        trackingId: shipAwbNumber.trim(),
+        trackingUrl: shipTrackingUrl.trim(),
+        trackingNote: shipTrackingNote.trim(),
+      });
+      if (res.success) {
+        setLiveOrders((prev) =>
+          prev.map((o) =>
+            o.id === courierShipModalOrder.id
+              ? {
+                  ...o,
+                  dispatchMode: 'courier',
+                  status: 'Shipped',
+                  courierName: resolvedPartner,
+                  trackingId: shipAwbNumber.trim(),
+                  trackingUrl: shipTrackingUrl.trim() || undefined,
+                  trackingNote: shipTrackingNote.trim() || `Dispatched via ${resolvedPartner}`,
+                  deliveryBoyId: undefined,
+                  deliveryBoyName: undefined,
+                  deliveryBoyPhone: undefined,
+                  riderLiveLat: undefined,
+                  riderLiveLng: undefined,
+                }
+              : o
+          )
+        );
+        setCourierShipModalOrder(null);
+        onRefresh();
+        showModal({ title: 'Shipped via Courier', message: res.message, type: 'success' });
+      } else {
+        showModal({ title: 'Dispatch Error', message: res.message, type: 'error' });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
@@ -1936,33 +2041,39 @@ export const AdminView: React.FC<Props> = ({
       });
       return;
     }
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Updating seller status...');
-    const res = await updateSellerStatusFirestore(seller, nextStatus, options);
-    hideLoader();
-    if (res.success) {
-      setLiveSellers((prev) =>
-        prev.map((s) =>
-          (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
-            ? {
-                ...s,
-                status: nextStatus,
-                rejectionReason:
-                  nextStatus === 'rejected'
-                    ? (options?.rejectionReason || '').trim() || undefined
-                    : nextStatus === 'approved'
-                    ? undefined
-                    : s.rejectionReason,
-              }
-            : s
-        )
-      );
-      onRefresh();
+    try {
+      const res = await updateSellerStatusFirestore(seller, nextStatus, options);
+      if (res.success) {
+        setLiveSellers((prev) =>
+          prev.map((s) =>
+            (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
+              ? {
+                  ...s,
+                  status: nextStatus,
+                  rejectionReason:
+                    nextStatus === 'rejected'
+                      ? (options?.rejectionReason || '').trim() || undefined
+                      : nextStatus === 'approved'
+                      ? undefined
+                      : s.rejectionReason,
+                }
+              : s
+          )
+        );
+        onRefresh();
+      }
+      showModal({
+        title: res.success ? 'Seller Status Updated' : 'Action Blocked',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
-    showModal({
-      title: res.success ? 'Seller Status Updated' : 'Action Blocked',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
   };
 
   const handleMarkSellerPayoutPaid = (seller: SellerProfile, amountToPay: number) => {
@@ -1988,32 +2099,38 @@ export const AdminView: React.FC<Props> = ({
       type: 'info',
       confirmText: 'Mark Payout Paid',
       onConfirm: async () => {
+        if (adminActionLockRef.current) return;
+        adminActionLockRef.current = true;
         showLoader('Marking payout as paid...');
-        const res = await markSellerPayoutPaidFirestore(seller, amountToPay, {
-          paidBy: activeAdminDisplayName,
-        });
-        hideLoader();
-        if (res.success && res.seller) {
-          setLiveSellers((prev) =>
-            prev.map((s) =>
-              (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
-                ? res.seller!
-                : s
-            )
-          );
-          setLivePayoutRequests(getPayoutRequestsLocal());
-          onRefresh();
-          showModal({
-            title: 'Payout Marked Paid',
-            message: res.message,
-            type: 'success',
+        try {
+          const res = await markSellerPayoutPaidFirestore(seller, amountToPay, {
+            paidBy: activeAdminDisplayName,
           });
-        } else {
-          showModal({
-            title: 'Payout Error',
-            message: res.message,
-            type: 'error',
-          });
+          if (res.success && res.seller) {
+            setLiveSellers((prev) =>
+              prev.map((s) =>
+                (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
+                  ? res.seller!
+                  : s
+              )
+            );
+            setLivePayoutRequests(getPayoutRequestsLocal());
+            onRefresh();
+            showModal({
+              title: 'Payout Marked Paid',
+              message: res.message,
+              type: 'success',
+            });
+          } else {
+            showModal({
+              title: 'Payout Error',
+              message: res.message,
+              type: 'error',
+            });
+          }
+        } finally {
+          hideLoader();
+          adminActionLockRef.current = false;
         }
       },
     });
@@ -2028,20 +2145,26 @@ export const AdminView: React.FC<Props> = ({
       });
       return;
     }
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     setSavingGlobalCommission(true);
     showLoader('Saving global seller commission...');
-    const res = await saveGlobalCommissionFirestore(percent);
-    hideLoader();
-    setSavingGlobalCommission(false);
-    if (res.success) {
-      setStoreSettings(res.settings);
-      onRefresh();
+    try {
+      const res = await saveGlobalCommissionFirestore(percent);
+      if (res.success) {
+        setStoreSettings(res.settings);
+        onRefresh();
+      }
+      showModal({
+        title: res.success ? 'Global Commission Saved' : 'Update Blocked',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      setSavingGlobalCommission(false);
+      adminActionLockRef.current = false;
     }
-    showModal({
-      title: res.success ? 'Global Commission Saved' : 'Update Blocked',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
   };
 
   const handleSaveCategoryCommissions = async (categoryMap: Record<string, number>) => {
@@ -2053,18 +2176,24 @@ export const AdminView: React.FC<Props> = ({
       });
       return;
     }
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Saving category commission rates...');
-    const res = await saveCategoryCommissionsFirestore(categoryMap, categories);
-    hideLoader();
-    if (res.success) {
-      setStoreSettings(res.settings);
-      onRefresh();
+    try {
+      const res = await saveCategoryCommissionsFirestore(categoryMap, categories);
+      if (res.success) {
+        setStoreSettings(res.settings);
+        onRefresh();
+      }
+      showModal({
+        title: res.success ? 'Category Commissions Saved' : 'Update Blocked',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
-    showModal({
-      title: res.success ? 'Category Commissions Saved' : 'Update Blocked',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
   };
 
   const handleInvestigateDispute = async (params: {
@@ -2072,44 +2201,50 @@ export const AdminView: React.FC<Props> = ({
     resolutionNote: string;
     actionTaken: AdminDisputeActionType;
   }): Promise<boolean> => {
+    if (adminActionLockRef.current) return false;
+    adminActionLockRef.current = true;
     showLoader('Recording dispute investigation...');
-    const res = await recordAdminDisputeInvestigationFirestore({
-      order: params.order,
-      resolutionNote: params.resolutionNote,
-      actionTaken: params.actionTaken,
-      adminActor: activeAdminDisplayName,
-    });
-    hideLoader();
-    if (res.success) {
-      setLiveOrders((prev) =>
-        prev.map((o) => {
-          if (o.id !== params.order.id) return o;
-          const nextStatus: OrderStatus =
-            params.actionTaken === 'approve_return'
-              ? 'Return Approved'
-              : params.actionTaken === 'mark_refunded'
-              ? 'Refunded'
-              : params.actionTaken === 'cancel_order'
-              ? 'Cancelled'
-              : o.status;
-          return {
-            ...o,
-            status: nextStatus,
-            refundStatus: params.actionTaken === 'mark_refunded' ? 'refunded' : o.refundStatus,
-            activityHistory: res.activityEntry
-              ? [...(o.activityHistory || []), res.activityEntry].slice(-50)
-              : o.activityHistory,
-          };
-        })
-      );
-      onRefresh();
+    try {
+      const res = await recordAdminDisputeInvestigationFirestore({
+        order: params.order,
+        resolutionNote: params.resolutionNote,
+        actionTaken: params.actionTaken,
+        adminActor: activeAdminDisplayName,
+      });
+      if (res.success) {
+        setLiveOrders((prev) =>
+          prev.map((o) => {
+            if (o.id !== params.order.id) return o;
+            const nextStatus: OrderStatus =
+              params.actionTaken === 'approve_return'
+                ? 'Return Approved'
+                : params.actionTaken === 'mark_refunded'
+                ? 'Refunded'
+                : params.actionTaken === 'cancel_order'
+                ? 'Cancelled'
+                : o.status;
+            return {
+              ...o,
+              status: nextStatus,
+              refundStatus: params.actionTaken === 'mark_refunded' ? 'refunded' : o.refundStatus,
+              activityHistory: res.activityEntry
+                ? [...(o.activityHistory || []), res.activityEntry].slice(-50)
+                : o.activityHistory,
+            };
+          })
+        );
+        onRefresh();
+      }
+      showModal({
+        title: res.success ? 'Investigation Logged' : 'Action Failed',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+      return res.success;
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
-    showModal({
-      title: res.success ? 'Investigation Logged' : 'Action Failed',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
-    return res.success;
   };
 
   const handleSaveSellerCommission = async (seller: SellerProfile, percent: number | null) => {
@@ -2121,30 +2256,36 @@ export const AdminView: React.FC<Props> = ({
       });
       return;
     }
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     const key = seller.docId || seller.uid || seller.id;
     setSavingSellerCommissionId(key);
     showLoader('Updating seller commission rate...');
-    const res = await updateSellerCommissionFirestore(seller, percent);
-    hideLoader();
-    setSavingSellerCommissionId(null);
-    if (res.success && res.seller) {
-      setLiveSellers((prev) =>
-        prev.map((s) =>
-          (s.docId || s.uid || s.id) === key ? res.seller! : s
-        )
-      );
-      setSellerCommissionDraftById((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
+    try {
+      const res = await updateSellerCommissionFirestore(seller, percent);
+      if (res.success && res.seller) {
+        setLiveSellers((prev) =>
+          prev.map((s) =>
+            (s.docId || s.uid || s.id) === key ? res.seller! : s
+          )
+        );
+        setSellerCommissionDraftById((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        onRefresh();
+      }
+      showModal({
+        title: res.success ? 'Seller Commission Updated' : 'Update Blocked',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
       });
-      onRefresh();
+    } finally {
+      hideLoader();
+      setSavingSellerCommissionId(null);
+      adminActionLockRef.current = false;
     }
-    showModal({
-      title: res.success ? 'Seller Commission Updated' : 'Update Blocked',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
   };
 
   const handleFinanceMarkPayoutPaid = async (
@@ -2160,34 +2301,40 @@ export const AdminView: React.FC<Props> = ({
       });
       return;
     }
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Recording payout settlement...');
-    const res = await markSellerPayoutPaidFirestore(seller, amount, {
-      utrNumber: options.utrNumber,
-      requestId: options.requestId,
-      paidBy: activeAdminDisplayName,
-    });
-    hideLoader();
-    if (res.success && res.seller) {
-      setLiveSellers((prev) =>
-        prev.map((s) =>
-          (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
-            ? res.seller!
-            : s
-        )
-      );
-      setLivePayoutRequests(getPayoutRequestsLocal());
-      onRefresh();
-      showModal({
-        title: 'Seller Payout Settled ✓',
-        message: res.message,
-        type: 'success',
+    try {
+      const res = await markSellerPayoutPaidFirestore(seller, amount, {
+        utrNumber: options.utrNumber,
+        requestId: options.requestId,
+        paidBy: activeAdminDisplayName,
       });
-    } else {
-      showModal({
-        title: 'Payout Error',
-        message: res.message,
-        type: 'error',
-      });
+      if (res.success && res.seller) {
+        setLiveSellers((prev) =>
+          prev.map((s) =>
+            (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
+              ? res.seller!
+              : s
+          )
+        );
+        setLivePayoutRequests(getPayoutRequestsLocal());
+        onRefresh();
+        showModal({
+          title: 'Seller Payout Settled ✓',
+          message: res.message,
+          type: 'success',
+        });
+      } else {
+        showModal({
+          title: 'Payout Error',
+          message: res.message,
+          type: 'error',
+        });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
@@ -2204,96 +2351,114 @@ export const AdminView: React.FC<Props> = ({
       });
       return;
     }
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Rejecting payout request...');
-    const res = await rejectSellerPayoutFirestore(seller, request, reason, activeAdminDisplayName);
-    hideLoader();
-    if (res.success && res.seller) {
-      setLiveSellers((prev) =>
-        prev.map((s) =>
-          (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
-            ? res.seller!
-            : s
-        )
-      );
-      setLivePayoutRequests(getPayoutRequestsLocal());
-      onRefresh();
-      showModal({
-        title: 'Payout Request Rejected',
-        message: res.message,
-        type: 'info',
-      });
-    } else {
-      showModal({
-        title: 'Reject Payout Failed',
-        message: res.message,
-        type: 'error',
-      });
+    try {
+      const res = await rejectSellerPayoutFirestore(seller, request, reason, activeAdminDisplayName);
+      if (res.success && res.seller) {
+        setLiveSellers((prev) =>
+          prev.map((s) =>
+            (s.docId || s.uid || s.id) === (seller.docId || seller.uid || seller.id)
+              ? res.seller!
+              : s
+          )
+        );
+        setLivePayoutRequests(getPayoutRequestsLocal());
+        onRefresh();
+        showModal({
+          title: 'Payout Request Rejected',
+          message: res.message,
+          type: 'info',
+        });
+      } else {
+        showModal({
+          title: 'Reject Payout Failed',
+          message: res.message,
+          type: 'error',
+        });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
   const handleFinanceSettleRiderCod = async (rider: DeliveryBoy, note: string) => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Reconciling COD cash handover...');
-    const res = await settleRiderCodCashFirestore(rider, note);
-    hideLoader();
-    if (res.success && res.rider) {
-      setLiveDeliveryBoys((prev) =>
-        prev.map((r) => ((r.docId || r.id) === (rider.docId || rider.id) ? res.rider! : r))
-      );
-      onRefresh();
-      showModal({
-        title: 'COD Handover Settled ✓',
-        message: res.message,
-        type: 'success',
-      });
-    } else {
-      showModal({
-        title: 'Settlement Error',
-        message: res.message,
-        type: 'error',
-      });
+    try {
+      const res = await settleRiderCodCashFirestore(rider, note);
+      if (res.success && res.rider) {
+        setLiveDeliveryBoys((prev) =>
+          prev.map((r) => ((r.docId || r.id) === (rider.docId || rider.id) ? res.rider! : r))
+        );
+        onRefresh();
+        showModal({
+          title: 'COD Handover Settled ✓',
+          message: res.message,
+          type: 'success',
+        });
+      } else {
+        showModal({
+          title: 'Settlement Error',
+          message: res.message,
+          type: 'error',
+        });
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
   const toggleUserBlock = async (user: User, reason: string) => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     const currentlySuspended = isUserAccountSuspended(user);
     const nextStatus: 'active' | 'suspended' = currentlySuspended ? 'active' : 'suspended';
     showLoader(nextStatus === 'suspended' ? 'Suspending customer...' : 'Reactivating customer...');
-    const res = await toggleUserBlockFirestore(user, nextStatus, reason);
-    hideLoader();
-    if (!res.success) {
-      showModal({ title: 'Error', message: res.message, type: 'error' });
-    } else {
-      const updatedUserRecord: User = res.updatedUser || {
-        ...user,
-        status: nextStatus,
-        suspensionReason: nextStatus === 'suspended' ? reason : undefined,
-      };
-      setLiveUsers((prev) => {
-        const exists = prev.some(
-          (u) =>
+    try {
+      const res = await toggleUserBlockFirestore(user, nextStatus, reason);
+      if (!res.success) {
+        showModal({ title: 'Error', message: res.message, type: 'error' });
+      } else {
+        const updatedUserRecord: User = res.updatedUser || {
+          ...user,
+          status: nextStatus,
+          suspensionReason: nextStatus === 'suspended' ? reason : undefined,
+        };
+        setLiveUsers((prev) => {
+          const exists = prev.some(
+            (u) =>
+              (user.docId && u.docId === user.docId) ||
+              (user.uid && u.uid === user.uid) ||
+              (user.email && u.email?.toLowerCase() === user.email.toLowerCase()) ||
+              u.id === user.id
+          );
+          if (!exists) {
+            return [updatedUserRecord, ...prev];
+          }
+          return prev.map((u) =>
             (user.docId && u.docId === user.docId) ||
             (user.uid && u.uid === user.uid) ||
             (user.email && u.email?.toLowerCase() === user.email.toLowerCase()) ||
             u.id === user.id
-        );
-        if (!exists) {
-          return [updatedUserRecord, ...prev];
-        }
-        return prev.map((u) =>
-          (user.docId && u.docId === user.docId) ||
-          (user.uid && u.uid === user.uid) ||
-          (user.email && u.email?.toLowerCase() === user.email.toLowerCase()) ||
-          u.id === user.id
-            ? { ...u, ...updatedUserRecord }
-            : u
-        );
-      });
-      showModal({
-        title: nextStatus === 'suspended' ? 'Account Suspended' : 'Account Reactivated',
-        message: res.message,
-        type: nextStatus === 'suspended' ? 'info' : 'success',
-      });
-      onRefresh();
+              ? { ...u, ...updatedUserRecord }
+              : u
+          );
+        });
+        showModal({
+          title: nextStatus === 'suspended' ? 'Account Suspended' : 'Account Reactivated',
+          message: res.message,
+          type: nextStatus === 'suspended' ? 'info' : 'success',
+        });
+        onRefresh();
+      }
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
   };
 
@@ -2304,13 +2469,19 @@ export const AdminView: React.FC<Props> = ({
       type: 'error',
       confirmText: 'Delete',
       onConfirm: async () => {
+        if (adminActionLockRef.current) return;
+        adminActionLockRef.current = true;
         showLoader('Deleting...');
-        const res = await deleteUserFirestore(user);
-        hideLoader();
-        if (!res.success) {
-          showModal({ title: 'Error', message: res.message, type: 'error' });
-        } else {
-          onRefresh();
+        try {
+          const res = await deleteUserFirestore(user);
+          if (!res.success) {
+            showModal({ title: 'Error', message: res.message, type: 'error' });
+          } else {
+            onRefresh();
+          }
+        } finally {
+          hideLoader();
+          adminActionLockRef.current = false;
         }
       },
     });
@@ -2318,52 +2489,70 @@ export const AdminView: React.FC<Props> = ({
 
   const handleSaveStoreSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Saving store settings to Firestore...');
-    const res = await saveStoreSettingsFirestore(storeSettings);
-    hideLoader();
-    setStoreSettings(res.settings);
-    onRefresh();
-    showModal({
-      title: res.success ? 'Store Settings Saved' : 'Sync Notice',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
+    try {
+      const res = await saveStoreSettingsFirestore(storeSettings);
+      setStoreSettings(res.settings);
+      onRefresh();
+      showModal({
+        title: res.success ? 'Store Settings Saved' : 'Sync Notice',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
+    }
   };
 
   const handleGrantAdminRole = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Authorizing staff / admin in Firestore...');
-    const res = await grantAdminRoleFirestore({
-      email: newAdminEmail,
-      name: newAdminName,
-      permissionRole: newAdminRole,
-      addedBy: activeAdminEmail || activeAdminDisplayName,
-    });
-    hideLoader();
-    if (res.success) {
-      setNewAdminEmail('');
-      setNewAdminName('');
-      setNewAdminRole('full_admin');
+    try {
+      const res = await grantAdminRoleFirestore({
+        email: newAdminEmail,
+        name: newAdminName,
+        permissionRole: newAdminRole,
+        addedBy: activeAdminEmail || activeAdminDisplayName,
+      });
+      if (res.success) {
+        setNewAdminEmail('');
+        setNewAdminName('');
+        setNewAdminRole('full_admin');
+      }
+      showModal({
+        title: res.success ? 'Staff Access Granted' : 'Validation Error',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
     }
-    showModal({
-      title: res.success ? 'Staff Access Granted' : 'Validation Error',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
   };
 
   const handleUpdateStaffPermissionRole = async (
     adminRec: AdminRecord,
     nextRole: AdminPermissionRole
   ) => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Updating staff permission role...');
-    const res = await updateAdminPermissionRoleFirestore(adminRec, nextRole);
-    hideLoader();
-    showModal({
-      title: res.success ? 'Permission Updated' : 'Update Notice',
-      message: res.message,
-      type: res.success ? 'success' : 'error',
-    });
+    try {
+      const res = await updateAdminPermissionRoleFirestore(adminRec, nextRole);
+      showModal({
+        title: res.success ? 'Permission Updated' : 'Update Notice',
+        message: res.message,
+        type: res.success ? 'success' : 'error',
+      });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
+    }
   };
 
   const handleRevokeAdminRole = (adminRec: AdminRecord) => {
@@ -2373,14 +2562,20 @@ export const AdminView: React.FC<Props> = ({
       type: 'error',
       confirmText: 'Revoke Access',
       onConfirm: async () => {
+        if (adminActionLockRef.current) return;
+        adminActionLockRef.current = true;
         showLoader('Revoking admin role...');
-        const res = await revokeAdminRoleFirestore(adminRec);
-        hideLoader();
-        showModal({
-          title: res.success ? 'Access Revoked' : 'Cannot Revoke',
-          message: res.message,
-          type: res.success ? 'success' : 'error',
-        });
+        try {
+          const res = await revokeAdminRoleFirestore(adminRec);
+          showModal({
+            title: res.success ? 'Access Revoked' : 'Cannot Revoke',
+            message: res.message,
+            type: res.success ? 'success' : 'error',
+          });
+        } finally {
+          hideLoader();
+          adminActionLockRef.current = false;
+        }
       },
     });
   };
@@ -2407,34 +2602,46 @@ export const AdminView: React.FC<Props> = ({
 
   const handleSaveStoreBanner = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Publishing store banner...');
-    const res = await saveStoreBannerFirestore({
-      title: bannerTitle,
-      subtitle: bannerSubtitle,
-      imageUrl: bannerImageUrl,
-    });
-    hideLoader();
-    setStoreBanner(res.banner);
-    showModal({
-      title: res.banner ? 'Store Banner Published' : 'Store Banner Cleared',
-      message: res.message,
-      type: 'success',
-    });
+    try {
+      const res = await saveStoreBannerFirestore({
+        title: bannerTitle,
+        subtitle: bannerSubtitle,
+        imageUrl: bannerImageUrl,
+      });
+      setStoreBanner(res.banner);
+      showModal({
+        title: res.banner ? 'Store Banner Published' : 'Store Banner Cleared',
+        message: res.message,
+        type: 'success',
+      });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
+    }
   };
 
   const handleClearStoreBanner = async () => {
+    if (adminActionLockRef.current) return;
+    adminActionLockRef.current = true;
     showLoader('Removing store banner...');
-    const res = await saveStoreBannerFirestore(null);
-    hideLoader();
-    setStoreBanner(null);
-    setBannerTitle('');
-    setBannerSubtitle('');
-    setBannerImageUrl('');
-    showModal({
-      title: 'Store Banner Removed',
-      message: res.message,
-      type: 'success',
-    });
+    try {
+      const res = await saveStoreBannerFirestore(null);
+      setStoreBanner(null);
+      setBannerTitle('');
+      setBannerSubtitle('');
+      setBannerImageUrl('');
+      showModal({
+        title: 'Store Banner Removed',
+        message: res.message,
+        type: 'success',
+      });
+    } finally {
+      hideLoader();
+      adminActionLockRef.current = false;
+    }
   };
 
   const imageChoices = IMAGE_CHOICES;
@@ -4465,6 +4672,24 @@ export const AdminView: React.FC<Props> = ({
           );
         })()}
 
+        {adminTab === 'order_detail' && !activeOrder && (
+          <div className="max-w-xl mx-auto bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3">
+            <div className="w-12 h-12 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center mx-auto">
+              <i className="fa-solid fa-box-open text-lg"></i>
+            </div>
+            <h2 className="text-base font-extrabold text-slate-900">Order Details Unavailable</h2>
+            <p className="text-xs text-slate-500">
+              This order could not be found in the current live orders list.
+            </p>
+            <button
+              type="button"
+              onClick={() => setAdminTab('orders')}
+              className="px-4 py-2 rounded-lg bg-[#2874F0] text-white text-xs font-bold hover:bg-[#1e60d5] transition"
+            >
+              Back to All Orders
+            </button>
+          </div>
+        )}
         {adminTab === 'order_detail' && activeOrder && (
           <div className="space-y-5 max-w-4xl">
             <div className="flex flex-wrap items-center justify-between gap-3">
